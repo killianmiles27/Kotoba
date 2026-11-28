@@ -1,0 +1,690 @@
+import React, { memo, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "framer-motion";
+import {
+  Palette,
+  ZoomIn,
+  ZoomOut,
+  Download,
+  Code2,
+  Maximize2,
+  Minimize2,
+  X,
+  Scan,
+  ChevronDown,
+  Printer,
+  Image as ImageIcon,
+  FileCode2,
+} from "lucide-react";
+import { useKotobaStore } from "../../../lib/store";
+import type { Artifact } from "../../../lib/types";
+import { AgentCursorOverlay } from "../../../components/AgentCursorOverlay";
+
+interface DesignPayload {
+  width: number;
+  height: number;
+  palette?: string;
+  title?: string;
+  html: string;
+}
+
+function parseDesign(contentJson: string, fallbackTitle: string): DesignPayload {
+  try {
+    const parsed = JSON.parse(contentJson) as Partial<DesignPayload>;
+    if (typeof parsed.html === "string" && parsed.html.trim()) {
+      return {
+        width: parsed.width ?? 800,
+        height: parsed.height ?? 1120,
+        palette: parsed.palette ?? "saturn",
+        title: parsed.title ?? fallbackTitle,
+        html: parsed.html,
+      };
+    }
+  } catch {
+    // fallback
+  }
+  return {
+    width: 800,
+    height: 1000,
+    palette: "studio-desk",
+    title: fallbackTitle,
+    html: `<div style="width:800px;min-height:1000px;background:#F2F4F7;color:#111827;padding:48px;box-sizing:border-box;font-family:'Golos Text','Segoe UI',sans-serif"><h1 style="font-family:'Literata',Georgia,serif;font-size:42px;margin:0">${fallbackTitle}</h1><p style="color:#5A6577;margin-top:12px">Design artboard ready.</p></div>`,
+  };
+}
+
+interface DesignStudioProps {
+  artifact: Artifact;
+  fullscreen: boolean;
+  onToggleFullscreen: () => void;
+  onClose: () => void;
+}
+
+const DEFAULT_ZOOM = 0.68;
+const MIN_ZOOM = 0.35;
+const MAX_ZOOM = 1.5;
+
+interface DesignPreviewHtmlProps {
+  html: string;
+  zoom: number;
+  width: number;
+  height: number;
+  reduceMotion: boolean;
+}
+
+/**
+ * Heavy artboard preview (scaled, dangerously-injected HTML). Memoized on
+ * primitive props so unrelated studio renders (toasts, export menu, agent
+ * label ticks) skip reconciling this subtree; it re-renders only when the
+ * html, zoom, or artboard size actually changes. Zoom transition is derived
+ * here from the reduceMotion flag instead of being passed as a fresh object
+ * prop, which would defeat the memo.
+ */
+const DesignPreviewHtml = memo(function DesignPreviewHtml({
+  html,
+  zoom,
+  width,
+  height,
+  reduceMotion,
+}: DesignPreviewHtmlProps) {
+  const zoomTransition = reduceMotion
+    ? { duration: 0 }
+    : { duration: 0.22, ease: [0.32, 0.72, 0, 1] as const };
+  return (
+    <motion.div
+      className="origin-top-left"
+      animate={{ scale: zoom }}
+      transition={zoomTransition}
+      style={{
+        width,
+        height,
+      }}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+});
+
+export const DesignStudio: React.FC<DesignStudioProps> = ({
+  artifact,
+  fullscreen,
+  onToggleFullscreen,
+  onClose,
+}) => {
+  const saveArtifact = useKotobaStore((s) => s.saveArtifact);
+  const exportCurrentArtifact = useKotobaStore((s) => s.exportCurrentArtifact);
+  // Granular selectors (same pattern as Slides/Whiteboard studios): the whole
+  // agentActivity object is replaced on every agent update, so selecting it
+  // wholesale re-rendered the studio even when active/label/targetKind were
+  // unchanged. Primitives bail out unless one of these fields changes.
+  const agentActive = useKotobaStore((s) => s.agentActivity.active);
+  const agentLabel = useKotobaStore((s) => s.agentActivity.label);
+  const agentTargetKind = useKotobaStore((s) => s.agentActivity.targetKind);
+  const agentOnDesign = agentActive && (agentTargetKind === "design" || agentTargetKind === null);
+  const prefersReducedMotion = useReducedMotion();
+  const initial = useMemo(
+    () => parseDesign(artifact.content_json, artifact.title),
+    [artifact.content_json, artifact.title],
+  );
+  const [html, setHtml] = useState(initial.html);
+  const [zoom, setZoom] = useState(DEFAULT_ZOOM);
+  const [editingCode, setEditingCode] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setHtml(initial.html);
+  }, [artifact.id, initial.html]);
+
+  const zoomIn = () => setZoom((z) => Math.min(MAX_ZOOM, Number((z + 0.1).toFixed(2))));
+  const zoomOut = () => setZoom((z) => Math.max(MIN_ZOOM, Number((z - 0.1).toFixed(2))));
+
+  // Keyboard +/- zoom (ignored while typing or editing source)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping = Boolean(
+        target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable),
+      );
+      if (isTyping) return;
+      if (editingCode) return;
+      const mod = e.metaKey || e.ctrlKey || e.altKey;
+      if (mod) return;
+      if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        zoomIn();
+      } else if (e.key === "-" || e.key === "_") {
+        e.preventDefault();
+        zoomOut();
+      } else if (e.key === "0") {
+        e.preventDefault();
+        setZoom(DEFAULT_ZOOM);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingCode]);
+
+  useEffect(() => {
+    if (!exportOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(event.target as Node)) {
+        setExportOpen(false);
+      }
+    };
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setExportOpen(false);
+    };
+    window.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      window.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("keydown", handleKey);
+    };
+  }, [exportOpen]);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((c) => (c === msg ? null : c)), 3000);
+  };
+
+  const handleSaveHtml = async () => {
+    await saveArtifact(artifact.id, {
+      content_json: JSON.stringify({ ...initial, html }),
+      save_version: true,
+    });
+    setEditingCode(false);
+    showToast("Artboard updated");
+  };
+
+  const handleExport = async (format: "html" | "svg") => {
+    setExportOpen(false);
+    try {
+      const res = await exportCurrentArtifact(format);
+      if (res) showToast(`Exported .${res.format} (${Math.round(res.bytes_written / 1024)} KB)`);
+    } catch (e) {
+      showToast(`Export failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const handleExportPng = async () => {
+    setExportOpen(false);
+    try {
+      const w = initial.width;
+      const h = initial.height;
+      const scale = 2;
+      const svg =
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">` +
+        `<foreignObject x="0" y="0" width="${w}" height="${h}">` +
+        `<div xmlns="http://www.w3.org/1999/xhtml" style="width:${w}px;height:${h}px;overflow:hidden;margin:0;padding:0;background:#ffffff;">${html}</div>` +
+        `</foreignObject></svg>`;
+      const svgBlob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
+      const svgUrl = URL.createObjectURL(svgBlob);
+      try {
+        const img = new Image();
+        await new Promise<void>((resolve, reject) => {
+          img.onload = () => resolve();
+          img.onerror = () => reject(new Error("Failed to load artboard image"));
+          img.src = svgUrl;
+        });
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round(w * scale);
+        canvas.height = Math.round(h * scale);
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("Canvas unavailable");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const pngBlob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+        if (!pngBlob) throw new Error("PNG encoding failed");
+        const pngUrl = URL.createObjectURL(pngBlob);
+        const a = document.createElement("a");
+        a.href = pngUrl;
+        a.download = `${artifact.title || "design"}.png`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(pngUrl), 1000);
+        showToast("Exported .png");
+      } finally {
+        URL.revokeObjectURL(svgUrl);
+      }
+    } catch (e) {
+      showToast(`PNG export failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const handlePrint = () => {
+    setExportOpen(false);
+    try {
+      const printWindow = window.open("", "_blank", "noopener,noreferrer");
+      if (!printWindow) {
+        window.print();
+        showToast("Print dialog opened");
+        return;
+      }
+      const doc = printWindow.document;
+      doc.open();
+      doc.write(
+        `<!doctype html><html><head><meta charset="utf-8"><title>${artifact.title}</title><style>` +
+          `html,body{margin:0;padding:0}body{font-family:'Golos Text','Segoe UI',sans-serif;-webkit-print-color-adjust:exact;print-color-adjust:exact}` +
+          `@media print{html,body{margin:0} @page{margin:0}}</style></head><body>${html}` +
+          `<scr` +
+          `ipt>window.addEventListener('load',()=>{setTimeout(()=>{print();},50);});</scr` +
+          `ipt></body></html>`,
+      );
+      doc.close();
+      showToast("Print preview opened");
+    } catch (e) {
+      showToast(`Print failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const zoomTransition = prefersReducedMotion
+    ? { duration: 0 }
+    : { duration: 0.22, ease: [0.32, 0.72, 0, 1] as const };
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <section
+        aria-label={`Design Studio — ${artifact.title}`}
+        data-testid="design-studio"
+        className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden"
+        style={{ backgroundColor: "var(--bg-elevated)" }}
+      >
+        {/* Shared 44px Studio Header */}
+        <header
+          className="flex h-[44px] shrink-0 items-center justify-between gap-[8px] px-[12px]"
+          style={{
+            backgroundColor: "var(--surface)",
+            borderBottom: "1px solid var(--border)",
+          }}
+        >
+          <div className="flex min-w-0 items-center gap-[8px]">
+            <span
+              aria-hidden="true"
+              className="h-[18px] w-[3px] shrink-0 rounded-full"
+              style={{ backgroundColor: "var(--studio-design)" }}
+            />
+            <Palette
+              className="h-[18px] w-[18px] shrink-0"
+              strokeWidth={1.75}
+              style={{ color: "var(--studio-design)" }}
+              aria-hidden="true"
+            />
+            <span
+              className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-[14px] leading-[20px] font-semibold"
+              style={{ color: "var(--ink)" }}
+            >
+              {artifact.title}
+            </span>
+            <span
+              className="font-mono-code hidden shrink-0 text-[10px] leading-[14px] font-semibold tracking-[0.16em] whitespace-nowrap uppercase sm:inline"
+              style={{ color: "var(--studio-design)" }}
+            >
+              Design
+            </span>
+            <span
+              className="font-mono-code tabular-nums hidden shrink-0 text-[11px] leading-[16px] whitespace-nowrap sm:inline"
+              style={{ color: "var(--muted)" }}
+            >
+              {initial.width}×{initial.height}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-[4px]">
+            <button
+              type="button"
+              onClick={() => setEditingCode((e) => !e)}
+              aria-label="Toggle artboard source editor"
+              aria-pressed={editingCode}
+              className="kt-btn-secondary flex h-[28px] shrink-0 items-center gap-[6px] px-[8px] text-[12px] leading-[16px] font-medium whitespace-nowrap"
+              style={{
+                backgroundColor: editingCode ? "var(--accent-soft)" : undefined,
+                color: editingCode ? "var(--ink)" : undefined,
+                border: "1px solid var(--border-strong)",
+              }}
+            >
+              <Code2 className="h-[14px] w-[14px]" strokeWidth={1.75} aria-hidden="true" />
+              <span>Source</span>
+            </button>
+
+            <div ref={exportMenuRef} className="relative flex items-center">
+              <button
+                type="button"
+                onClick={() => void handleExport("html")}
+                aria-label="Export HTML artboard"
+                data-testid="export-html-btn"
+                className="kt-btn-secondary flex h-[28px] shrink-0 items-center gap-[6px] rounded-l-[6px] rounded-r-none px-[8px] text-[12px] leading-[16px] font-medium whitespace-nowrap"
+                style={{ border: "1px solid var(--border-strong)" }}
+              >
+                <Download className="h-[14px] w-[14px]" strokeWidth={1.75} aria-hidden="true" />
+                <span>Export</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setExportOpen((open) => !open)}
+                aria-label="Choose export format"
+                aria-haspopup="menu"
+                aria-expanded={exportOpen}
+                data-testid="export-menu-btn"
+                className="kt-btn-secondary flex h-[28px] w-[24px] shrink-0 items-center justify-center rounded-l-none rounded-r-[6px]"
+                style={{ border: "1px solid var(--border-strong)", borderLeft: "none" }}
+              >
+                <ChevronDown className="h-[13px] w-[13px]" strokeWidth={2} aria-hidden="true" />
+              </button>
+              {exportOpen && (
+                <div
+                  role="menu"
+                  aria-label="Export formats"
+                  className="absolute top-[32px] right-0 z-50 w-[228px] rounded-[6px] p-[4px]"
+                  style={{
+                    backgroundColor: "var(--surface-solid)",
+                    border: "1px solid var(--border-strong)",
+                    boxShadow: "var(--shadow-floating)",
+                  }}
+                >
+                  <div
+                    className="font-mono-code px-[8px] py-[4px] text-[10px] leading-[16px] tracking-[0.16em] uppercase"
+                    style={{ color: "var(--muted)" }}
+                  >
+                    Export artboard
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="export-html-item"
+                    onClick={() => void handleExport("html")}
+                    className="kt-transition flex h-[32px] w-full items-center justify-between gap-[8px] rounded-[4px] px-[8px] text-left text-[12.5px] leading-[18px] hover:bg-[var(--surface-hover)]"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    <span className="flex items-center gap-[8px]">
+                      <FileCode2 className="h-[14px] w-[14px]" strokeWidth={1.75} style={{ color: "var(--studio-design)" }} aria-hidden="true" />
+                      <span>HTML</span>
+                    </span>
+                    <span className="font-mono-code text-[11px]" style={{ color: "var(--muted)" }}>
+                      .html
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="export-svg-btn"
+                    onClick={() => void handleExport("svg")}
+                    className="kt-transition flex h-[32px] w-full items-center justify-between gap-[8px] rounded-[4px] px-[8px] text-left text-[12.5px] leading-[18px] hover:bg-[var(--surface-hover)]"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    <span className="flex items-center gap-[8px]">
+                      <Download className="h-[14px] w-[14px]" strokeWidth={1.75} style={{ color: "var(--studio-design)" }} aria-hidden="true" />
+                      <span>SVG</span>
+                    </span>
+                    <span className="font-mono-code text-[11px]" style={{ color: "var(--muted)" }}>
+                      .svg
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="export-png-btn"
+                    onClick={() => void handleExportPng()}
+                    className="kt-transition flex h-[32px] w-full items-center justify-between gap-[8px] rounded-[4px] px-[8px] text-left text-[12.5px] leading-[18px] hover:bg-[var(--surface-hover)]"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    <span className="flex items-center gap-[8px]">
+                      <ImageIcon className="h-[14px] w-[14px]" strokeWidth={1.75} style={{ color: "var(--studio-design)" }} aria-hidden="true" />
+                      <span>PNG image</span>
+                    </span>
+                    <span className="font-mono-code text-[11px]" style={{ color: "var(--muted)" }}>
+                      .png
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="export-print-btn"
+                    onClick={() => handlePrint()}
+                    className="kt-transition flex h-[32px] w-full items-center justify-between gap-[8px] rounded-[4px] px-[8px] text-left text-[12.5px] leading-[18px] hover:bg-[var(--surface-hover)]"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    <span className="flex items-center gap-[8px]">
+                      <Printer className="h-[14px] w-[14px]" strokeWidth={1.75} style={{ color: "var(--studio-design)" }} aria-hidden="true" />
+                      <span>Print / PDF</span>
+                    </span>
+                    <span className="font-mono-code text-[11px]" style={{ color: "var(--muted)" }}>
+                      print
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <span
+              className="mx-[4px] h-[16px] w-px shrink-0"
+              style={{ backgroundColor: "var(--border)" }}
+              aria-hidden="true"
+            />
+
+            <button
+              type="button"
+              onClick={onToggleFullscreen}
+              aria-label={fullscreen ? "Exit fullscreen" : "Expand fullscreen"}
+              title={fullscreen ? "Exit fullscreen" : "Fullscreen"}
+              className="kt-btn-icon flex h-[28px] w-[28px] shrink-0 items-center justify-center"
+            >
+              {fullscreen ? (
+                <Minimize2 className="h-4 w-4" strokeWidth={1.75} />
+              ) : (
+                <Maximize2 className="h-4 w-4" strokeWidth={1.75} />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close studio pane"
+              title="Close"
+              className="kt-btn-icon flex h-[28px] w-[28px] shrink-0 items-center justify-center"
+            >
+              <X className="h-4 w-4" strokeWidth={1.75} />
+            </button>
+          </div>
+        </header>
+
+        {/* Docked Canvas Ribbon (never overlaps the artboard) */}
+        <div
+          role="toolbar"
+          aria-label="Canvas zoom controls"
+          className="flex h-[40px] shrink-0 items-center justify-between gap-[8px] px-[12px]"
+          style={{
+            backgroundColor: "var(--surface)",
+            borderBottom: "1px solid var(--border)",
+          }}
+        >
+          <div className="flex min-w-0 items-center gap-[2px]">
+            <button
+              type="button"
+              onClick={zoomOut}
+              disabled={editingCode || zoom <= MIN_ZOOM}
+              aria-label="Zoom out"
+              title="Zoom out (−)"
+              className="kt-btn-icon flex h-[28px] w-[28px] shrink-0 items-center justify-center"
+            >
+              <ZoomOut className="h-4 w-4" strokeWidth={1.75} />
+            </button>
+            <span
+              className="font-mono-code tabular-nums inline-block shrink-0 text-center text-[12px] leading-[16px] whitespace-nowrap"
+              style={{ color: "var(--studio-design)", minWidth: 48 }}
+              aria-live="polite"
+            >
+              {Math.round(zoom * 100)}%
+            </span>
+            <button
+              type="button"
+              onClick={zoomIn}
+              disabled={editingCode || zoom >= MAX_ZOOM}
+              aria-label="Zoom in"
+              title="Zoom in (+)"
+              className="kt-btn-icon flex h-[28px] w-[28px] shrink-0 items-center justify-center"
+            >
+              <ZoomIn className="h-4 w-4" strokeWidth={1.75} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoom(DEFAULT_ZOOM)}
+              disabled={editingCode || zoom === DEFAULT_ZOOM}
+              aria-label="Reset zoom to fit"
+              title="Reset zoom to fit (0)"
+              className="kt-btn-secondary flex h-[28px] shrink-0 items-center gap-[4px] px-[8px] text-[12px] leading-[16px] font-medium whitespace-nowrap"
+              style={{ border: "1px solid var(--border)" }}
+            >
+              <Scan className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
+              <span className="hidden sm:inline">Fit</span>
+            </button>
+
+            <span
+              className="mx-[4px] h-[16px] w-px shrink-0"
+              style={{ backgroundColor: "var(--border)" }}
+              aria-hidden="true"
+            />
+            <span
+              className="font-mono-code tabular-nums hidden shrink-0 text-[11px] leading-[16px] whitespace-nowrap md:inline"
+              style={{ color: "var(--muted)" }}
+            >
+              Artboard · {initial.width}×{initial.height}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-[8px]">
+            <span
+              className="font-mono-code hidden text-[11px] leading-[16px] whitespace-nowrap sm:inline"
+              style={{ color: "var(--muted)" }}
+            >
+              {editingCode ? "Editing source" : "+ / − zoom · 0 to fit"}
+            </span>
+            <span
+              className="font-mono-code hidden text-[10px] leading-[14px] font-semibold tracking-[0.16em] whitespace-nowrap uppercase md:inline"
+              style={{ color: "var(--studio-design)" }}
+            >
+              Apsis·Design
+            </span>
+          </div>
+        </div>
+
+        {/* Canvas (with 16px guide dot grid) or Source Editor */}
+        <div
+          className="relative flex min-h-0 flex-1 overflow-auto p-[12px] sm:p-[24px]"
+          style={
+            editingCode
+              ? { backgroundColor: "var(--bg-elevated)" }
+              : {
+                  backgroundColor: "var(--bg-elevated)",
+                  backgroundImage: "radial-gradient(var(--canvas-grid) 1px, transparent 1px)",
+                  backgroundSize: "16px 16px",
+                }
+          }
+        >
+          <AgentCursorOverlay
+            active={agentOnDesign}
+            label={agentLabel || "Designing visual…"}
+            variant="pointer"
+          />
+          <AnimatePresence mode="wait" initial={false}>
+            {editingCode ? (
+              <motion.div
+                key="design-source"
+                className="mx-auto flex w-full max-w-[760px] flex-col gap-[12px]"
+                initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -8 }}
+                transition={prefersReducedMotion ? { duration: 0 } : { duration: 0.2 }}
+              >
+                <textarea
+                  value={html}
+                  onChange={(e) => setHtml(e.target.value)}
+                  aria-label="Artboard HTML source"
+                  className="font-mono-code min-h-[420px] flex-1 rounded-[4px] p-[12px] text-[13px] leading-[20px]"
+                  style={{
+                    backgroundColor: "var(--code-bg)",
+                    border: "1px solid var(--border-strong)",
+                    color: "var(--ink)",
+                  }}
+                />
+                <div className="flex shrink-0 justify-end gap-[8px]">
+                  <button
+                    type="button"
+                    onClick={() => setEditingCode(false)}
+                    className="kt-btn-secondary h-[32px] shrink-0 px-[10px] text-[13px] leading-[18px] font-medium whitespace-nowrap"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveHtml()}
+                    className="kt-btn-primary h-[34px] shrink-0 px-[12px] text-[13px] leading-[18px] font-medium whitespace-nowrap"
+                  >
+                    Save artboard
+                  </button>
+                </div>
+              </motion.div>
+            ) : (
+              <motion.div
+                key="design-canvas"
+                className="mx-auto flex items-start justify-center"
+                data-scaled-canvas="true"
+                initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -8 }}
+                transition={prefersReducedMotion ? { duration: 0 } : { duration: 0.2 }}
+              >
+                <motion.div
+                  className="overflow-hidden"
+                  animate={{
+                    width: Math.round(initial.width * zoom),
+                    height: Math.round(initial.height * zoom),
+                  }}
+                  transition={zoomTransition}
+                  style={{ border: "1px solid var(--border-strong)" }}
+                >
+                  <DesignPreviewHtml
+                    html={html}
+                    zoom={zoom}
+                    width={initial.width}
+                    height={initial.height}
+                    reduceMotion={Boolean(prefersReducedMotion)}
+                  />
+                </motion.div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          <AnimatePresence>
+            {toast && (
+              <motion.div
+                key="design-toast"
+                role="status"
+                initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
+                transition={prefersReducedMotion ? { duration: 0 } : { duration: 0.2 }}
+                className="absolute top-[16px] right-[16px] rounded-[6px] px-[12px] py-[8px] text-[12px] leading-[18px] font-medium whitespace-nowrap"
+                style={{
+                  backgroundColor: "var(--surface)",
+                  border: "1px solid var(--border-strong)",
+                  color: "var(--ink)",
+                  boxShadow: "var(--shadow-floating)",
+                  maxWidth: "min(420px, calc(100% - 32px))",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                }}
+              >
+                {toast}
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+      </section>
+    </MotionConfig>
+  );
+};

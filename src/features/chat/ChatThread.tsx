@@ -1,0 +1,1576 @@
+import React, { useState, useEffect, useRef, memo, useCallback, useMemo } from "react";
+import { useShallow } from "zustand/react/shallow";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
+// KaTeX styles ship with the chat chunk only, so Home cold start never pays for them.
+import "katex/dist/katex.min.css";
+import { motion, AnimatePresence, MotionConfig } from "framer-motion";
+import {
+  ChevronDown,
+  ChevronUp,
+  ChevronRight,
+  Copy,
+  Check,
+  ArrowDown,
+  RotateCcw,
+  WrapText,
+  Download,
+  GitFork,
+  Pencil,
+  Search,
+  X,
+  FileText,
+  Presentation,
+  Table2,
+  Palette,
+  PenTool,
+} from "lucide-react";
+import type { Artifact, Message } from "../../lib/types";
+import { useKotobaStore, type StreamingState, type ToolCallRecord } from "../../lib/store";
+import { openPathInDefaultApp } from "../../lib/ipc";
+import { KotobaLogo } from "../../theme/KotobaLogo";
+import { strataWave } from "../../theme/strata";
+import { WidgetRenderer, MermaidBlock } from "../openui/WidgetRenderer";
+
+interface ChatThreadProps {
+  messages: Message[];
+  streaming?: StreamingState;
+  compact?: boolean;
+}
+
+const ORBIT_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
+
+function parseToolCalls(json: string | null): ToolCallRecord[] {
+  if (!json) return [];
+  try {
+    const parsed = JSON.parse(json);
+    return Array.isArray(parsed) ? (parsed as ToolCallRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+const LiveStrataWave: React.FC = () => {
+  const [step, setStep] = useState(0);
+  useEffect(() => {
+    const id = window.setInterval(() => setStep((s) => (s + 1) % 9), 105);
+    return () => window.clearInterval(id);
+  }, []);
+  return (
+    <span
+      className="font-mono-code text-[11px] leading-[16px] tracking-[0.08em]"
+      style={{ color: "var(--presence)" }}
+      aria-hidden="true"
+    >
+      {strataWave(step)}
+    </span>
+  );
+};
+
+const ThinkingDisclosure: React.FC<{ thinking: string; live?: boolean }> = ({
+  thinking,
+  live,
+}) => {
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    if (!live) {
+      setOpen(false);
+    }
+  }, [live]);
+
+  const wordCount = thinking.trim() ? thinking.trim().split(/\s+/).length : 0;
+
+  return (
+    <div className="mb-[10px]">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="kt-transition inline-flex h-[26px] items-center gap-[6px] rounded-[6px] px-[8px] text-left text-[12px] leading-[16px] font-medium hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+        style={{ color: "var(--muted)" }}
+      >
+        {open ? (
+          <ChevronDown className="h-[13px] w-[13px] shrink-0" strokeWidth={1.75} aria-hidden="true" />
+        ) : (
+          <ChevronRight className="h-[13px] w-[13px] shrink-0" strokeWidth={1.75} aria-hidden="true" />
+        )}
+        <span className="font-mono-code text-[11.5px]">
+          {live ? "reasoning" : "thought process"}
+        </span>
+        {live ? (
+          <LiveStrataWave />
+        ) : wordCount > 0 ? (
+          <span className="font-mono-code tabular-nums text-[11px]" style={{ color: "var(--muted)" }}>
+            · {wordCount}w
+          </span>
+        ) : null}
+      </button>
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.2, ease: ORBIT_EASE }}
+            className="overflow-hidden"
+          >
+            <div
+              data-selectable="true"
+              className="ml-[12px] mt-[6px] max-h-[220px] overflow-y-auto border-l pl-[12px] text-[12.5px] leading-[19px] whitespace-pre-wrap"
+              style={{
+                borderColor: "var(--border-strong)",
+                color: "var(--muted)",
+              }}
+            >
+              {thinking}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+};
+
+const ToolCallsDisclosure: React.FC<{ toolCalls: ToolCallRecord[]; live?: boolean }> = ({
+  toolCalls,
+  live,
+}) => {
+  const [open, setOpen] = useState(false);
+  const [expandedToolId, setExpandedToolId] = useState<string | null>(null);
+
+  if (toolCalls.length === 0) return null;
+  const activeTool = live ? toolCalls[toolCalls.length - 1] : null;
+
+  return (
+    <div className="mb-[10px]">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="kt-transition inline-flex h-[26px] items-center gap-[6px] rounded-[6px] px-[8px] text-left text-[12px] leading-[16px] font-medium hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+        style={{ color: "var(--ink-secondary)" }}
+      >
+        {open ? (
+          <ChevronDown className="h-[13px] w-[13px] shrink-0" strokeWidth={1.75} aria-hidden="true" />
+        ) : (
+          <ChevronRight className="h-[13px] w-[13px] shrink-0" strokeWidth={1.75} aria-hidden="true" />
+        )}
+        <span className="font-mono-code text-[11.5px]">
+          {live && activeTool
+            ? `running ${activeTool.name}`
+            : `used ${toolCalls.length} tool${toolCalls.length === 1 ? "" : "s"}`}
+        </span>
+        {live && <LiveStrataWave />}
+      </button>
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.2, ease: ORBIT_EASE }}
+            className="overflow-hidden"
+          >
+            <div
+              className="ml-[12px] mt-[6px] flex flex-col gap-[4px] border-l pl-[12px]"
+              style={{ borderColor: "var(--border-strong)" }}
+            >
+              {toolCalls.map((tc) => {
+                const isExpanded = expandedToolId === tc.tool_call_id;
+                return (
+                  <div key={tc.tool_call_id} className="flex flex-col">
+                    <button
+                      type="button"
+                      onClick={() => setExpandedToolId(isExpanded ? null : tc.tool_call_id)}
+                      aria-expanded={isExpanded}
+                      className="kt-transition flex min-h-[26px] w-full items-center gap-[6px] rounded-[6px] px-[6px] text-left text-[12px] leading-[16px] hover:bg-[var(--surface-hover)]"
+                    >
+                      {isExpanded ? (
+                        <ChevronDown className="h-[12px] w-[12px] shrink-0" style={{ color: "var(--muted)" }} />
+                      ) : (
+                        <ChevronRight className="h-[12px] w-[12px] shrink-0" style={{ color: "var(--muted)" }} />
+                      )}
+                      <span className="font-mono-code shrink-0 font-medium" style={{ color: "var(--ink)" }}>
+                        {tc.name}
+                      </span>
+                      {tc.result_summary && (
+                        <span className="min-w-0 flex-1 truncate" style={{ color: "var(--muted)" }}>
+                          — {tc.result_summary}
+                        </span>
+                      )}
+                    </button>
+                    {isExpanded && (tc.args_json || tc.result_summary) && (
+                      <pre
+                        data-selectable="true"
+                        className="font-mono-code mb-[4px] ml-[18px] mt-[2px] max-h-[180px] overflow-auto rounded-[6px] p-[8px] text-[11px] leading-[16px] whitespace-pre-wrap break-words"
+                        style={{
+                          backgroundColor: "var(--code-bg)",
+                          border: "1px solid var(--border)",
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        {tc.result_summary || tc.args_json}
+                      </pre>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+};
+
+const CodeBlock: React.FC<{ language: string; code: string; children: React.ReactNode }> = ({
+  language,
+  code,
+  children,
+}) => {
+  const [copied, setCopied] = useState(false);
+  const [wrapped, setWrapped] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  return (
+    <div
+      className="my-[16px] overflow-hidden rounded-[10px]"
+      style={{
+        backgroundColor: "var(--code-bg)",
+        border: "1px solid var(--border)",
+        boxShadow: "var(--shadow-sheet)",
+      }}
+    >
+      <div
+        className="flex h-[32px] items-center justify-between gap-[8px] pl-[12px] pr-[6px]"
+        style={{
+          backgroundColor: "var(--surface-solid)",
+          borderBottom: "1px solid var(--border)",
+        }}
+      >
+        <span className="flex min-w-0 items-center gap-[7px]">
+          <span
+            className="h-[2px] w-[12px] shrink-0 rounded-full"
+            style={{ backgroundColor: "var(--presence-cyan)" }}
+            aria-hidden="true"
+          />
+          <span
+            className="font-mono-code truncate text-[11px] leading-[16px] tracking-[0.02em]"
+            style={{ color: "var(--muted)" }}
+          >
+            {language || "text"}
+          </span>
+        </span>
+        <span className="flex shrink-0 items-center gap-[2px]">
+          <button
+            type="button"
+            onClick={() => setWrapped((w) => !w)}
+            aria-label={wrapped ? "Disable code line wrap" : "Enable code line wrap"}
+            aria-pressed={wrapped}
+            title={wrapped ? "Disable line wrap" : "Wrap long lines"}
+            data-testid="code-wrap-toggle"
+            className="kt-btn-secondary flex h-[24px] items-center gap-[4px] px-[6px] text-[11px] leading-[16px] font-medium"
+            style={{ color: wrapped ? "var(--accent)" : undefined }}
+          >
+            <WrapText className="h-[12px] w-[12px]" strokeWidth={1.8} />
+            <span>Wrap</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleCopy()}
+            aria-label={copied ? "Code copied" : "Copy code"}
+            className="kt-btn-secondary flex h-[24px] items-center gap-[4px] px-[6px] text-[11px] leading-[16px] font-medium"
+          >
+            {copied ? (
+              <>
+                <Check className="h-[12px] w-[12px]" style={{ color: "var(--presence-mint)" }} />
+                <span style={{ color: "var(--presence-mint)" }}>Copied</span>
+              </>
+            ) : (
+              <>
+                <Copy className="h-[12px] w-[12px]" strokeWidth={1.8} />
+                <span>Copy</span>
+              </>
+            )}
+          </button>
+        </span>
+      </div>
+      <pre
+        className={`font-mono-code p-[14px] text-[13px] leading-[20.5px] ${
+          wrapped ? "whitespace-pre-wrap break-words" : "overflow-x-auto"
+        }`}
+      >
+        {children}
+      </pre>
+    </div>
+  );
+};
+
+function isNumericCell(children: React.ReactNode): boolean {
+  if (typeof children === "number") return true;
+  if (Array.isArray(children)) {
+    const parts = children.filter((c) => c !== null && c !== undefined);
+    return parts.length === 1 && isNumericCell(parts[0] as React.ReactNode);
+  }
+  if (typeof children !== "string") return false;
+  const text = children.trim();
+  return text !== "" && /^[-+]?[$€£¥]?[\d,]+(\.\d+)?%?$/.test(text);
+}
+
+/**
+ * Markdown (remark-gfm + remark-math + rehype-katex) cost is super-linear in
+ * response length, so re-parsing the whole growing response on every rAF
+ * store flush dominates live-stream frame time. While streaming we flip the
+ * rendered snapshot at most every 120ms (~8fps — still continuously readable)
+ * instead of ~60fps, and flush the exact final text synchronously when the
+ * stream ends. Committed renders are never throttled, so the final markdown
+ * and widget output is byte-for-byte the full response. Selection, find, and
+ * offscreen scroll anchoring are untouched: the thread still receives every
+ * raw delta for scroll decisions, only the parse is throttled.
+ */
+const STREAMING_MARKDOWN_INTERVAL_MS = 120;
+
+function useThrottledStreamingContent(content: string, streaming: boolean): string {
+  const [rendered, setRendered] = useState(content);
+  const latestRef = useRef(content);
+  const renderedRef = useRef(content);
+  latestRef.current = content;
+
+  const apply = useCallback((value: string) => {
+    if (renderedRef.current === value) return;
+    renderedRef.current = value;
+    setRendered(value);
+  }, []);
+
+  useEffect(() => {
+    if (!streaming) return;
+    // First chunk paints immediately; later snapshots follow the interval.
+    apply(latestRef.current);
+    const id = window.setInterval(() => {
+      apply(latestRef.current);
+    }, STREAMING_MARKDOWN_INTERVAL_MS);
+    return () => window.clearInterval(id);
+  }, [streaming, apply]);
+
+  // Committed path returns the raw final text synchronously (no state tick),
+  // so completion/cancellation never renders a stale throttled snapshot.
+  if (!streaming) {
+    renderedRef.current = content;
+    return content;
+  }
+  return rendered;
+}
+
+/**
+ * Rich markdown, isolated behind memo() so it re-parses only when the
+ * *displayed* text (or streaming flag) actually changes. The wrapper
+ * (MarkdownBody) still receives every raw delta — so without this child,
+ * ReactMarkdown would re-run and rebuild its plugin/component props on
+ * every delta even when the throttled snapshot is unchanged.
+ */
+const RichMarkdown: React.FC<{ text: string; streaming: boolean }> = memo(({
+  text,
+  streaming,
+}) => {
+  return (
+    <>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeKatex]}
+        components={{
+          h1: ({ children }) => (
+            <h1 className="mb-[10px] mt-[26px] text-[22px] leading-[29px] font-semibold tracking-[-0.02em] first:mt-0">
+              {children}
+            </h1>
+          ),
+          h2: ({ children }) => (
+            <h2 className="mb-[8px] mt-[24px] text-[18px] leading-[25px] font-semibold tracking-[-0.012em] first:mt-0">
+              {children}
+            </h2>
+          ),
+          h3: ({ children }) => (
+            <h3 className="mb-[6px] mt-[20px] text-[15.5px] leading-[22px] font-semibold tracking-[-0.005em] first:mt-0">
+              {children}
+            </h3>
+          ),
+          h4: ({ children }) => (
+            <h4
+              className="font-mono-code mb-[6px] mt-[18px] text-[11.5px] leading-[16px] font-semibold uppercase tracking-[0.08em] first:mt-0"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              {children}
+            </h4>
+          ),
+          p: ({ children }) => <p className="mb-[14px] last:mb-0">{children}</p>,
+          strong: ({ children }) => <strong className="font-semibold">{children}</strong>,
+          a: ({ href, children }) => {
+            const isLocalFile = Boolean(
+              href && (/^[a-zA-Z]:[\\/]/.test(href) || href.startsWith("file://") || href.startsWith("/Users/")),
+            );
+            return (
+              <a
+                href={href}
+                target={isLocalFile ? undefined : "_blank"}
+                rel={isLocalFile ? undefined : "noreferrer"}
+                onClick={
+                  isLocalFile && href
+                    ? (e) => {
+                        e.preventDefault();
+                        const cleanPath = href.replace(/^file:\/\/\/?/i, "");
+                        void openPathInDefaultApp(decodeURIComponent(cleanPath));
+                      }
+                    : undefined
+                }
+                className="underline decoration-[1px] underline-offset-[3px] transition-colors hover:decoration-2"
+                style={{ color: "var(--accent)" }}
+              >
+                {children}
+              </a>
+            );
+          },
+          hr: () => (
+            <hr
+              className="my-[22px] h-px w-full border-0"
+              style={{
+                background:
+                  "linear-gradient(to right, transparent, var(--border-strong) 18%, var(--border-strong) 82%, transparent)",
+              }}
+            />
+          ),
+          ul: ({ children }) => (
+            <ul className="mb-[14px] list-disc space-y-[6px] pl-[21px] last:mb-0">{children}</ul>
+          ),
+          ol: ({ children }) => (
+            <ol className="mb-[14px] list-decimal space-y-[6px] pl-[21px] last:mb-0">{children}</ol>
+          ),
+          li: ({ children }) => (
+            <li className="pl-[2px] [&>p:last-child]:mb-0">{children}</li>
+          ),
+          blockquote: ({ children }) => (
+            <blockquote
+              className="my-[16px] border-l-2 py-[1px] pl-[15px] italic"
+              style={{
+                borderColor: "var(--accent)",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              {children}
+            </blockquote>
+          ),
+          pre: ({ children }) => {
+            const child = React.Children.only(children) as React.ReactElement<{
+              className?: string;
+              children?: React.ReactNode;
+            }> | null;
+            const cls = child?.props?.className ?? "";
+            const rawText = String(child?.props?.children ?? "").replace(/\n$/, "");
+            if (cls.includes("language-kotoba-widget")) {
+              return <WidgetRenderer raw={rawText.trim()} />;
+            }
+            if (cls.includes("language-mermaid")) {
+              return <MermaidBlock code={rawText.trim()} />;
+            }
+            const langMatch = cls.match(/language-([a-zA-Z0-9_-]+)/);
+            return (
+              <CodeBlock language={langMatch?.[1] ?? "text"} code={rawText}>
+                {children}
+              </CodeBlock>
+            );
+          },
+          code: ({ className, children, ...props }) => {
+            const isBlock = Boolean(className?.includes("language-"));
+            if (isBlock) {
+              return (
+                <code className={className} {...props}>
+                  {children}
+                </code>
+              );
+            }
+            return (
+              <code
+                className="font-mono-code rounded-[4px] px-[5px] py-[1.5px] text-[13px] leading-[20px]"
+                style={{
+                  backgroundColor: "var(--code-bg)",
+                  border: "1px solid var(--border)",
+                  color: "var(--ink)",
+                }}
+                {...props}
+              >
+                {children}
+              </code>
+            );
+          },
+          table: ({ children }) => (
+            <div
+              className="my-[16px] overflow-x-auto rounded-[9px]"
+              style={{
+                border: "1px solid var(--border)",
+                backgroundColor: "var(--surface-solid)",
+              }}
+            >
+              <table className="w-full border-collapse text-[13px] leading-[20px]">
+                {children}
+              </table>
+            </div>
+          ),
+          thead: ({ children }) => (
+            <thead style={{ backgroundColor: "var(--surface-2)" }}>{children}</thead>
+          ),
+          th: ({ children }) => (
+            <th
+              className="font-mono-code h-[34px] px-[11px] py-[6px] text-left text-[11px] leading-[16px] font-semibold uppercase tracking-[0.05em] last:border-r-0"
+              style={{
+                backgroundColor: "var(--surface-2)",
+                borderBottom: "1px solid var(--border-strong)",
+                borderRight: "1px solid var(--border)",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              {children}
+            </th>
+          ),
+          td: ({ children }) => {
+            const numeric = isNumericCell(children);
+            return (
+              <td
+                className={`px-[11px] py-[7px] align-top last:border-r-0 ${
+                  numeric ? "font-mono-code tabular-nums text-right" : "text-left"
+                }`}
+                style={{
+                  borderBottom: "1px solid var(--border)",
+                  borderRight: "1px solid var(--border)",
+                  color: numeric ? "var(--ink)" : "var(--ink-secondary)",
+                }}
+              >
+                {children}
+              </td>
+            );
+          },
+        }}
+      >
+        {text}
+      </ReactMarkdown>
+      {streaming && (
+        <motion.span
+          aria-hidden="true"
+          animate={{ opacity: [1, 0.2, 1] }}
+          transition={{ duration: 0.9, repeat: Infinity, ease: "easeInOut" }}
+          className="ml-[3px] inline-block h-[15px] w-[2px] align-middle"
+          style={{ backgroundColor: "var(--presence-cyan)" }}
+        />
+      )}
+    </>
+  );
+});
+RichMarkdown.displayName = "RichMarkdown";
+
+const MarkdownBody: React.FC<{ content: string; streaming?: boolean }> = memo(({
+  content,
+  streaming = false,
+}) => {
+  const throttledContent = useThrottledStreamingContent(content, streaming);
+  return (
+    <div
+      data-selectable="true"
+      className="kotoba-prose min-w-0 break-words text-[15px] leading-[1.7]"
+      style={{ color: "var(--ink)" }}
+    >
+      <RichMarkdown text={throttledContent} streaming={streaming} />
+    </div>
+  );
+});
+MarkdownBody.displayName = "MarkdownBody";
+
+const InlineArtifactCard: React.FC<{ artifact: Artifact; onOpen: (id: string) => void }> = ({
+  artifact,
+  onOpen,
+}) => {
+  const meta =
+    artifact.kind === "slides"
+      ? { label: "Slides Studio", color: "var(--studio-slides)", icon: <Presentation className="h-4 w-4 shrink-0" strokeWidth={1.75} /> }
+      : artifact.kind === "sheet"
+        ? { label: "Sheets Studio", color: "var(--studio-sheet)", icon: <Table2 className="h-4 w-4 shrink-0" strokeWidth={1.75} /> }
+        : artifact.kind === "design"
+          ? { label: "Design Studio", color: "var(--studio-design)", icon: <Palette className="h-4 w-4 shrink-0" strokeWidth={1.75} /> }
+          : artifact.kind === "whiteboard"
+            ? { label: "Whiteboard", color: "var(--studio-whiteboard)", icon: <PenTool className="h-4 w-4 shrink-0" strokeWidth={1.75} /> }
+            : { label: "Docs Studio", color: "var(--studio-doc)", icon: <FileText className="h-4 w-4 shrink-0" strokeWidth={1.75} /> };
+
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(artifact.id)}
+      data-testid={`inline-artifact-card-${artifact.kind}`}
+      className="ap-glass kt-transition flex w-full items-center justify-between gap-[10px] rounded-[10px] px-[14px] py-[11px] text-left hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]"
+      style={{
+        border: "1px solid var(--border)",
+      }}
+    >
+      <div className="flex min-w-0 items-center gap-[10px]">
+        <span style={{ color: meta.color }} aria-hidden="true">
+          {meta.icon}
+        </span>
+        <div className="min-w-0">
+          <div
+            className="truncate text-[13.5px] leading-[18px] font-medium"
+            style={{ color: "var(--ink)" }}
+          >
+            {artifact.title}
+          </div>
+          <div
+            className="font-mono-code text-[11px] leading-[16px]"
+            style={{ color: "var(--muted)" }}
+          >
+            {meta.label}
+          </div>
+        </div>
+      </div>
+      <span
+        className="shrink-0 text-[12px] leading-[16px] font-medium"
+        style={{ color: "var(--accent)" }}
+      >
+        Open
+      </span>
+    </button>
+  );
+};
+
+interface UserMessageRowProps {
+  msg: Message;
+  topGap: string;
+  compact: boolean;
+  isEditing: boolean;
+  editTextValue: string;
+  isHighlighted: boolean;
+  isStreaming: boolean;
+  isForking: boolean;
+  isForked: boolean;
+  onStartEdit: (msg: Message) => void;
+  onCancelEdit: () => void;
+  onEditTextChange: React.Dispatch<React.SetStateAction<string>>;
+  onEditSave: (messageId: string, rawText: string) => void;
+  onFork: (msg: Message) => void;
+}
+
+const UserMessageRow: React.FC<UserMessageRowProps> = memo(({
+  msg,
+  topGap,
+  compact,
+  isEditing,
+  editTextValue,
+  isHighlighted,
+  isStreaming,
+  isForking,
+  isForked,
+  onStartEdit,
+  onCancelEdit,
+  onEditTextChange,
+  onEditSave,
+  onFork,
+}) => {
+  return (
+    <motion.div
+      data-message-id={msg.id}
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.2, ease: ORBIT_EASE }}
+      className={`group flex flex-col items-end ${topGap}`}
+      style={
+        isHighlighted
+          ? { boxShadow: "0 0 0 2px var(--accent)", borderRadius: "18px" }
+          : undefined
+      }
+    >
+      {isEditing ? (
+        <div
+          className={`flex w-full flex-col gap-[6px] ${
+            compact ? "max-w-[92%]" : "max-w-[min(78%,520px)]"
+          }`}
+        >
+          <textarea
+            data-testid={`edit-input-${msg.id}`}
+            value={editTextValue}
+            onChange={(e) => onEditTextChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                void onEditSave(msg.id, editTextValue);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                onCancelEdit();
+              }
+            }}
+            aria-label="Edit message"
+            autoFocus
+            rows={3}
+            className="ap-glass w-full resize-y rounded-[12px] px-[12px] py-[10px] text-[14px] leading-[21px] focus:outline-none"
+            style={{
+              backgroundColor: "var(--surface-2)",
+              border: "1px solid var(--border-strong)",
+              color: "var(--ink)",
+            }}
+          />
+          <div className="flex justify-end gap-[4px]">
+            <button
+              type="button"
+              onClick={() => onCancelEdit()}
+              data-testid={`edit-cancel-${msg.id}`}
+              className="kt-btn-secondary flex h-[28px] items-center px-[10px] text-[12px] leading-[16px] font-medium"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => void onEditSave(msg.id, editTextValue)}
+              disabled={!editTextValue.trim() || isStreaming}
+              data-testid={`edit-save-${msg.id}`}
+              className="kt-btn-primary flex h-[28px] items-center px-[10px] text-[12px] leading-[16px] font-medium disabled:opacity-50"
+            >
+              Save & Send
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div
+            data-selectable="true"
+            className={`ap-glass rounded-[18px] rounded-br-[6px] px-[16px] py-[10px] text-[14.5px] leading-[1.6] whitespace-pre-wrap break-words ${
+              compact ? "max-w-[92%]" : "max-w-[min(78%,520px)]"
+            }`}
+            style={{
+              backgroundColor: "var(--surface-2)",
+              border: "1px solid var(--border)",
+              color: "var(--ink)",
+            }}
+          >
+            {msg.content}
+          </div>
+          {/* Quiet hover action row: Edit & Resend + Fork */}
+          <div className="mt-[4px] flex h-[24px] items-center gap-[2px] opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
+            <button
+              type="button"
+              onClick={() => onStartEdit(msg)}
+              aria-label="Edit and resend message"
+              title="Edit and resend"
+              data-testid={`edit-${msg.id}`}
+              className="kt-btn-secondary flex h-[24px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium"
+            >
+              <Pencil className="h-[12px] w-[12px]" strokeWidth={1.8} />
+              <span>Edit</span>
+            </button>
+            <span
+              aria-hidden="true"
+              className="mx-[2px] h-[12px] w-px"
+              style={{ backgroundColor: "var(--border)" }}
+            />
+            <button
+              type="button"
+              onClick={() => void onFork(msg)}
+              disabled={isStreaming || isForking}
+              aria-label="Fork conversation from this message"
+              title="Fork a new conversation from this message"
+              data-testid={`fork-${msg.id}`}
+              className="kt-btn-secondary flex h-[24px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium disabled:opacity-50"
+            >
+              <GitFork
+                className={`h-[12px] w-[12px] ${isForking ? "animate-spin" : ""}`}
+                strokeWidth={1.8}
+              />
+              <span>{isForked ? "Forked" : "Fork"}</span>
+            </button>
+          </div>
+        </>
+      )}
+    </motion.div>
+  );
+});
+UserMessageRow.displayName = "UserMessageRow";
+
+interface AssistantMessageRowProps {
+  msg: Message;
+  topGap: string;
+  isLast: boolean;
+  isHighlighted: boolean;
+  isStreaming: boolean;
+  canRegenerate: boolean;
+  isCopied: boolean;
+  isRegenerating: boolean;
+  isForking: boolean;
+  isForked: boolean;
+  activeModelName: string;
+  artifactsForRow: Artifact[] | undefined;
+  live: StreamingState | undefined;
+  onCopy: (id: string, text: string) => void;
+  onRegenerate: (id: string) => void;
+  onFork: (msg: Message) => void;
+  onOpenArtifact: (id: string) => void;
+}
+
+const AssistantMessageRow: React.FC<AssistantMessageRowProps> = memo(({
+  msg,
+  topGap,
+  isLast,
+  isHighlighted,
+  isStreaming,
+  canRegenerate,
+  isCopied,
+  isRegenerating,
+  isForking,
+  isForked,
+  activeModelName,
+  artifactsForRow,
+  live,
+  onCopy,
+  onRegenerate,
+  onFork,
+  onOpenArtifact,
+}) => {
+  const isLastAssistant = live !== undefined;
+  const displayContent = live ? live.text : msg.content;
+  const displayThinking = live ? live.thinking : msg.thinking ?? "";
+  const displayTools = live ? live.toolCalls : parseToolCalls(msg.tool_calls_json);
+  const rowArtifacts = artifactsForRow ?? [];
+  const hasRenderableBody = Boolean(
+    displayContent ||
+      displayThinking ||
+      displayTools.length > 0 ||
+      isLastAssistant ||
+      (isLast && rowArtifacts.length > 0),
+  );
+  if (!hasRenderableBody) return null;
+
+  return (
+    <motion.article
+      data-message-id={msg.id}
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.22, ease: ORBIT_EASE }}
+      className={`group flex flex-col ${topGap}`}
+      style={
+        isHighlighted
+          ? { boxShadow: "0 0 0 2px var(--accent)", borderRadius: "12px" }
+          : undefined
+      }
+    >
+      {/* Clean editorial assistant byline */}
+      <div className="mb-[10px] flex items-center gap-[8px]">
+        <KotobaLogo size={16} thinking={isLastAssistant} />
+        <span
+          className="text-[12px] leading-[16px] font-medium tracking-[-0.005em]"
+          style={{ color: "var(--ink-secondary)" }}
+        >
+          {activeModelName}
+        </span>
+        {isLastAssistant && <LiveStrataWave />}
+      </div>
+
+      {/* Full-width breathable prose column (no left vertical line) */}
+      <div className="min-w-0">
+        {displayThinking && (
+          <ThinkingDisclosure
+            thinking={displayThinking}
+            live={isLastAssistant && !displayContent}
+          />
+        )}
+        {displayTools.length > 0 && (
+          <ToolCallsDisclosure
+            toolCalls={displayTools}
+            live={isLastAssistant && !displayContent}
+          />
+        )}
+        {displayContent ? (
+          <MarkdownBody content={displayContent} streaming={isLastAssistant} />
+        ) : isLastAssistant ? (
+          <span
+            className="font-mono-code text-[12px] leading-[20px]"
+            style={{ color: "var(--muted)" }}
+            role="status"
+          >
+            Drafting response…
+          </span>
+        ) : null}
+
+        {isLast && rowArtifacts.length > 0 && (
+          <div className="mt-[16px] flex flex-col gap-[8px]">
+            {rowArtifacts.map((art) => (
+              <InlineArtifactCard
+                key={art.id}
+                artifact={art}
+                onOpen={onOpenArtifact}
+              />
+            ))}
+          </div>
+        )}
+
+        {/* Quiet hover/focus action row (zero clutter at rest) */}
+        {!isLastAssistant && displayContent && (
+          <div className="mt-[8px] flex h-[28px] items-center gap-[2px] opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
+            <button
+              type="button"
+              onClick={() => void onCopy(msg.id, displayContent)}
+              aria-label={isCopied ? "Copied to clipboard" : "Copy response"}
+              className="kt-btn-secondary flex h-[26px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium"
+            >
+              {isCopied ? (
+                <>
+                  <Check
+                    className="h-[13px] w-[13px]"
+                    strokeWidth={2}
+                    style={{ color: "var(--presence-mint)" }}
+                  />
+                  <span style={{ color: "var(--presence-mint)" }}>Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-[13px] w-[13px]" strokeWidth={1.7} />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+            <span
+              aria-hidden="true"
+              className="mx-[2px] h-[12px] w-px"
+              style={{ backgroundColor: "var(--border)" }}
+            />
+            <button
+              type="button"
+              onClick={() => void onRegenerate(msg.id)}
+              disabled={!canRegenerate || isRegenerating}
+              aria-label="Regenerate response"
+              title={
+                canRegenerate
+                  ? "Re-send the prompt and generate a fresh response"
+                  : "Regenerate is available once this response finishes"
+              }
+              data-testid={`regenerate-${msg.id}`}
+              className="kt-btn-secondary flex h-[26px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium disabled:opacity-50"
+            >
+              <RotateCcw
+                className={`h-[13px] w-[13px] ${isRegenerating ? "animate-spin" : ""}`}
+                strokeWidth={1.7}
+              />
+              <span>{isRegenerating ? "Sending" : "Regenerate"}</span>
+            </button>
+            <span
+              aria-hidden="true"
+              className="mx-[2px] h-[12px] w-px"
+              style={{ backgroundColor: "var(--border)" }}
+            />
+            <button
+              type="button"
+              onClick={() => void onFork(msg)}
+              disabled={isStreaming || isForking}
+              aria-label="Fork conversation from this message"
+              title="Fork a new conversation from this message"
+              data-testid={`fork-${msg.id}`}
+              className="kt-btn-secondary flex h-[26px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium disabled:opacity-50"
+            >
+              <GitFork
+                className={`h-[13px] w-[13px] ${isForking ? "animate-spin" : ""}`}
+                strokeWidth={1.7}
+              />
+              <span>{isForked ? "Forked" : "Fork"}</span>
+            </button>
+          </div>
+        )}
+      </div>
+    </motion.article>
+  );
+});
+AssistantMessageRow.displayName = "AssistantMessageRow";
+
+export const ChatThread: React.FC<ChatThreadProps> = ({
+  messages,
+  streaming,
+  compact = false,
+}) => {
+  const {
+    artifacts,
+    conversations,
+    activeConversationId,
+    openArtifact,
+    models,
+    selectedModelId,
+    editAndResendMessage,
+    regenerateFromMessage,
+    forkAtMessage,
+  } = useKotobaStore(
+    useShallow((s) => ({
+      artifacts: s.artifacts,
+      conversations: s.conversations,
+      activeConversationId: s.activeConversationId,
+      openArtifact: s.openArtifact,
+      models: s.models,
+      selectedModelId: s.selectedModelId,
+      editAndResendMessage: s.editAndResendMessage,
+      regenerateFromMessage: s.regenerateFromMessage,
+      forkAtMessage: s.forkAtMessage,
+    })),
+  );
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editText, setEditText] = useState("");
+  const [forkingId, setForkingId] = useState<string | null>(null);
+  const [forkedId, setForkedId] = useState<string | null>(null);
+  const [exported, setExported] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findCurrent, setFindCurrent] = useState(0);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const [isAtBottom, setIsAtBottom] = useState(true);
+  const [hasOffscreenUpdate, setHasOffscreenUpdate] = useState(false);
+
+  const convArtifacts = activeConversationId
+    ? artifacts.filter((a) => a.conversation_id === activeConversationId)
+    : [];
+  const activeModelName =
+    models.find((m) => m.id === selectedModelId)?.display_name ?? "Apsis";
+  const conversationTitle =
+    conversations.find((c) => c.id === activeConversationId)?.title?.trim() ||
+    messages.find((m) => m.role === "user")?.content.trim().slice(0, 60) ||
+    "Chat";
+
+  // --- Find-in-Chat: case-insensitive matches over content + thinking ---
+  const findMatches = useMemo(() => {
+    const q = findQuery.trim().toLowerCase();
+    if (!q) return [] as string[];
+    return messages
+      .filter(
+        (m) =>
+          (m.content ?? "").toLowerCase().includes(q) ||
+          (m.thinking ?? "").toLowerCase().includes(q),
+      )
+      .map((m) => m.id);
+  }, [messages, findQuery]);
+
+  // Indexed by message position: whether a preceding user message exists
+  // (i.e. the assistant turn has a prompt to regenerate from). Memoized on
+  // messages only so streaming frames never rescan the transcript.
+  const hasPrecedingUser = useMemo(() => {
+    const flags: boolean[] = new Array(messages.length);
+    let seenUser = false;
+    for (let i = 0; i < messages.length; i += 1) {
+      flags[i] = seenUser;
+      if (messages[i].role === "user") seenUser = true;
+    }
+    return flags;
+  }, [messages]);
+
+  useEffect(() => {
+    setFindCurrent(0);
+  }, [findQuery]);
+
+  useEffect(() => {
+    if (!highlightId) return;
+    const t = window.setTimeout(() => setHighlightId(null), 1400);
+    return () => window.clearTimeout(t);
+  }, [highlightId]);
+
+  useEffect(() => {
+    if (findOpen) {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    }
+  }, [findOpen]);
+
+  // Ctrl/Cmd+F opens Find-in-Chat while the thread is mounted.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setFindOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const pinnedRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const programmaticScrollRef = useRef(false);
+  const scrollRafRef = useRef<number | null>(null);
+  const prevMsgCountRef = useRef(messages.length);
+
+  const scrollToBottomInstant = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const target = scrollRef.current;
+      if (!target || !pinnedRef.current) return;
+      programmaticScrollRef.current = true;
+      target.scrollTop = target.scrollHeight;
+      lastScrollTopRef.current = target.scrollTop;
+      window.requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+      });
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
+
+  // Throttled markdown repaints lag raw deltas: a raw-delta scroll can run
+  // before the paint (scrollHeight not yet grown) and a trailing throttled
+  // tick after the last delta (stall) would never scroll. Observing the
+  // thread content height follows *paints* — RO fires after layout of each
+  // throttled paint. Only when pinned, so offscreen reading is preserved.
+  useEffect(() => {
+    const el = contentRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (pinnedRef.current) scrollToBottomInstant();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [scrollToBottomInstant]);
+
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || programmaticScrollRef.current) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const scrolledUp = el.scrollTop < lastScrollTopRef.current - 4;
+    lastScrollTopRef.current = el.scrollTop;
+
+    if (scrolledUp && distance > 44) {
+      pinnedRef.current = false;
+      setIsAtBottom(false);
+    } else if (distance <= 36) {
+      pinnedRef.current = true;
+      setIsAtBottom(true);
+      setHasOffscreenUpdate(false);
+    }
+  }, []);
+
+  // Re-pin when user sends a new message or switches conversation
+  useEffect(() => {
+    pinnedRef.current = true;
+    setIsAtBottom(true);
+    setHasOffscreenUpdate(false);
+    scrollToBottomInstant();
+  }, [activeConversationId, scrollToBottomInstant]);
+
+  useEffect(() => {
+    const countIncreased = messages.length > prevMsgCountRef.current;
+    prevMsgCountRef.current = messages.length;
+    if (countIncreased) {
+      const last = messages[messages.length - 1];
+      if (last?.role === "user") {
+        pinnedRef.current = true;
+        setIsAtBottom(true);
+        setHasOffscreenUpdate(false);
+      }
+    }
+    if (pinnedRef.current) {
+      scrollToBottomInstant();
+    } else if (streaming?.isStreaming || countIncreased) {
+      setHasOffscreenUpdate(true);
+    }
+  }, [
+    messages.length,
+    streaming?.text,
+    streaming?.thinking,
+    streaming?.toolCalls.length,
+    streaming?.isStreaming,
+    scrollToBottomInstant,
+    messages,
+  ]);
+
+  const jumpToLatest = () => {
+    pinnedRef.current = true;
+    setHasOffscreenUpdate(false);
+    setIsAtBottom(true);
+    const el = scrollRef.current;
+    if (el) {
+      programmaticScrollRef.current = true;
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      window.setTimeout(() => {
+        programmaticScrollRef.current = false;
+        if (scrollRef.current) lastScrollTopRef.current = scrollRef.current.scrollTop;
+      }, 320);
+    } else {
+      bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
+  };
+
+  const handleCopy = useCallback(async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  }, []);
+
+  /* Regenerate truncates the preceding user prompt (and everything after
+     it) and re-sends it via the store, so the response is replaced cleanly
+     in place instead of duplicated. */
+  const handleRegenerate = useCallback(async (assistantId: string) => {
+    if (!activeConversationId || streaming?.isStreaming) return;
+    setRegeneratingId(assistantId);
+    setIsAtBottom(true);
+    try {
+      await regenerateFromMessage(activeConversationId, assistantId);
+    } finally {
+      setRegeneratingId(null);
+    }
+  }, [activeConversationId, streaming?.isStreaming, regenerateFromMessage]);
+
+  // --- Find-in-Chat navigation ---
+  const goToMatch = useCallback(
+    (idx: number) => {
+      if (findMatches.length === 0) return;
+      const wrapped =
+        ((idx % findMatches.length) + findMatches.length) % findMatches.length;
+      setFindCurrent(wrapped);
+      const id = findMatches[wrapped];
+      setHighlightId(id);
+      scrollRef.current
+        ?.querySelector(`[data-message-id="${id}"]`)
+        ?.scrollIntoView({ behavior: "smooth", block: "center" });
+    },
+    [findMatches],
+  );
+
+  const closeFind = useCallback(() => {
+    setFindOpen(false);
+    setFindQuery("");
+    setHighlightId(null);
+  }, []);
+
+  // --- Edit & Resend (user messages): truncates from the edited message
+  // and re-sends the new content via the store (clean in-place replace).
+  // Takes explicit (id, text) so the callback stays referentially stable
+  // across keystrokes/streaming frames and memoized rows can bail out. ---
+  const handleEditSave = useCallback(async (messageId: string, rawText: string) => {
+    const text = rawText.trim();
+    if (!text || !activeConversationId || streaming?.isStreaming) return;
+    setEditingId(null);
+    setEditText("");
+    pinnedRef.current = true;
+    setIsAtBottom(true);
+    await editAndResendMessage(activeConversationId, messageId, text);
+  }, [activeConversationId, streaming?.isStreaming, editAndResendMessage]);
+
+  const handleStartEdit = useCallback((msg: Message) => {
+    setEditingId(msg.id);
+    setEditText(msg.content);
+  }, []);
+
+  const handleCancelEdit = useCallback(() => {
+    setEditingId(null);
+  }, []);
+
+  // --- Fork/Branch: copies real message rows up to this message into a
+  // new conversation (store.forkAtMessage) and switches to it. ---
+  const handleFork = useCallback(async (msg: Message) => {
+    if (!activeConversationId || streaming?.isStreaming || forkingId) return;
+    setForkingId(msg.id);
+    try {
+      await forkAtMessage(activeConversationId, msg.id);
+      setForkedId(msg.id);
+      setTimeout(() => setForkedId(null), 2000);
+    } catch {
+      // Fork failures are silent — the chat stays on the original thread.
+    } finally {
+      setForkingId(null);
+    }
+  }, [activeConversationId, streaming?.isStreaming, forkingId, forkAtMessage]);
+
+  // --- Export Chat: full conversation as a clean Markdown download ---
+  const handleExport = () => {
+    const lines: string[] = [`# ${conversationTitle}`, "", "_Exported from Apsis_", ""];
+    messages.forEach((m) => {
+      lines.push(m.role === "user" ? "## User" : "## Apsis", "", m.content, "");
+      if (m.thinking) {
+        lines.push("<details><summary>Thinking</summary>", "", m.thinking, "", "</details>", "");
+      }
+    });
+    const md = lines.join("\n");
+    const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download =
+      `${conversationTitle.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "chat"}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setExported(true);
+    setTimeout(() => setExported(false), 2000);
+  };
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {/* Slim thread action bar (Find-in-Chat + Export Chat) */}
+        <div
+          aria-label="Chat actions"
+          className="flex h-[40px] shrink-0 items-center justify-between gap-[8px] px-[16px]"
+          style={{ borderBottom: "1px solid var(--border)" }}
+        >
+          <div
+            className="min-w-0 flex-1 truncate text-[12px] leading-[16px] font-medium"
+            style={{ color: "var(--muted)" }}
+          >
+            {conversationTitle}
+          </div>
+          <div className="flex shrink-0 items-center gap-[4px]">
+            <button
+              type="button"
+              onClick={() => setFindOpen((o) => !o)}
+              aria-label="Find in chat"
+              title="Find in chat (Ctrl+F)"
+              aria-pressed={findOpen}
+              data-testid="chat-find-toggle"
+              className="kt-btn-secondary flex h-[28px] w-[28px] items-center justify-center"
+              style={findOpen ? { color: "var(--accent)" } : undefined}
+            >
+              <Search className="h-[14px] w-[14px]" strokeWidth={1.8} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={handleExport}
+              disabled={messages.length === 0}
+              aria-label="Export chat as Markdown"
+              title="Export chat as Markdown"
+              data-testid="export-chat-btn"
+              className="kt-btn-secondary flex h-[28px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium disabled:opacity-50"
+            >
+              {exported ? (
+                <Check className="h-[13px] w-[13px]" strokeWidth={2} style={{ color: "var(--presence-mint)" }} />
+              ) : (
+                <Download className="h-[13px] w-[13px]" strokeWidth={1.8} />
+              )}
+              <span>{exported ? "Exported" : "Export"}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Find-in-Chat floating search pill (top-right) */}
+        {findOpen && (
+          <div
+            data-testid="chat-find-pill"
+            className="ap-glass absolute right-[12px] top-[48px] z-30 flex h-[36px] items-center gap-[2px] rounded-full py-[4px] pl-[10px] pr-[4px]"
+            style={{
+              border: "1px solid var(--border-strong)",
+              boxShadow: "var(--shadow-floating)",
+              backgroundColor: "var(--surface-solid)",
+            }}
+          >
+            <Search className="h-[14px] w-[14px] shrink-0" strokeWidth={1.8} style={{ color: "var(--muted)" }} aria-hidden="true" />
+            <input
+              ref={findInputRef}
+              data-testid="chat-find-input"
+              type="text"
+              value={findQuery}
+              onChange={(e) => setFindQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  goToMatch(e.shiftKey ? findCurrent - 1 : findCurrent + 1);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  closeFind();
+                }
+              }}
+              placeholder="Find in chat"
+              aria-label="Find in chat"
+              className="w-[150px] bg-transparent text-[13px] leading-[18px] focus:outline-none"
+              style={{ color: "var(--ink)" }}
+            />
+            <span
+              data-testid="chat-find-count"
+              className="font-mono-code min-w-[38px] text-center text-[11px] leading-[16px] tabular-nums"
+              style={{ color: "var(--muted)" }}
+              aria-live="polite"
+            >
+              {findQuery.trim()
+                ? findMatches.length > 0
+                  ? `${findCurrent + 1}/${findMatches.length}`
+                  : "0/0"
+                : "—"}
+            </span>
+            <button
+              type="button"
+              onClick={() => goToMatch(findCurrent - 1)}
+              disabled={findMatches.length === 0}
+              aria-label="Previous match"
+              title="Previous match"
+              data-testid="chat-find-prev"
+              className="kt-btn-icon flex h-[28px] w-[28px] items-center justify-center disabled:opacity-40"
+            >
+              <ChevronUp className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              onClick={() => goToMatch(findCurrent + 1)}
+              disabled={findMatches.length === 0}
+              aria-label="Next match"
+              title="Next match"
+              data-testid="chat-find-next"
+              className="kt-btn-icon flex h-[28px] w-[28px] items-center justify-center disabled:opacity-40"
+            >
+              <ChevronDown className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              onClick={closeFind}
+              aria-label="Close find"
+              title="Close (Esc)"
+              data-testid="chat-find-close"
+              className="kt-btn-icon flex h-[28px] w-[28px] items-center justify-center"
+            >
+              <X className="h-[14px] w-[14px]" strokeWidth={1.8} />
+            </button>
+          </div>
+        )}
+
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="min-h-0 flex-1 overflow-y-auto"
+        >
+          <div
+            ref={contentRef}
+            data-testid="chat-thread"
+            className={`mx-auto flex w-full max-w-[740px] flex-col pb-[32px] pt-[28px] ${
+              compact ? "px-[16px]" : "px-[28px]"
+            }`}
+          >
+            {messages.map((msg, idx) => {
+              const prevRole = idx > 0 ? messages[idx - 1].role : null;
+              const isNewTurn = prevRole === "assistant" && msg.role === "user";
+              const topGap = idx === 0 ? "" : isNewTurn ? "mt-[28px]" : "mt-[18px]";
+
+              const isLastAssistant =
+                msg.role === "assistant" &&
+                idx === messages.length - 1 &&
+                Boolean(streaming?.isStreaming);
+              const isLastMsg = idx === messages.length - 1;
+
+              if (msg.role === "user") {
+                const isEditing = editingId === msg.id;
+                return (
+                  <UserMessageRow
+                    key={msg.id}
+                    msg={msg}
+                    topGap={topGap}
+                    compact={compact}
+                    isEditing={isEditing}
+                    editTextValue={isEditing ? editText : ""}
+                    isHighlighted={highlightId === msg.id}
+                    isStreaming={Boolean(streaming?.isStreaming)}
+                    isForking={forkingId === msg.id}
+                    isForked={forkedId === msg.id}
+                    onStartEdit={handleStartEdit}
+                    onCancelEdit={handleCancelEdit}
+                    onEditTextChange={setEditText}
+                    onEditSave={handleEditSave}
+                    onFork={handleFork}
+                  />
+                );
+              }
+
+              const canRegenerate = Boolean(
+                hasPrecedingUser[idx] && !streaming?.isStreaming && activeConversationId,
+              );
+              return (
+                <AssistantMessageRow
+                  key={msg.id}
+                  msg={msg}
+                  topGap={topGap}
+                  isLast={isLastMsg}
+                  isHighlighted={highlightId === msg.id}
+                  isStreaming={Boolean(streaming?.isStreaming)}
+                  canRegenerate={canRegenerate}
+                  isCopied={copiedId === msg.id}
+                  isRegenerating={regeneratingId === msg.id}
+                  isForking={forkingId === msg.id}
+                  isForked={forkedId === msg.id}
+                  activeModelName={activeModelName}
+                  artifactsForRow={isLastMsg ? convArtifacts : undefined}
+                  live={isLastAssistant && streaming ? streaming : undefined}
+                  onCopy={handleCopy}
+                  onRegenerate={handleRegenerate}
+                  onFork={handleFork}
+                  onOpenArtifact={openArtifact}
+                />
+              );
+            })}
+
+            {streaming?.error && (
+              <motion.div
+                role="alert"
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.2, ease: ORBIT_EASE }}
+                className="ap-glass mt-[20px] rounded-[10px] p-[14px] text-[13px] leading-[20px]"
+                style={{
+                  backgroundColor: "var(--danger-bg)",
+                  color: "var(--danger)",
+                  border: "1px solid var(--danger)",
+                }}
+              >
+                {streaming.error}
+              </motion.div>
+            )}
+
+            <div ref={bottomRef} />
+          </div>
+        </div>
+
+        <AnimatePresence>
+          {hasOffscreenUpdate && !isAtBottom && (
+            <motion.div
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 8 }}
+              transition={{ duration: 0.18, ease: ORBIT_EASE }}
+              className="pointer-events-none absolute inset-x-0 bottom-[14px] flex justify-center"
+            >
+              <button
+                type="button"
+                onClick={jumpToLatest}
+                className="ap-glass kt-transition pointer-events-auto flex h-[32px] items-center gap-[6px] rounded-full px-[14px] text-[12px] leading-[16px] font-medium hover:bg-[var(--surface-hover)]"
+                style={{
+                  border: "1px solid var(--border-strong)",
+                  color: "var(--ink)",
+                  boxShadow: "var(--shadow-floating)",
+                }}
+              >
+                <ArrowDown className="h-[13px] w-[13px]" strokeWidth={1.8} aria-hidden="true" />
+                <span>Jump to latest</span>
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+    </MotionConfig>
+  );
+};

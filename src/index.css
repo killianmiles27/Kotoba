@@ -1,0 +1,916 @@
+@import "tailwindcss";
+
+/* ============================================================================
+ * Apsis Design System — Orbital Void & ASCII Saturn Strata
+ *   Void (Default): Abyssal #07070E space, cobalt/cyan ASCII strata,
+ *                   translucent obsidian panes, prismatic ring glints
+ *   Paper (Optional inside Docs / Light toggle): Cool instrument paper
+ * ============================================================================ */
+
+:root,
+[data-color-mode="dark"] {
+  color-scheme: dark;
+
+  --font-ui: "Golos Text", "Segoe UI Variable Text", "Segoe UI", "Noto Sans JP", sans-serif;
+  --font-serif: "Literata", Georgia, "Yu Mincho", serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+
+  /* Themeable Geometry & Material Tokens */
+  --radius-control: 6px;
+  --radius-card: 12px;
+  --radius-modal: 12px;
+  --radius-pill: 999px;
+  --glass-blur: 12px;
+
+  /* Abyssal Void Rail */
+  --rail-bg: #080912;
+  --rail-surface: #0e1122;
+  --rail-hover: #141932;
+  --rail-active: #1a2242;
+  --rail-border: #1a213b;
+  --rail-ink: #eaf1ff;
+  --rail-ink-secondary: #9fb3d9;
+  --rail-muted: #697da6;
+  --rail-accent: #67c7ff;
+
+  /* Void Ground & Translucent Obsidian Panes */
+  --bg: #07070e;
+  --bg-rail: #090a14;
+  --bg-elevated: #0d101f;
+  --surface: rgba(11, 14, 27, 0.84);
+  --surface-solid: #0d1020;
+  --surface-2: rgba(18, 24, 46, 0.88);
+  --surface-hover: rgba(26, 35, 66, 0.92);
+  --accent-soft: rgba(75, 134, 245, 0.18);
+
+  --preview-paper: #0b0e1c;
+  --preview-doc: rgba(75, 134, 245, 0.16);
+  --preview-slides: rgba(185, 130, 246, 0.16);
+  --preview-sheet: rgba(92, 229, 168, 0.14);
+  --preview-design: rgba(103, 213, 247, 0.15);
+  --preview-whiteboard: rgba(128, 166, 255, 0.16);
+
+  --border: #1c2440;
+  --border-strong: #2f3e6b;
+
+  --ink: #ecf2ff;
+  --ink-secondary: #a8b9dc;
+  --muted: #7688b0;
+
+  /* Stratosphere Cobalt & Glacial Cyan */
+  --accent: #64b8ff;
+  --accent-hover: #8fd0ff;
+  --accent-btn: #4f86f7;
+  --accent-btn-hover: #6498ff;
+  --accent-btn-active: #3d72e3;
+  --accent-btn-ink: #060913;
+  --focus-ring: #67d5f7;
+
+  /* Prismatic Ring Glints — Live AI Presence & Active Voice */
+  --presence: #b982f6;
+  --presence-cyan: #67d5f7;
+  --presence-mint: #5ce5a8;
+  --presence-soft: rgba(185, 130, 246, 0.18);
+  --presence-ink: #07070e;
+
+  /* Studio Desaturated Planetary Accents (never collide with semantic glints) */
+  --studio-doc: #8fb3ff;
+  --studio-slides: #f2a37a;
+  --studio-sheet: #7fd1b9;
+  --studio-design: #e58fd0;
+  --studio-whiteboard: #e8d48a;
+
+  --danger: #f87185;
+  --danger-bg: rgba(127, 29, 49, 0.35);
+  --success: #5ce5a8;
+  --warning: #f0c06c;
+
+  --code-bg: #080a16;
+
+  --caption-close: #c42b1c;
+  --caption-close-active: #a32316;
+  --caption-close-ink: #ffffff;
+
+  --canvas-grid: #1c2542;
+  --composer-tools: rgba(9, 11, 22, 0.9);
+  --doc-stage: #070811;
+  --chat-scrim: radial-gradient(ellipse 75% 75% at 50% 50%, rgba(7, 7, 14, 0.72) 0%, rgba(7, 7, 14, 0.25) 70%, transparent 100%);
+
+  --shadow-floating: 0 18px 42px -10px rgb(0 0 0 / 0.78);
+  --shadow-sheet: 0 1px 0 rgb(103 213 247 / 0.08);
+  --modal-scrim: rgba(4, 5, 12, 0.74);
+}
+
+[data-color-mode="light"] {
+  color-scheme: light;
+
+  /* Keep the committed deep-void rail even in Daylight mode */
+  --rail-bg: #0a0d1a;
+  --rail-surface: #121830;
+  --rail-hover: #192242;
+  --rail-active: #222e58;
+  --rail-border: #1e284a;
+  --rail-ink: #edf3ff;
+  --rail-ink-secondary: #a7b8db;
+  --rail-muted: #7688b0;
+  --rail-accent: #67c7ff;
+
+  --bg: #eef2f9;
+  --bg-rail: #e4eaf5;
+  --bg-elevated: #ffffff;
+  --surface: rgba(255, 255, 255, 0.92);
+  --surface-solid: #ffffff;
+  --surface-2: #e3e9f4;
+  --surface-hover: #d8e1f0;
+  --accent-soft: #dce8fc;
+
+  --preview-paper: #ffffff;
+  --preview-doc: #e5eeff;
+  --preview-slides: #f1e9fe;
+  --preview-sheet: #e2f7ee;
+  --preview-design: #e2f5fc;
+  --preview-whiteboard: #e6ecff;
+
+  --border: #ccd5e6;
+  --border-strong: #9fb0ce;
+
+  --ink: #0f1629;
+  --ink-secondary: #34415e;
+  --muted: #566587;
+
+  --accent: #2457d6;
+  --accent-hover: #1a43b0;
+  --accent-btn: #2457d6;
+  --accent-btn-hover: #1c47b8;
+  --accent-btn-active: #163999;
+  --accent-btn-ink: #ffffff;
+  --focus-ring: #2457d6;
+
+  --presence: #7c3aed;
+  --presence-cyan: #0891b2;
+  --presence-mint: #0f766e;
+  --presence-soft: #efe8ff;
+  --presence-ink: #ffffff;
+
+  --studio-doc: #2457d6;
+  --studio-slides: #7c3aed;
+  --studio-sheet: #0f766e;
+  --studio-design: #0284c7;
+  --studio-whiteboard: #3b4fd6;
+
+  --danger: #b91c1c;
+  --danger-bg: #fee2e2;
+  --success: #0f766e;
+  --warning: #a16207;
+
+  --code-bg: #eef2fa;
+
+  --caption-close: #c42b1c;
+  --caption-close-active: #a32316;
+  --caption-close-ink: #ffffff;
+
+  --canvas-grid: #cfd9eb;
+  --composer-tools: #f5f8fd;
+  --doc-stage: #e7ecf6;
+  --chat-scrim: radial-gradient(ellipse 75% 75% at 50% 50%, rgba(238, 242, 249, 0.85) 0%, rgba(238, 242, 249, 0.45) 75%, transparent 100%);
+
+  --shadow-floating: 0 14px 32px -10px rgb(15 22 41 / 0.18);
+  --shadow-sheet: 0 1px 2px rgb(15 22 41 / 0.06);
+  --modal-scrim: rgba(8, 11, 24, 0.46);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  overflow: hidden;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-ui);
+  background: var(--bg);
+  color: var(--ink);
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background-color: var(--accent-soft);
+  color: var(--ink);
+}
+
+/* color-scheme on :root / [data-color-mode] (above) drives the native
+   I-beam cursor in the browser/WebView2; caret-color + cursor:text here
+   keep the visible caret and mouse cursor matched to --ink. */
+textarea,
+input,
+input[type='text'],
+input[type='search'],
+input[type='url'],
+input[type='password'],
+.ProseMirror,
+[contenteditable='true'],
+[data-selectable="true"] {
+  user-select: text;
+  caret-color: var(--ink);
+  cursor: text;
+}
+
+/* Interactive surfaces always show a pointer (not the text I-beam). */
+button,
+.kt-artifact-card,
+.kt-rail-btn {
+  cursor: pointer;
+}
+
+@layer base {
+  button {
+    font: inherit;
+    color: inherit;
+    background: none;
+    border: none;
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: default;
+  }
+
+  input,
+  textarea,
+  select {
+    font: inherit;
+    color: inherit;
+  }
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+button:focus-visible,
+textarea:focus-visible,
+input:focus-visible,
+select:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.font-editorial {
+  font-family: var(--font-serif);
+  font-optical-sizing: auto;
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Translucent void glass pane — Apsis only. Muse / Mistral / Corporate
+   are flat opaque (glassBlur: 0px) and pay ZERO backdrop-filter cost. */
+.ap-glass {
+  background-color: var(--surface);
+}
+:root[data-theme='apsis'] .ap-glass {
+  backdrop-filter: blur(var(--glass-blur, 12px));
+  -webkit-backdrop-filter: blur(var(--glass-blur, 12px));
+}
+
+/* Shared Interactive Control Roles */
+.kt-transition {
+  transition: color 120ms ease-out, background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+.kt-btn-primary {
+  background-color: var(--accent-btn);
+  color: var(--accent-btn-ink);
+  border-radius: var(--radius-control, 6px);
+  font-weight: 600;
+  transition: color 120ms ease-out, background-color 120ms ease-out;
+}
+.kt-btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-btn-hover);
+}
+.kt-btn-primary:active:not(:disabled) {
+  background-color: var(--accent-btn-active);
+}
+.kt-btn-primary:disabled {
+  background-color: var(--surface-2);
+  color: var(--muted);
+}
+
+.kt-btn-secondary {
+  background-color: transparent;
+  color: var(--ink-secondary);
+  border-radius: var(--radius-control, 6px);
+  transition: color 120ms ease-out, background-color 120ms ease-out, border-color 120ms ease-out;
+}
+.kt-btn-secondary:hover:not(:disabled) {
+  background-color: var(--surface-hover);
+  color: var(--ink);
+}
+.kt-btn-secondary:active:not(:disabled) {
+  background-color: var(--surface-2);
+  color: var(--ink);
+}
+.kt-btn-secondary:disabled {
+  background-color: var(--surface-2);
+  color: var(--muted);
+}
+
+.kt-btn-icon {
+  background-color: transparent;
+  color: var(--ink-secondary);
+  border-radius: var(--radius-control, 6px);
+  transition: color 120ms ease-out, background-color 120ms ease-out;
+}
+.kt-btn-icon:hover:not(:disabled) {
+  background-color: var(--surface-hover);
+  color: var(--ink);
+}
+.kt-btn-icon:active:not(:disabled) {
+  background-color: var(--surface-2);
+  color: var(--ink);
+}
+.kt-btn-icon[aria-pressed="true"] {
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+.kt-btn-icon:disabled {
+  background-color: var(--surface-2);
+  color: var(--muted);
+}
+
+/* Rail-specific controls */
+.kt-rail-btn {
+  background-color: transparent;
+  color: var(--rail-ink-secondary);
+  border-radius: var(--radius-control, 6px);
+  cursor: pointer;
+  transition: color 120ms ease-out, background-color 120ms ease-out;
+}
+.kt-rail-btn:hover:not(:disabled) {
+  background-color: var(--rail-hover);
+  color: var(--rail-ink);
+}
+.kt-rail-btn:active:not(:disabled) {
+  background-color: var(--rail-active);
+  color: var(--rail-ink);
+}
+.kt-rail-btn[data-active="true"] {
+  background-color: var(--rail-active);
+  color: var(--rail-ink);
+}
+.kt-rail-btn:focus-visible {
+  outline: 2px solid var(--rail-accent);
+  outline-offset: -2px;
+}
+
+.kt-field {
+  height: 36px;
+  padding-inline: 10px;
+  border-radius: var(--radius-control, 6px);
+  background-color: var(--surface-solid);
+  border: 1px solid var(--border-strong);
+  color: var(--ink);
+  transition: border-color 120ms ease-out, background-color 120ms ease-out;
+}
+.kt-field[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.kt-caption-btn {
+  width: 46px;
+  height: 38px;
+  border-radius: 0;
+  color: var(--ink-secondary);
+  background-color: transparent;
+  transition: color 100ms ease-out, background-color 100ms ease-out;
+}
+.kt-caption-btn:hover {
+  background-color: var(--surface-hover);
+  color: var(--ink);
+}
+.kt-caption-btn:active {
+  background-color: var(--surface-2);
+  color: var(--ink);
+}
+.kt-caption-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.kt-caption-close {
+  width: 46px;
+  height: 38px;
+  border-radius: 0;
+  color: var(--ink-secondary);
+  background-color: transparent;
+  transition: color 100ms ease-out, background-color 100ms ease-out;
+}
+.kt-caption-close:hover {
+  background-color: var(--caption-close);
+  color: var(--caption-close-ink);
+}
+.kt-caption-close:active {
+  background-color: var(--caption-close-active);
+  color: var(--caption-close-ink);
+}
+.kt-caption-close:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* Layout/style containment for the big independent regions: typing in the
+   composer, sidebar hover/rename, or card hover can't invalidate layout or
+   style of the rest of the document. None of these host position:fixed
+   descendants and all clip/own their absolute children, so `layout` is safe.
+   (No size/paint containment: shadows, focus rings and hover lifts still
+   render outside the box exactly as before.) */
+[data-testid="kotoba-sidebar"],
+[data-testid="kotoba-main"] {
+  contain: layout style;
+}
+
+/* Artifact Folio Card — themeable glass (Apsis) or flat editorial card */
+.kt-artifact-card {
+  contain: layout style;
+  cursor: pointer;
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card, 12px);
+  transition: border-color 120ms ease-out, background-color 120ms ease-out;
+}
+:root[data-theme='apsis'] .kt-artifact-card {
+  backdrop-filter: blur(var(--glass-blur, 12px));
+  -webkit-backdrop-filter: blur(var(--glass-blur, 12px));
+}
+/* Elevated, tactile folio lift — Muse / Mistral / Corporate */
+:root[data-theme='muse'] .kt-artifact-card,
+:root[data-theme='mistral'] .kt-artifact-card,
+:root[data-theme='corporate'] .kt-artifact-card {
+  box-shadow: var(--shadow-floating);
+}
+.kt-artifact-card:hover {
+  border-color: var(--border-strong);
+  background-color: var(--surface-hover);
+}
+.kt-artifact-card:active {
+  background-color: var(--surface-2);
+}
+
+/* Composer Docking Port — skin-aware focus & streaming rim */
+@property --rim-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@keyframes ap-rim-spin {
+  to {
+    --rim-angle: 360deg;
+  }
+}
+
+.ap-composer-port {
+  position: relative;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-card, 12px);
+  transition: border-color 140ms ease-out, box-shadow 140ms ease-out;
+}
+/* Elevated, tactile composer lift — Muse / Mistral / Corporate */
+:root[data-theme='muse'] .ap-composer-port,
+:root[data-theme='mistral'] .ap-composer-port,
+:root[data-theme='corporate'] .ap-composer-port {
+  box-shadow: var(--shadow-floating);
+}
+
+.ap-composer-port::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: var(--radius-card, 12px);
+  padding: 1px;
+  background: conic-gradient(
+    from var(--rim-angle),
+    var(--accent-btn),
+    var(--presence-cyan),
+    var(--presence),
+    var(--presence-mint),
+    var(--accent-btn)
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms ease-out;
+}
+
+/* Meta / Muse iridescent gradient rim */
+:root[data-composer-rim="meta-iridescent"] .ap-composer-port::after {
+  padding: 1.5px;
+  background: conic-gradient(
+    from var(--rim-angle),
+    #0064e0,
+    #0091ff,
+    #8b5cf6,
+    #ec4899,
+    #22d3ee,
+    #0064e0
+  );
+}
+
+/* Mistral warm sunset gradient rim */
+:root[data-composer-rim="mistral-sunset"] .ap-composer-port::after {
+  padding: 1.5px;
+  background: linear-gradient(90deg, #ffd800, #ffaf00, #ff8205, #fa500f, #e10500);
+}
+:root[data-composer-rim="mistral-sunset"] .ap-composer-port:focus-within::after {
+  opacity: 0.9;
+  animation: none;
+}
+:root[data-composer-rim="meta-iridescent"] .ap-composer-port:focus-within::after {
+  opacity: 0.52;
+  animation: none;
+}
+
+/* Corporate / Clean calm focus ring (no spinning conic gradient) */
+:root[data-composer-rim="clean"] .ap-composer-port::after {
+  display: none;
+}
+:root[data-composer-rim="clean"] .ap-composer-port:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--shadow-floating), 0 0 0 3px var(--accent-soft);
+}
+
+.ap-composer-port textarea:focus-visible,
+.ap-composer-port input:focus-visible,
+[data-testid="command-palette"] input:focus-visible {
+  outline: none;
+}
+
+/* Focus is static & crisp — no --rim-angle spin on mere :focus-within.
+   The conic gradient only spins while streaming (see below). */
+.ap-composer-port:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--shadow-floating), 0 0 0 3px var(--accent-soft);
+}
+.ap-composer-port:focus-within::after {
+  opacity: 0.52;
+  animation: none;
+}
+
+.ap-composer-port[data-streaming='true']::after,
+.ap-composer-port[data-streaming='true']:focus-within::after {
+  opacity: 0.78;
+  background: conic-gradient(
+    from var(--rim-angle),
+    var(--presence),
+    var(--presence-mint),
+    var(--presence)
+  );
+  animation: ap-rim-spin 4s linear infinite;
+}
+
+/* Composer tool lane */
+.kt-composer-tools {
+  position: relative;
+  border-radius: 0 0 calc(var(--radius-card, 12px) - 1px) calc(var(--radius-card, 12px) - 1px);
+  background-color: var(--composer-tools);
+  border-top: 1px solid var(--border);
+}
+
+/* Theme Extension Slot Animations (Mistral Chonk Cat, Paw Cursor, Meta Aurora) */
+@keyframes mistral-tail-swish {
+  0%, 100% { transform: rotate(0deg); }
+  50% { transform: rotate(-7deg) translateY(-0.5px); }
+}
+@keyframes mistral-cat-bounce {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-2px); }
+}
+@keyframes mistral-paw-tap {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-1.5px); }
+}
+@keyframes mistral-sparkle-float {
+  0%, 100% { transform: translateY(0); opacity: 0.85; }
+  50% { transform: translateY(-3px); opacity: 1; }
+}
+@keyframes mistral-paw-cursor-bob {
+  0%, 100% { transform: rotate(-6deg) scale(1); }
+  50% { transform: rotate(4deg) scale(0.95); }
+}
+@keyframes meta-aurora-drift {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(-18px, 14px, 0) scale(1.06); }
+}
+
+.mistral-tail-swish {
+  transform-origin: 5px 15px;
+  animation: mistral-tail-swish 3.4s ease-in-out infinite;
+}
+.mistral-tail-fast {
+  transform-origin: 5px 15px;
+  animation: mistral-tail-swish 0.7s ease-in-out infinite;
+}
+.mistral-cat-bounce {
+  animation: mistral-cat-bounce 0.55s ease-in-out infinite;
+}
+.mistral-head-look {
+  transform: translateY(0.6px);
+}
+.mistral-paw-left {
+  animation: mistral-paw-tap 0.34s steps(2) infinite;
+}
+.mistral-paw-right {
+  animation: mistral-paw-tap 0.34s steps(2) 0.17s infinite;
+}
+.mistral-cat-sparkle {
+  animation: mistral-sparkle-float 1.2s ease-in-out infinite;
+}
+.mistral-paw-cursor {
+  transform-origin: 50% 60%;
+  animation: mistral-paw-cursor-bob 0.85s ease-in-out infinite;
+}
+.meta-aurora-orb-1 {
+  animation: meta-aurora-drift 18s ease-in-out infinite;
+}
+.meta-aurora-orb-2 {
+  animation: meta-aurora-drift 22s ease-in-out -7s infinite reverse;
+}
+.meta-aurora-streaming .meta-aurora-orb-1 {
+  animation-duration: 6s;
+}
+
+/* Signature 5-band Mistral Sunset Stripe */
+.mistral-sunset-stripe {
+  height: 3px;
+  width: 100%;
+  background: linear-gradient(
+    90deg,
+    #ffd800 0% 20%,
+    #ffaf00 20% 40%,
+    #ff8205 40% 60%,
+    #fa500f 60% 80%,
+    #e10500 80% 100%
+  );
+}
+
+/* SplitPane divider */
+.kt-split-divider {
+  color: var(--border);
+}
+.kt-split-divider:is(:hover, :focus-visible, [data-dragging="true"]) {
+  color: var(--accent);
+}
+.kt-split-rule,
+.kt-split-grip {
+  position: absolute;
+  pointer-events: none;
+}
+.kt-split-rule {
+  inset-block: 0;
+  inset-inline-start: 3px;
+  width: 1px;
+  background-color: currentColor;
+  transition: background-color 120ms ease-out;
+}
+.kt-split-grip {
+  inset-inline-start: 1px;
+  width: 5px;
+  height: 18px;
+  display: grid;
+  align-content: center;
+  gap: 3px;
+  background-color: var(--bg);
+}
+.kt-split-grip > i {
+  display: block;
+  height: 1px;
+  background-color: currentColor;
+  transition: background-color 120ms ease-out;
+}
+
+/* Authentic unthemed Word/Print paper sheet inside Docs Studio */
+.ap-doc-paper {
+  /* White Docs paper inside a dark app: force a light scheme so the
+     native I-beam renders dark & visible on the white page. */
+  color-scheme: light !important;
+  --ink: #111827;
+  --ink-secondary: #374151;
+  --muted: #5a6577;
+  --code-bg: #f1f5f9;
+  --accent: #1d4ed8;
+  --accent-soft: #dbeafe;
+  background-color: #ffffff !important;
+  color: #111827 !important;
+  border: 1px solid #d8dee9 !important;
+  box-shadow: 0 12px 36px -12px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.12) !important;
+}
+
+.ap-doc-paper .ProseMirror {
+  font-family: "Times New Roman", "Literata", Georgia, serif;
+  font-size: 16px;
+  line-height: 1.75;
+  color: #111827;
+}
+
+.ap-doc-paper .ProseMirror h1,
+.ap-doc-paper .ProseMirror h2,
+.ap-doc-paper .ProseMirror h3 {
+  font-family: "Times New Roman", "Literata", Georgia, serif;
+  color: #0f172a;
+}
+
+.ap-doc-paper .ProseMirror p,
+.ap-doc-paper .ProseMirror li {
+  color: #111827;
+}
+
+/* Smooth 60fps AI presence cursor glide across Studios & Browser */
+@keyframes kt-agent-pointer-glide {
+  0% { transform: translate3d(0, 0, 0); }
+  25% { transform: translate3d(140px, 48px, 0); }
+  55% { transform: translate3d(72px, 148px, 0); }
+  80% { transform: translate3d(190px, 108px, 0); }
+  100% { transform: translate3d(0, 0, 0); }
+}
+
+@keyframes kt-agent-caret-glide {
+  0% { transform: translate3d(0, 0, 0); }
+  35% { transform: translate3d(110px, 28px, 0); }
+  70% { transform: translate3d(42px, 64px, 0); }
+  100% { transform: translate3d(0, 0, 0); }
+}
+
+.kt-agent-pointer-glide {
+  animation: kt-agent-pointer-glide 6.5s cubic-bezier(0.42, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
+.kt-agent-caret-glide {
+  animation: kt-agent-caret-glide 4.8s cubic-bezier(0.42, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
+/* Custom Scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0ms !important;
+    animation-duration: 0ms !important;
+  }
+}
+
+@media (forced-colors: active) {
+  :root,
+  [data-color-mode="light"],
+  [data-color-mode="dark"] {
+    --focus-ring: Highlight;
+  }
+  button:focus-visible,
+  textarea:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid Highlight;
+  }
+  .kt-split-grip {
+    display: none;
+  }
+  .kt-split-rule {
+    forced-color-adjust: none;
+    background-color: CanvasText;
+  }
+  ::-webkit-scrollbar,
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-thumb {
+    all: revert;
+  }
+}
+
+/* TipTap Docs Studio editorial typography */
+.kotoba-doc-editor .ProseMirror {
+  outline: none;
+  min-height: 480px;
+  color: var(--ink);
+  font-family: var(--font-serif);
+  font-size: 16px;
+  line-height: 1.72;
+}
+
+.kotoba-doc-editor .ProseMirror h1 {
+  font-family: var(--font-serif);
+  font-optical-sizing: auto;
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  margin: 0 0 16px;
+  color: var(--ink);
+}
+
+.kotoba-doc-editor .ProseMirror h2 {
+  font-family: var(--font-serif);
+  font-optical-sizing: auto;
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+  margin: 28px 0 10px;
+  color: var(--ink);
+}
+
+.kotoba-doc-editor .ProseMirror h3 {
+  font-family: var(--font-ui);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.45;
+  margin: 20px 0 6px;
+  color: var(--ink);
+}
+
+.kotoba-doc-editor .ProseMirror p {
+  margin: 0 0 14px;
+  color: var(--ink);
+}
+
+.kotoba-doc-editor .ProseMirror a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.kotoba-doc-editor .ProseMirror code {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 20px;
+  background: var(--code-bg);
+  color: var(--ink);
+  border-radius: 4px;
+  padding: 2px 5px;
+}
+
+.kotoba-doc-editor .ProseMirror ul {
+  list-style: disc;
+  padding-left: 22px;
+  margin: 0 0 14px;
+}
+
+.kotoba-doc-editor .ProseMirror ol {
+  list-style: decimal;
+  padding-left: 22px;
+  margin: 0 0 14px;
+}
+
+.kotoba-doc-editor .ProseMirror blockquote {
+  border-left: 2px solid var(--accent);
+  padding-left: 14px;
+  margin: 16px 0;
+  color: var(--ink-secondary);
+  font-style: italic;
+}
+
+.kotoba-doc-editor .ProseMirror mark {
+  background: var(--accent-soft);
+  color: var(--ink);
+  border-radius: 2px;
+  padding: 0 2px;
+}
+
+.kotoba-doc-editor .ProseMirror p.is-editor-empty:first-child::before {
+  color: var(--muted);
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  pointer-events: none;
+}

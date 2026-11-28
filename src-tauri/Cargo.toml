@@ -1,0 +1,54 @@
+[package]
+name = "kotoba"
+version = "0.1.0"
+description = "Kotoba — BYOK AI Cowork desktop app (Tauri v2)"
+authors = ["Kotoba"]
+edition = "2021"
+
+[lib]
+name = "kotoba_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "kotoba"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["unstable"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+axum = "0.8"
+reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls", "gzip", "brotli", "deflate", "charset", "http2"] }
+dom_smoothie = "0.20"
+htmd = "0.6"
+futures-util = "0.3"
+async-trait = "0.1"
+tokio-util = "0.7"
+base64 = "0.22"
+sha2 = "0.10"
+rand = "0.8"
+url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39.1"
+windows-core = "0.62.2"
+
+[profile.dev]
+debug = true
+
+[profile.release]
+lto = true
+opt-level = "s"
+strip = true

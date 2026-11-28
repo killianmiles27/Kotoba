@@ -1,0 +1,1491 @@
+import React, {
+  Suspense,
+  lazy,
+  useCallback,
+  useMemo,
+  useState,
+  useRef,
+  useEffect,
+  useLayoutEffect,
+} from "react";
+import {
+  Plus,
+  Mic,
+  ArrowUp,
+  Square,
+  ChevronDown,
+  Folder,
+  FileText,
+  Presentation,
+  Table2,
+  Palette,
+  PenTool,
+  Paperclip,
+  Globe,
+  Check,
+  Sparkles,
+  MessageSquare,
+} from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
+import { useKotobaStore } from "../lib/store";
+import { ThemeBackdrop } from "../theme/ThemeBackdrop";
+import { KotobaLogo } from "../theme/KotobaLogo";
+import { MistralChonkCat, type ChonkCatMood } from "../theme/MistralChonkCat";
+import { resolveThemeManifest } from "../theme/themeEngine";
+import { ModelPickerPopover } from "../features/chat/ModelPickerPopover";
+import { ArtifactPreviewCard } from "../features/home/ArtifactPreviewCard";
+// Chat (react-markdown / KaTeX / mermaid) and workspace views are lazy, so
+// none of that graph loads on a Home cold start — only when a thread or a
+// workspace section is actually shown.
+const ChatThread = lazy(() =>
+  import("../features/chat/ChatThread").then((m) => ({ default: m.ChatThread })),
+);
+const WorkspaceViews = lazy(() =>
+  import("../features/workspace/WorkspaceViews").then((m) => ({
+    default: m.WorkspaceViews,
+  })),
+);
+// Heavy siblings of the composer, memoized so a draft keystroke (which only
+// changes composer-local state) never re-renders them.
+const MemoThemeBackdrop = React.memo(ThemeBackdrop);
+const MemoArtifactPreviewCard = React.memo(ArtifactPreviewCard);
+const MemoModelPickerPopover = React.memo(ModelPickerPopover);
+const MemoMistralChonkCat = React.memo(MistralChonkCat);
+import { transcribeAudio } from "../lib/ipc";
+import { getVisibleBounds } from "../lib/domBounds";
+import { startDictation, type DictationHandle, type DictationResult } from "../lib/voice";
+import type { Artifact, Message } from "../lib/types";
+import type { SidebarSection } from "./Sidebar";
+import { useMenuKeyboard } from "./useMenuKeyboard";
+
+const EMPTY_MESSAGES: Message[] = [];
+
+type MenuPlacement = "top" | "bottom";
+
+interface ComposerTextareaProps {
+  value: string;
+  placeholder: string;
+  minHeightClass: string;
+  onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => void;
+  onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
+}
+
+/**
+ * The composer textarea, isolated as its own component: typing re-renders
+ * only this leaf (plus the small send/mascot affordances), never the page
+ * backdrop, artifact folios, or model picker around it.
+ */
+const ComposerTextarea = React.memo(
+  React.forwardRef<HTMLTextAreaElement, ComposerTextareaProps>(function ComposerTextarea(
+    { value, placeholder, minHeightClass, onChange, onKeyDown },
+    ref,
+  ) {
+    return (
+      <textarea
+        ref={ref}
+        id="composer-input"
+        data-testid="composer-input"
+        aria-label="Ask Apsis or describe a document, deck, or spreadsheet"
+        rows={1}
+        value={value}
+        onChange={onChange}
+        onKeyDown={onKeyDown}
+        placeholder={placeholder}
+        className={`w-full resize-none bg-transparent px-[16px] pt-[14px] pb-[8px] text-[15px] leading-[24px] focus:outline-none ${minHeightClass}`}
+        style={{ color: "var(--ink)" }}
+      />
+    );
+  }),
+);
+
+interface HomeViewProps {
+  activeSection: SidebarSection;
+  onSelectSection: (section: SidebarSection) => void;
+  onOpenProviders: () => void;
+  compact?: boolean;
+}
+
+export const HomeView: React.FC<HomeViewProps> = ({
+  activeSection,
+  onSelectSection,
+  onOpenProviders,
+  compact = false,
+}) => {
+  const {
+    error,
+    projects,
+    artifacts,
+    activeConversationId,
+    asciiMode,
+    theme,
+    customThemes,
+    agentActivity,
+    newConversation,
+    loadMessages,
+    sendMessage,
+    cancelStream,
+    openArtifact,
+    createNewArtifact,
+    openBrowserPane,
+    attachmentsByConversation,
+    attachFile,
+    removeAttachment,
+    loadAttachments,
+  } = useKotobaStore(
+    useShallow((s) => ({
+      error: s.error,
+      projects: s.projects,
+      artifacts: s.artifacts,
+      activeConversationId: s.activeConversationId,
+      asciiMode: s.asciiMode,
+      theme: s.theme,
+      customThemes: s.customThemes,
+      agentActivity: s.agentActivity,
+      newConversation: s.newConversation,
+      loadMessages: s.loadMessages,
+      sendMessage: s.sendMessage,
+      cancelStream: s.cancelStream,
+      openArtifact: s.openArtifact,
+      createNewArtifact: s.createNewArtifact,
+      openBrowserPane: s.openBrowserPane,
+      attachmentsByConversation: s.attachmentsByConversation,
+      attachFile: s.attachFile,
+      removeAttachment: s.removeAttachment,
+      loadAttachments: s.loadAttachments,
+    })),
+  );
+  const activeMessages = useKotobaStore((s) =>
+    s.activeConversationId ? (s.messagesByConversation[s.activeConversationId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
+  );
+  const activeStreaming = useKotobaStore((s) =>
+    s.activeConversationId ? s.streamingByConversation[s.activeConversationId] : undefined,
+  );
+
+  const [draft, setDraft] = useState("");
+  const [deepResearch, setDeepResearch] = useState(false);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [dictating, setDictating] = useState(false);
+  const [voiceLevel, setVoiceLevel] = useState(0);
+  const [dictationError, setDictationError] = useState<string | null>(null);
+
+  // Crash-safe composer draft persistence, keyed per conversation ('home' fallback).
+  const draftKey = activeConversationId ?? "home";
+  const prevDraftKeyRef = useRef(draftKey);
+  const draftTimerRef = useRef<number | null>(null);
+  const pendingDraftRef = useRef<{ key: string; value: string } | null>(null);
+  const lastAutoSizeRef = useRef<{ lines: number; wrapBucket: number }>({
+    lines: 1,
+    wrapBucket: 0,
+  });
+
+  // Debounced draft persistence: write at most once per 300ms pause, and
+  // flush the pending value on submit / conversation switch / unmount.
+  const flushDraft = useCallback(() => {
+    if (draftTimerRef.current !== null) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
+    const pending = pendingDraftRef.current;
+    if (!pending) return;
+    pendingDraftRef.current = null;
+    try {
+      if (pending.value) {
+        window.localStorage.setItem(`apsis:composer-draft:${pending.key}`, pending.value);
+      } else {
+        window.localStorage.removeItem(`apsis:composer-draft:${pending.key}`);
+      }
+    } catch {
+      // Storage unavailable (private mode) — the draft still lives in state.
+    }
+  }, []);
+  const scheduleDraftSave = useCallback(
+    (key: string, value: string) => {
+      pendingDraftRef.current = { key, value };
+      if (draftTimerRef.current !== null) window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = window.setTimeout(() => {
+        draftTimerRef.current = null;
+        flushDraft();
+      }, 300);
+    },
+    [flushDraft],
+  );
+  const cancelPendingDraft = useCallback(() => {
+    if (draftTimerRef.current !== null) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
+    pendingDraftRef.current = null;
+  }, []);
+
+  // Auto-resize is a layout read (scrollHeight); only pay for it when the
+  // line count changes or the text crosses a ~wrap-length bucket, never
+  // on every character.
+  const resizeTextareaIfNeeded = useCallback(
+    (el: HTMLTextAreaElement | null, value: string, force = false) => {
+      if (!el) return;
+      const lines = value ? value.split("\n").length : 1;
+      const wrapBucket = Math.floor(value.length / 72);
+      const last = lastAutoSizeRef.current;
+      if (!force && lines === last.lines && wrapBucket === last.wrapBucket) return;
+      lastAutoSizeRef.current = { lines, wrapBucket };
+      el.style.height = "auto";
+      el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+    },
+    [],
+  );
+  const dictationRef = useRef<DictationHandle | null>(null);
+  const dictationBaseRef = useRef("");
+  const lastLevelRef = useRef(0);
+  const dictationErrorTimerRef = useRef<number | null>(null);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const [plusMenuPlacement, setPlusMenuPlacement] = useState<MenuPlacement>("top");
+  const [projectMenuPlacement, setProjectMenuPlacement] = useState<MenuPlacement>("top");
+  const [plusMenuMaxHeight, setPlusMenuMaxHeight] = useState<number | null>(null);
+  const [projectMenuMaxHeight, setProjectMenuMaxHeight] = useState<number | null>(null);
+  const [plusMenuLeft, setPlusMenuLeft] = useState<number | null>(null);
+  const [projectMenuLeft, setProjectMenuLeft] = useState<number | null>(null);
+  const [composerWidth, setComposerWidth] = useState(720);
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const plusMenuRef = useRef<HTMLDivElement | null>(null);
+  const projectMenuRef = useRef<HTMLDivElement | null>(null);
+  const plusTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const projectTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const plusPlacementDecidedRef = useRef(false);
+  const projectPlacementDecidedRef = useRef(false);
+  const plusMenuNaturalHeightRef = useRef(0);
+  const projectMenuNaturalHeightRef = useRef(0);
+
+  const PLUS_MENU_ID = "plus-create-menu";
+  const PROJECT_MENU_ID = "project-menu";
+  // Menus are mutually exclusive (opening one closes the other), preserving
+  // the previous toggle behaviour; dismissal/focus rules live in the hook.
+  const plusMenu = useMenuKeyboard({
+    open: plusMenuOpen,
+    containerRef: plusMenuRef,
+    triggerRef: plusTriggerRef,
+    onRequestOpen: () => {
+      setPlusMenuOpen(true);
+      setProjectMenuOpen(false);
+    },
+    onRequestClose: () => setPlusMenuOpen(false),
+  });
+  const projectMenu = useMenuKeyboard({
+    open: projectMenuOpen,
+    containerRef: projectMenuRef,
+    triggerRef: projectTriggerRef,
+    onRequestOpen: () => {
+      setProjectMenuOpen(true);
+      setPlusMenuOpen(false);
+    },
+    onRequestClose: () => setProjectMenuOpen(false),
+  });
+
+  const isStreaming = Boolean(activeStreaming?.isStreaming);
+  const showThread = activeMessages.length > 0 || isStreaming;
+  const recentArtifacts: Artifact[] = useMemo(() => artifacts.slice(0, 3), [artifacts]);
+  const showArtifactsRow = !compact && recentArtifacts.length > 0;
+
+  // Load the persisted draft whenever the active conversation changes.
+  useEffect(() => {
+    let stored = "";
+    try {
+      stored = window.localStorage.getItem(`apsis:composer-draft:${draftKey}`) ?? "";
+    } catch {
+      stored = "";
+    }
+    setDraft(stored);
+  }, [draftKey]);
+
+  // Persist the draft debounced (300ms). Switching conversations first
+  // flushes any pending draft into the *old* slot, so a stale draft is
+  // never written into the newly selected conversation's slot.
+  useEffect(() => {
+    if (prevDraftKeyRef.current !== draftKey) {
+      flushDraft();
+      prevDraftKeyRef.current = draftKey;
+      return;
+    }
+    scheduleDraftSave(draftKey, draft);
+  }, [draft, draftKey, flushDraft, scheduleDraftSave]);
+
+  // Flush any debounced draft when the composer unmounts.
+  useEffect(() => () => flushDraft(), [flushDraft]);
+
+  // Keep the textarea auto-sized when dictation streams text into it
+  // (gated: only when line count / wrap bucket actually changes).
+  useEffect(() => {
+    resizeTextareaIfNeeded(textareaRef.current, draft);
+  }, [draft, resizeTextareaIfNeeded]);
+
+  // Release the microphone / AudioContext on unmount.
+  useEffect(() => {
+    return () => {
+      if (dictationErrorTimerRef.current !== null) {
+        window.clearTimeout(dictationErrorTimerRef.current);
+      }
+      const handle = dictationRef.current;
+      dictationRef.current = null;
+      if (handle) void handle.stop().catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const update = () => setComposerWidth(el.clientWidth);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [showThread, activeSection]);
+
+  useEffect(() => {
+    if (activeConversationId) {
+      void loadMessages(activeConversationId);
+    }
+  }, [activeConversationId, loadMessages]);
+
+  useEffect(() => {
+    if (activeConversationId) {
+      void loadAttachments(activeConversationId).catch(() => {});
+    }
+  }, [activeConversationId, loadAttachments]);
+
+  const currentAttachments = activeConversationId
+    ? (attachmentsByConversation[activeConversationId] ?? [])
+    : [];
+
+  const formatByteSize = (bytes: number): string => {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
+  const readFileAsBase64 = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = typeof reader.result === "string" ? reader.result : "";
+        resolve(result.includes(",") ? result.slice(result.indexOf(",") + 1) : result);
+      };
+      reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+      reader.readAsDataURL(file);
+    });
+
+  const guessMimeType = (file: File): string => {
+    if (file.type) return file.type;
+    const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+    const known: Record<string, string> = {
+      pdf: "application/pdf",
+      docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      csv: "text/csv",
+      md: "text/markdown",
+      txt: "text/plain",
+      json: "application/json",
+      png: "image/png",
+      jpg: "image/jpeg",
+      jpeg: "image/jpeg",
+      webp: "image/webp",
+    };
+    return known[ext] ?? "application/octet-stream";
+  };
+
+  const handleAttachFiles = async (files: FileList | File[] | null) => {
+    const list = files ? Array.from(files) : [];
+    if (list.length === 0) return;
+    setAttachError(null);
+    try {
+      // On Home there may be no conversation yet: create one so the files
+      // have a conversation to attach to, then show their chips.
+      let convId = activeConversationId;
+      if (!convId) {
+        const firstName = list[0]?.name.replace(/\.[^.]+$/, "").trim();
+        const created = await newConversation({
+          title: firstName ? firstName.slice(0, 42) : "New chat",
+          project_id: selectedProjectId,
+        });
+        convId = created.id;
+      }
+      for (const file of list) {
+        const base64Data = await readFileAsBase64(file);
+        await attachFile(convId, file.name, guessMimeType(file), base64Data);
+      }
+    } catch (err) {
+      setAttachError(err instanceof Error ? err.message : "Could not attach file.");
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    if (e.dataTransfer?.types?.includes("Files")) setIsDraggingFiles(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    if (e.currentTarget === e.target) setIsDraggingFiles(false);
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingFiles(false);
+    const files = e.dataTransfer?.files ?? null;
+    if (files && files.length > 0) void handleAttachFiles(files);
+  };
+
+  const showDictationError = (message: string) => {
+    setDictationError(message);
+    if (dictationErrorTimerRef.current !== null) {
+      window.clearTimeout(dictationErrorTimerRef.current);
+    }
+    dictationErrorTimerRef.current = window.setTimeout(
+      () => setDictationError(null),
+      4500,
+    );
+  };
+
+  const handleToggleDictation = async () => {
+    if (dictating) {
+      const handle = dictationRef.current;
+      dictationRef.current = null;
+      setDictating(false);
+      setVoiceLevel(0);
+      if (!handle) return;
+      let result: DictationResult;
+      try {
+        result = await handle.stop();
+      } catch {
+        return;
+      }
+      if (result.mode === "speech-recognition") {
+        // Live callbacks already streamed interim/final; reconcile the final.
+        if (result.transcript) {
+          const base = dictationBaseRef.current;
+          setDraft(base ? `${base} ${result.transcript}` : result.transcript);
+        }
+        return;
+      }
+      // Recorder fallback -> cloud transcription.
+      if (result.audioBase64) {
+        try {
+          const text = await transcribeAudio(
+            result.audioBase64,
+            result.mimeType ?? "audio/webm",
+          );
+          if (text) {
+            const base = dictationBaseRef.current;
+            setDraft(base ? `${base} ${text}` : text);
+          }
+        } catch {
+          showDictationError("Could not transcribe your voice note. Please try again.");
+        }
+      }
+      return;
+    }
+
+    dictationBaseRef.current = draft;
+    try {
+      const handle = await startDictation({
+        onTranscript: (finalText, interimText) => {
+          const spoken = [finalText, interimText].filter(Boolean).join(" ").trim();
+          const base = dictationBaseRef.current;
+          setDraft(spoken ? (base ? `${base} ${spoken}` : spoken) : base);
+        },
+        onLevel: (level) => {
+          // Throttle rAF (~60fps) level updates to ~12fps for the waveform.
+          const now = performance.now();
+          if (now - lastLevelRef.current < 80 && level >= 0.05) return;
+          lastLevelRef.current = now;
+          setVoiceLevel(level);
+        },
+        onError: (message) => {
+          const active = dictationRef.current;
+          if (active) {
+            dictationRef.current = null;
+            setDictating(false);
+            setVoiceLevel(0);
+            void active.stop().catch(() => {});
+          }
+          showDictationError(message);
+        },
+      });
+      dictationRef.current = handle;
+      setDictating(true);
+      setDictationError(null);
+      textareaRef.current?.focus();
+    } catch (err) {
+      setDictating(false);
+      setVoiceLevel(0);
+      showDictationError(err instanceof Error ? err.message : "Could not start voice dictation.");
+    }
+  };
+
+  const selectedProject = selectedProjectId
+    ? projects.find((p) => p.id === selectedProjectId) ?? null
+    : null;
+
+  const handleInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    setDraft(e.target.value);
+    // Gated: no scrollHeight layout read unless lines / wrap bucket changed.
+    resizeTextareaIfNeeded(e.target, e.target.value);
+  };
+
+  const handleSubmit = async (overrideText?: string) => {
+    const rawText = (overrideText ?? draft).trim();
+    if (!rawText || isStreaming) return;
+    const text = deepResearch
+      ? `[Deep Research Mode: run deep_research with multiple parallel queries, inspect key sources, and synthesize a cited report] ${rawText}`
+      : rawText;
+    setDeepResearch(false);
+    // Submit discards the draft: cancel any debounced write so it cannot
+    // resurrect the just-sent text, then clear the stored slot directly.
+    cancelPendingDraft();
+    setDraft("");
+    try {
+      window.localStorage.removeItem(`apsis:composer-draft:${draftKey}`);
+    } catch {
+      // Storage unavailable — nothing to clear.
+    }
+    if (textareaRef.current) {
+      textareaRef.current.style.height = "auto";
+      lastAutoSizeRef.current = { lines: 1, wrapBucket: 0 };
+    }
+    let convId = activeConversationId;
+    if (!convId) {
+      const title = rawText.length > 42 ? `${rawText.slice(0, 42)}…` : rawText;
+      const created = await newConversation({ title, project_id: selectedProjectId });
+      convId = created.id;
+    }
+    await sendMessage(convId, text);
+    // Chips clear once the message (with its attachments) is sent; the
+    // files stay attached to the conversation in the backend.
+    useKotobaStore.setState((s) => ({
+      attachmentsByConversation: {
+        ...s.attachmentsByConversation,
+        [convId as string]: [],
+      },
+    }));
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void handleSubmit();
+    }
+  };
+
+  // Create only, no menu/focus handling: the Home studio strip calls this
+  // directly, while the + menu closes + returns focus *before* calling it.
+  // The promise is fire-and-forget on purpose: closing and focusing must
+  // not wait for the async create, which opens the studio when it lands.
+  const handleQuickCreateStudio = (kind: string, label: string) => {
+    void createNewArtifact({
+      conversation_id: activeConversationId,
+      kind,
+      title: `Untitled ${label}`,
+    });
+  };
+
+  const studioMenuItems = useMemo(
+    () => [
+      { kind: "doc", label: "Doc", icon: <FileText className="h-[15px] w-[15px]" strokeWidth={1.8} />, color: "var(--studio-doc)" },
+      { kind: "slides", label: "Slides", icon: <Presentation className="h-[15px] w-[15px]" strokeWidth={1.8} />, color: "var(--studio-slides)" },
+      { kind: "sheet", label: "Sheet", icon: <Table2 className="h-[15px] w-[15px]" strokeWidth={1.8} />, color: "var(--studio-sheet)" },
+      { kind: "design", label: "Design", icon: <Palette className="h-[15px] w-[15px]" strokeWidth={1.8} />, color: "var(--studio-design)" },
+      { kind: "whiteboard", label: "Whiteboard", icon: <PenTool className="h-[15px] w-[15px]" strokeWidth={1.8} />, color: "var(--studio-whiteboard)" },
+    ],
+    [],
+  );
+
+  const hasDraft = draft.trim().length > 0;
+  const projectIconOnly = composerWidth < 360;
+  const modelNarrow = composerWidth <= 320;
+  const deepResearchIconOnly = composerWidth < 360;
+  // At narrow pane widths a 224px left-anchored menu overflows the pane's
+  // overflow-hidden clip; centre it under its trigger instead. Wide layouts
+  // keep the original left alignment. The lane also collapses (icon-only
+  // Deep Research) so the + and Project triggers themselves stay reachable.
+  const menuNarrow = composerWidth < 420;
+  const menuAlignClass = menuNarrow ? "left-1/2 -translate-x-1/2" : "left-0";
+  const artifactGridCols =
+    composerWidth >= 560
+      ? "grid-cols-3"
+      : composerWidth >= 380
+        ? "grid-cols-2"
+        : "grid-cols-1";
+
+  const activeTheme = useMemo(
+    () => resolveThemeManifest(theme, customThemes),
+    [theme, customThemes],
+  );
+  const mascotMood: ChonkCatMood =
+    error || activeStreaming?.error
+      ? "error"
+      : agentActivity.active
+        ? "working"
+        : isStreaming
+          ? "streaming"
+          : draft.trim().length > 0
+            ? "typing"
+            : "idle";
+  const mascotStatusLabel = agentActivity.active
+    ? agentActivity.label || (agentActivity.targetKind ? `editing ${agentActivity.targetKind}…` : "working…")
+    : undefined;
+
+  const canvasMode = asciiMode === "on" ? "vivid" : asciiMode;
+
+  // Prefer opening above the composer in thread and split-pane layouts.
+  const popoverPlacement = showThread || compact ? "top" : "bottom";
+
+  // Measure one open Create/Project menu against its actual clip bounds and
+  // constrain it to the room that is really there. Runs before paint on open
+  // (layout effect) and on resize/scroll via rAF, and only writes classes/
+  // inline size — it never calls focus(), so keyboard focus is preserved.
+  const syncMenuLayout = useCallback(
+    (which: "plus" | "project") => {
+      const wrapper = which === "plus" ? plusMenuRef.current : projectMenuRef.current;
+      const trigger = which === "plus" ? plusTriggerRef.current : projectTriggerRef.current;
+      if (!wrapper || !trigger) return;
+      const menuEl = wrapper.querySelector('[role="menu"]') as HTMLElement | null;
+      if (!menuEl) return;
+      const triggerRect = trigger.getBoundingClientRect();
+    const bounds = getVisibleBounds(trigger);
+      const naturalRef =
+        which === "plus" ? plusMenuNaturalHeightRef : projectMenuNaturalHeightRef;
+      const decidedRef =
+        which === "plus" ? plusPlacementDecidedRef : projectPlacementDecidedRef;
+      const setPlacement =
+        which === "plus" ? setPlusMenuPlacement : setProjectMenuPlacement;
+      const setMaxHeight =
+        which === "plus" ? setPlusMenuMaxHeight : setProjectMenuMaxHeight;
+      const setLeft = which === "plus" ? setPlusMenuLeft : setProjectMenuLeft;
+      const placement = which === "plus" ? plusMenuPlacement : projectMenuPlacement;
+      const maxHeight = which === "plus" ? plusMenuMaxHeight : projectMenuMaxHeight;
+      const menuLeft = which === "plus" ? plusMenuLeft : projectMenuLeft;
+      // First measurement after open happens with the max-height cleared
+      // (reset on close), so offsetHeight is the menu's natural height.
+      if (naturalRef.current === 0) {
+        naturalRef.current = menuEl.offsetHeight;
+      }
+      const naturalHeight = naturalRef.current;
+      // Gaps keep the previous offsets: below = top-[38px] on a 32px
+      // trigger (6px gap), above = bottom-[40px] (8px gap).
+      const spaceAbove = triggerRect.top - 8 - bounds.top;
+      const spaceBelow = bounds.bottom - (triggerRect.bottom + 6);
+      let available: number;
+      if (!decidedRef.current) {
+        const preferred: MenuPlacement = showThread || compact ? "top" : "bottom";
+        const preferredSpace = preferred === "top" ? spaceAbove : spaceBelow;
+        if (preferredSpace >= naturalHeight) {
+          setPlacement(preferred);
+          available = preferredSpace;
+        } else {
+          // Preferred side does not fit fully: take the side with more room
+          // (capped below if neither fits).
+          const flipped: MenuPlacement = spaceAbove >= spaceBelow ? "top" : "bottom";
+          setPlacement(flipped);
+          available = flipped === "top" ? spaceAbove : spaceBelow;
+        }
+        decidedRef.current = true;
+      } else {
+        available = placement === "top" ? spaceAbove : spaceBelow;
+      }
+      const nextMax =
+        naturalHeight <= available ? null : Math.max(48, Math.floor(available));
+      if (nextMax !== maxHeight) setMaxHeight(nextMax);
+      // Horizontal: clamp the (possibly centred) menu inside the same bounds
+      // so narrow panes (e.g. 290px studio companion) cannot slide it under
+      // the pane clip. Unclamped menus keep the previous classes untouched.
+      const menuWidth = menuEl.offsetWidth;
+      const wrapperRect = wrapper.getBoundingClientRect();
+      const desired = menuNarrow
+        ? wrapperRect.left + wrapperRect.width / 2 - menuWidth / 2
+        : wrapperRect.left;
+      const minLeft = bounds.left + 8;
+      const maxLeft = Math.max(minLeft, bounds.right - 8 - menuWidth);
+      const clamped = Math.min(Math.max(desired, minLeft), maxLeft);
+      const nextLeft = clamped === desired ? null : clamped - wrapperRect.left;
+      if (nextLeft !== menuLeft) setLeft(nextLeft);
+    },
+    [
+      showThread,
+      compact,
+      menuNarrow,
+      plusMenuPlacement,
+      projectMenuPlacement,
+      plusMenuMaxHeight,
+      projectMenuMaxHeight,
+      plusMenuLeft,
+      projectMenuLeft,
+    ],
+  );
+
+  useLayoutEffect(() => {
+    if (plusMenuOpen) {
+      syncMenuLayout("plus");
+    } else {
+      plusPlacementDecidedRef.current = false;
+      plusMenuNaturalHeightRef.current = 0;
+      if (plusMenuMaxHeight !== null) setPlusMenuMaxHeight(null);
+      if (plusMenuLeft !== null) setPlusMenuLeft(null);
+    }
+    if (projectMenuOpen) {
+      syncMenuLayout("project");
+    } else {
+      projectPlacementDecidedRef.current = false;
+      projectMenuNaturalHeightRef.current = 0;
+      if (projectMenuMaxHeight !== null) setProjectMenuMaxHeight(null);
+      if (projectMenuLeft !== null) setProjectMenuLeft(null);
+    }
+  }, [
+    plusMenuOpen,
+    projectMenuOpen,
+    syncMenuLayout,
+    plusMenuMaxHeight,
+    plusMenuLeft,
+    projectMenuMaxHeight,
+    projectMenuLeft,
+  ]);
+
+  useEffect(() => {
+    if (!plusMenuOpen && !projectMenuOpen) return;
+    let raf = 0;
+    const schedule = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        if (plusMenuOpen) syncMenuLayout("plus");
+        if (projectMenuOpen) syncMenuLayout("project");
+      });
+    };
+    window.addEventListener("resize", schedule);
+    // Capture catches scrolls from the home-desk scroll ancestor and any
+    // inner menu scroll; either way the trigger/bounds are re-measured.
+    window.addEventListener("scroll", schedule, { passive: true, capture: true });
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("resize", schedule);
+      window.removeEventListener("scroll", schedule, true);
+    };
+  }, [plusMenuOpen, projectMenuOpen, syncMenuLayout]);
+
+  const plusMenuPosClass = plusMenuPlacement === "bottom" ? "top-[38px]" : "bottom-[40px]";
+  const projectMenuPosClass =
+    projectMenuPlacement === "bottom" ? "top-[38px]" : "bottom-[40px]";
+  const plusMenuHorizClass = plusMenuLeft === null ? menuAlignClass : "";
+  const projectMenuHorizClass = projectMenuLeft === null ? menuAlignClass : "";
+
+  const composerBlock = (
+    <div
+      ref={composerRef}
+      data-testid="composer-card"
+      data-streaming={isStreaming ? "true" : undefined}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className="ap-glass ap-composer-port relative z-30 w-full"
+    >
+      {/* Optional theme mascot slot (e.g. Mistral Chonk Cat perched on top rim) */}
+      {activeTheme.slots?.mascot === "mistral-cat" && (
+        <MemoMistralChonkCat mood={mascotMood} statusLabel={mascotStatusLabel} />
+      )}
+      {/* Hidden file picker for the (now enabled) Attach file action */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept=".pdf,.docx,.xlsx,.pptx,.csv,.md,.txt,.json,.png,.jpg,.jpeg,.webp"
+        data-testid="attach-file-input"
+        aria-label="Attach files"
+        className="hidden"
+        onChange={(e) => {
+          void handleAttachFiles(e.target.files);
+          e.target.value = "";
+        }}
+      />
+
+      {/* Drag-and-drop overlay */}
+      {isDraggingFiles && (
+        <div
+          data-testid="composer-drop-overlay"
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center rounded-[12px]"
+          style={{
+            backgroundColor: "var(--accent-soft)",
+            border: "1px dashed var(--accent)",
+          }}
+        >
+          <span className="text-[13px] leading-[18px] font-medium" style={{ color: "var(--ink)" }}>
+            Drop files to attach
+          </span>
+        </div>
+      )}
+
+      {/* Attached file chips, right above the composer textarea */}
+      {currentAttachments.length > 0 && (
+        <div data-testid="composer-attachments" className="flex flex-wrap gap-[6px] px-[12px] pt-[10px]">
+          {currentAttachments.map((att) => (
+            <span
+              key={att.id}
+              data-testid="attachment-chip"
+              className="flex max-w-[240px] items-center gap-[6px] rounded-[999px] py-[3px] pl-[8px] pr-[4px] text-[12px] leading-[16px]"
+              style={{
+                backgroundColor: "var(--surface-2)",
+                border: "1px solid var(--border)",
+                color: "var(--ink)",
+              }}
+            >
+              <Paperclip className="h-[12px] w-[12px] shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{att.filename}</span>
+              <span className="shrink-0" style={{ color: "var(--muted)" }}>{formatByteSize(att.byte_size)}</span>
+              <button
+                type="button"
+                onClick={() => void removeAttachment(att.id, activeConversationId ?? undefined)}
+                aria-label={`Remove ${att.filename}`}
+                title={`Remove ${att.filename}`}
+                className="kt-btn-icon flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full text-[13px] leading-[16px]"
+              >
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {attachError && (
+        <div
+          role="alert"
+          data-testid="attach-error-toast"
+          className="mx-[10px] mt-[8px] flex items-center justify-between gap-[8px] rounded-[6px] px-[10px] py-[6px] text-[12px] leading-[17px]"
+          style={{
+            backgroundColor: "var(--danger-bg)",
+            color: "var(--danger)",
+            border: "1px solid var(--danger)",
+          }}
+        >
+          <span className="min-w-0">{attachError}</span>
+          <button
+            type="button"
+            onClick={() => setAttachError(null)}
+            aria-label="Dismiss attach error"
+            className="kt-btn-secondary flex h-[22px] shrink-0 items-center px-[6px] text-[11px] leading-[16px] font-medium"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <ComposerTextarea
+        ref={textareaRef}
+        value={draft}
+        onChange={handleInput}
+        onKeyDown={handleKeyDown}
+        placeholder={
+          showThread || compact
+            ? `Reply or ask ${activeTheme.identity?.agentName ?? "Apsis"} to edit…`
+            : (activeTheme.identity?.composerPlaceholder ??
+              "Ask Apsis anything, or launch a doc, deck, or sheet…")
+        }
+        minHeightClass={showThread || compact ? "min-h-[48px]" : "min-h-[64px]"}
+      />
+
+      {/* Non-blocking voice/dictation error toast */}
+      {dictationError && (
+        <div
+          role="alert"
+          data-testid="voice-error-toast"
+          className="mx-[10px] mb-[4px] flex items-center justify-between gap-[8px] rounded-[6px] px-[10px] py-[6px] text-[12px] leading-[17px]"
+          style={{
+            backgroundColor: "var(--danger-bg)",
+            color: "var(--danger)",
+            border: "1px solid var(--danger)",
+          }}
+        >
+          <span className="min-w-0">{dictationError}</span>
+          <button
+            type="button"
+            onClick={() => setDictationError(null)}
+            aria-label="Dismiss voice error"
+            className="kt-btn-secondary flex h-[22px] shrink-0 items-center px-[6px] text-[11px] leading-[16px] font-medium"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Clean single-row tool lane */}
+      <div className="kt-composer-tools flex h-[44px] items-center justify-between gap-[8px] px-[10px]">
+        <div className="flex min-w-0 items-center gap-[4px]">
+          {/* Deep Research toggle pill (tool lane) */}
+          <button
+            type="button"
+            onClick={() => setDeepResearch((on) => !on)}
+            aria-pressed={deepResearch}
+            aria-label="Deep Research"
+            title="Deep Research: run parallel queries and synthesize a cited report"
+            data-testid="deep-research-toggle"
+            className={`kt-transition flex h-[32px] items-center gap-[6px] rounded-[999px] text-[12px] leading-[16px] font-medium ${
+              deepResearchIconOnly
+                ? "w-[32px] justify-center px-0"
+                : "min-w-0 max-w-[180px] px-[10px]"
+            }`}
+            style={
+              deepResearch
+                ? {
+                    borderRadius: "var(--radius-pill, 999px)",
+                    backgroundColor: "var(--accent-soft)",
+                    color: "var(--ink)",
+                    border: "1px solid var(--accent)",
+                  }
+                : {
+                    borderRadius: "var(--radius-pill, 999px)",
+                    backgroundColor: "var(--surface-2)",
+                    color: "var(--muted)",
+                    border: "1px solid var(--border)",
+                  }
+            }
+          >
+            <Sparkles
+              className="h-[14px] w-[14px] shrink-0"
+              strokeWidth={1.75}
+              style={deepResearch ? { color: "var(--accent)" } : undefined}
+              aria-hidden="true"
+            />
+            {!deepResearchIconOnly && (
+              <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">
+                Deep Research
+              </span>
+            )}
+            {deepResearch && !deepResearchIconOnly && (
+              <Check className="h-[13px] w-[13px] shrink-0" strokeWidth={2} style={{ color: "var(--accent)" }} aria-hidden="true" />
+            )}
+          </button>
+          <div className="relative shrink-0" ref={plusMenuRef} onBlur={plusMenu.onWrapperBlur}>
+            <button
+              ref={plusTriggerRef}
+              type="button"
+              onClick={plusMenu.onTriggerClick}
+              onKeyDown={plusMenu.onTriggerKeyDown}
+              aria-label="Create artifact or open browser"
+              title="Create artifact or open browser"
+              aria-haspopup="menu"
+              aria-expanded={plusMenuOpen}
+              aria-controls={PLUS_MENU_ID}
+              className="kt-btn-icon flex h-[32px] w-[32px] items-center justify-center"
+            >
+              <Plus className="h-4 w-4" strokeWidth={1.8} />
+            </button>
+
+            {plusMenuOpen && (
+              <div
+                id={PLUS_MENU_ID}
+                role="menu"
+                aria-label="Create or attach"
+                onKeyDown={plusMenu.onMenuKeyDown}
+                className={`absolute ${plusMenuPosClass} ${plusMenuHorizClass} z-40 w-[224px] max-w-[calc(100vw-16px)] rounded-[8px] p-[4px]`}
+                style={{
+                  backgroundColor: "var(--surface-solid)",
+                  border: "1px solid var(--border-strong)",
+                  boxShadow: "var(--shadow-floating)",
+                  left: plusMenuLeft === null ? undefined : plusMenuLeft,
+                  maxHeight: plusMenuMaxHeight ?? undefined,
+                  overflowY: plusMenuMaxHeight !== null ? "auto" : undefined,
+                }}
+              >
+                <button
+                  {...plusMenu.getItemProps(0)}
+                  type="button"
+                  role="menuitem"
+                  data-testid="attach-file-btn"
+                  onClick={() => {
+                    plusMenu.closeWithFocusReturn();
+                    fileInputRef.current?.click();
+                  }}
+                  className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] leading-[18px] font-medium hover:bg-[var(--surface-hover)]"
+                  style={{ color: "var(--ink)" }}
+                >
+                  <Paperclip className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                  <span>Attach file</span>
+                </button>
+                <button
+                  {...plusMenu.getItemProps(1)}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    plusMenu.closeWithFocusReturn();
+                    openBrowserPane("kotoba://demo/sleep-study");
+                  }}
+                  data-testid="toggle-browser-btn"
+                  className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] leading-[18px] font-medium hover:bg-[var(--surface-hover)]"
+                  style={{ color: "var(--ink)" }}
+                >
+                  <Globe
+                    className="h-4 w-4 shrink-0"
+                    strokeWidth={1.75}
+                    style={{ color: "var(--studio-sheet)" }}
+                    aria-hidden="true"
+                  />
+                  <span>Live browser</span>
+                </button>
+                <div
+                  role="separator"
+                  aria-orientation="horizontal"
+                  className="my-[4px] h-px"
+                  style={{ backgroundColor: "var(--border)" }}
+                />
+                {studioMenuItems.map((item, studioIndex) => (
+                  <button
+                    key={item.kind}
+                    {...plusMenu.getItemProps(studioIndex + 2)}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      plusMenu.closeWithFocusReturn();
+                      handleQuickCreateStudio(item.kind, item.label);
+                    }}
+                    className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] leading-[18px] font-medium hover:bg-[var(--surface-hover)]"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    <span style={{ color: item.color }} aria-hidden="true">
+                      {item.icon}
+                    </span>
+                    <span>{item.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {!activeConversationId && (
+            <div className="relative shrink-0" ref={projectMenuRef} onBlur={projectMenu.onWrapperBlur}>
+              <button
+                ref={projectTriggerRef}
+                type="button"
+                onClick={projectMenu.onTriggerClick}
+                onKeyDown={projectMenu.onTriggerKeyDown}
+                aria-label={selectedProject ? `Project: ${selectedProject.name}` : "Assign project"}
+                title={selectedProject ? selectedProject.name : "Assign project"}
+                aria-haspopup="menu"
+                aria-expanded={projectMenuOpen}
+                aria-controls={PROJECT_MENU_ID}
+                className={`kt-btn-secondary flex h-[32px] items-center gap-[6px] text-[13px] leading-[18px] font-medium ${
+                  projectIconOnly ? "w-[32px] justify-center px-0" : "max-w-[160px] px-[8px]"
+                }`}
+              >
+                <Folder className="h-[15px] w-[15px] shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                {!projectIconOnly && (
+                  <>
+                    <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap">
+                      {selectedProject ? selectedProject.name : "Project"}
+                    </span>
+                    <ChevronDown
+                      className="h-[14px] w-[14px] shrink-0"
+                      strokeWidth={1.75}
+                      style={{ color: "var(--muted)" }}
+                      aria-hidden="true"
+                    />
+                  </>
+                )}
+              </button>
+
+              {projectMenuOpen && (
+                <div
+                  id={PROJECT_MENU_ID}
+                  role="menu"
+                  aria-label="Assign project"
+                  onKeyDown={projectMenu.onMenuKeyDown}
+                  className={`absolute ${projectMenuPosClass} ${projectMenuHorizClass} z-40 w-[224px] max-w-[calc(100vw-16px)] rounded-[8px] p-[4px]`}
+                  style={{
+                    backgroundColor: "var(--surface-solid)",
+                    border: "1px solid var(--border-strong)",
+                    boxShadow: "var(--shadow-floating)",
+                    left: projectMenuLeft === null ? undefined : projectMenuLeft,
+                    maxHeight: projectMenuMaxHeight ?? undefined,
+                    overflowY: projectMenuMaxHeight !== null ? "auto" : undefined,
+                  }}
+                >
+                  <button
+                    {...projectMenu.getItemProps(0)}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selectedProjectId === null}
+                    onClick={() => {
+                      setSelectedProjectId(null);
+                      projectMenu.closeWithFocusReturn();
+                    }}
+                    className={`kt-transition flex h-[32px] w-full items-center justify-between gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] leading-[18px] ${
+                      selectedProjectId === null
+                        ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
+                        : "text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+                    }`}
+                  >
+                    <span>No project</span>
+                    {selectedProjectId === null && (
+                      <Check className="h-[14px] w-[14px] shrink-0" style={{ color: "var(--accent)" }} />
+                    )}
+                  </button>
+                  {projects.length > 0 && (
+                    <div
+                      role="separator"
+                      aria-orientation="horizontal"
+                      className="my-[4px] h-px"
+                      style={{ backgroundColor: "var(--border)" }}
+                    />
+                  )}
+                  <div className="max-h-[200px] overflow-y-auto">
+                    {projects.map((p, projectIndex) => {
+                      const isSelected = p.id === selectedProjectId;
+                      return (
+                        <button
+                          key={p.id}
+                          {...projectMenu.getItemProps(projectIndex + 1)}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={isSelected}
+                          onClick={() => {
+                            setSelectedProjectId(p.id);
+                            projectMenu.closeWithFocusReturn();
+                          }}
+                          className={`kt-transition flex h-[32px] w-full items-center justify-between gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] leading-[18px] ${
+                            isSelected
+                              ? "bg-[var(--accent-soft)] font-medium text-[var(--ink)]"
+                              : "text-[var(--ink)] hover:bg-[var(--surface-hover)]"
+                          }`}
+                        >
+                          <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap">
+                            {p.name}
+                          </span>
+                          {isSelected && (
+                            <Check className="h-[14px] w-[14px] shrink-0" style={{ color: "var(--accent)" }} />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-[4px]">
+          <MemoModelPickerPopover
+            onOpenProviders={onOpenProviders}
+            compact={compact}
+            narrow={modelNarrow}
+            placement={popoverPlacement}
+          />
+
+          {/* Animated 4-bar live waveform while dictating */}
+          {dictating && (
+            <div
+              data-testid="dictation-waveform"
+              aria-hidden="true"
+              className="flex h-[32px] items-center gap-[2px] pr-[2px]"
+            >
+              {[0, 1, 2, 3].map((i) => {
+                const h = Math.max(4, Math.min(18, 4 + voiceLevel * (10 + i * 2.5)));
+                return (
+                  <span
+                    key={i}
+                    className="w-[3px] rounded-full"
+                    style={{
+                      height: `${h}px`,
+                      backgroundColor: "var(--presence)",
+                      transition: "height 90ms linear",
+                    }}
+                  />
+                );
+              })}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void handleToggleDictation()}
+            aria-label={dictating ? "Stop voice dictation" : "Voice input"}
+            title={dictating ? "Stop dictation" : "Voice input"}
+            aria-pressed={dictating}
+            data-testid="voice-input-btn"
+            className="kt-btn-icon flex h-[32px] w-[32px] items-center justify-center"
+            style={
+              dictating
+                ? { backgroundColor: "var(--presence-soft)", color: "var(--presence)" }
+                : undefined
+            }
+          >
+            <Mic className="h-4 w-4" strokeWidth={1.8} />
+          </button>
+
+          {isStreaming && activeConversationId ? (
+            <button
+              type="button"
+              onClick={() => void cancelStream(activeConversationId)}
+              aria-label="Stop generating"
+              title="Stop generating"
+              data-testid="composer-stop"
+              className="kt-transition flex h-[32px] w-[32px] items-center justify-center rounded-[6px]"
+              style={{
+                backgroundColor: "var(--danger-bg)",
+                color: "var(--danger)",
+              }}
+            >
+              <Square className="h-[14px] w-[14px] fill-current" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!hasDraft}
+              onClick={() => void handleSubmit()}
+              aria-label="Send message"
+              title="Send message"
+              data-testid="composer-send"
+              className="kt-btn-primary flex h-[32px] w-[32px] items-center justify-center"
+            >
+              <ArrowUp className="h-4 w-4" strokeWidth={2.2} />
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <main
+      aria-label="Main workspace"
+      data-testid="kotoba-main"
+      className="relative flex min-w-0 flex-1 flex-col overflow-hidden"
+      style={{ backgroundColor: "var(--bg)" }}
+    >
+      {/* Active Theme Backdrop Slot (Saturn ASCII / Meta Aurora / Mistral Sunset / Corporate / Custom) */}
+      <MemoThemeBackdrop
+        kind={activeTheme.slots?.backdrop ?? "saturn-ascii"}
+        customBackdropCss={activeTheme.slots?.customBackdropCss}
+        mode={canvasMode}
+        inChat={showThread || compact}
+        streaming={isStreaming}
+        conversationId={activeConversationId}
+        turnCount={activeMessages.length}
+        artifactCount={artifacts.length}
+      />
+
+      {/* Soft readability scrim directly over the central column so text always pops */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 z-[1]"
+        style={{ background: "var(--chat-scrim)" }}
+      />
+
+      <div className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden">
+        {error && (
+          <div
+            role="alert"
+            className={`mx-auto mt-[12px] w-full max-w-[740px] ${compact ? "px-[16px]" : "px-[28px]"}`}
+          >
+            <div
+              className="ap-glass rounded-[8px] p-[12px] text-[13px] leading-[18px]"
+              style={{
+                backgroundColor: "var(--danger-bg)",
+                color: "var(--danger)",
+                border: "1px solid var(--danger)",
+              }}
+            >
+              Could not load workspace: {error}
+            </div>
+          </div>
+        )}
+
+        {activeSection !== "home" && !activeConversationId ? (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <Suspense fallback={null}>
+              <WorkspaceViews
+                section={activeSection}
+                onGoHome={() => onSelectSection("home")}
+              />
+            </Suspense>
+          </div>
+        ) : showThread ? (
+          <>
+            <Suspense fallback={null}>
+              <ChatThread
+                messages={activeMessages}
+                streaming={activeStreaming}
+                compact={compact}
+              />
+            </Suspense>
+            <div
+              className={`mx-auto w-full max-w-[740px] shrink-0 pt-[8px] ${
+                compact ? "px-[14px] pb-[14px]" : "px-[28px] pb-[20px]"
+              }`}
+            >
+              {composerBlock}
+            </div>
+          </>
+        ) : compact ? (
+          /* Focused Companion Chat when a Studio or Browser is open on the right */
+          <div className="flex min-h-0 flex-1 flex-col justify-between px-[16px] pb-[14px] pt-[20px]">
+            <div className="my-auto flex flex-col gap-[12px]">
+              <h2
+                className="text-[16px] leading-[22px] font-semibold tracking-[-0.015em]"
+                style={{ color: "var(--ink)" }}
+              >
+                Companion chat
+              </h2>
+              <p className="text-[13px] leading-[20px]" style={{ color: "var(--muted)" }}>
+                Ask Apsis to draft, revise, summarize, or cross-check the open studio.
+              </p>
+              <div className="mt-[4px] flex flex-col gap-[6px]">
+                {[
+                  "Tighten the structure and remove repetition",
+                  "Summarize the key takeaways into bullets",
+                  "Turn this into a 5-slide outline",
+                ].map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    onClick={() => void handleSubmit(prompt)}
+                    className="ap-glass kt-transition flex min-h-[34px] items-center rounded-[8px] px-[10px] py-[6px] text-left text-[12.5px] leading-[18px] hover:border-[var(--border-strong)]"
+                    style={{
+                      color: "var(--ink-secondary)",
+                      border: "1px solid var(--border)",
+                    }}
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="mt-[16px] shrink-0">{composerBlock}</div>
+          </div>
+        ) : (
+          /* Apsis Orbital Home Desk — ASCII Saturn breathes behind translucent obsidian glass */
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <div className="mx-auto flex w-full max-w-[740px] flex-col px-[28px] pb-[44px] pt-[64px]">
+              {activeTheme.id === "muse" && (
+                <div className="mb-[10px] flex justify-center self-center">
+                  <KotobaLogo size={34} />
+                </div>
+              )}
+              <h1
+                className={`inline-flex items-baseline gap-[5px] tracking-[-0.025em] ${
+                  activeTheme.id === "mistral"
+                    ? "font-editorial text-[34px] leading-[40px] font-medium justify-center self-center text-center"
+                    : `text-[30px] leading-[36px] font-semibold ${activeTheme.id === "muse" ? "justify-center self-center text-center" : ""}`
+                }`}
+                style={{ color: "var(--ink)" }}
+              >
+                <span>{activeTheme.identity?.homeGreeting ?? "Start a session"}</span>
+                {activeTheme.id === "apsis" && (
+                  <span
+                    className="inline-block h-[6px] w-[6px] rounded-full"
+                    style={{ backgroundColor: "var(--presence-cyan)" }}
+                    aria-hidden="true"
+                  />
+                )}
+              </h1>
+
+              {/* Segmented Studio Launcher Strip */}
+              <div
+                role="toolbar"
+                aria-label="Open a studio"
+                className={`ap-glass mt-[18px] flex flex-wrap items-center gap-[4px] rounded-[10px] p-[4px] ${
+                  activeTheme.slots?.mascot === "mistral-cat" ? "mb-[58px]" : "mb-[12px]"
+                } ${activeTheme.id === "muse" || activeTheme.id === "mistral" ? "self-center justify-center" : ""}`}
+                style={{ borderRadius: "var(--radius-card, 10px)", border: "1px solid var(--border)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => textareaRef.current?.focus()}
+                  aria-pressed="true"
+                  className="flex h-[30px] items-center gap-[6px] rounded-[7px] px-[10px] text-[12.5px] leading-[16px] font-medium"
+                  style={{
+                    backgroundColor: "var(--accent-soft)",
+                    color: "var(--ink)",
+                  }}
+                >
+                  <MessageSquare
+                    className="h-[14px] w-[14px]"
+                    strokeWidth={1.8}
+                    style={{ color: "var(--accent)" }}
+                    aria-hidden="true"
+                  />
+                  <span>Chat</span>
+                </button>
+
+                {studioMenuItems.map((item) => (
+                  <button
+                    key={item.kind}
+                    type="button"
+                    onClick={() => handleQuickCreateStudio(item.kind, item.label)}
+                    className="kt-btn-secondary flex h-[30px] items-center gap-[6px] rounded-[7px] px-[10px] text-[12.5px] leading-[16px] font-medium"
+                  >
+                    <span style={{ color: item.color }} aria-hidden="true">
+                      {item.icon}
+                    </span>
+                    <span>{item.label}</span>
+                  </button>
+                ))}
+
+                <button
+                  type="button"
+                  onClick={() => openBrowserPane("kotoba://demo/sleep-study")}
+                  className="kt-btn-secondary flex h-[30px] items-center gap-[6px] rounded-[7px] px-[10px] text-[12.5px] leading-[16px] font-medium"
+                >
+                  <Globe
+                    className="h-[14px] w-[14px]"
+                    strokeWidth={1.8}
+                    style={{ color: "var(--studio-sheet)" }}
+                    aria-hidden="true"
+                  />
+                  <span>Browser</span>
+                </button>
+              </div>
+
+              {composerBlock}
+
+              {/* Real-Content Artifact Folios */}
+              {showArtifactsRow && (
+                <section aria-label="Jump back in" className="relative z-10 mt-[32px] w-full">
+                  <div className="mb-[10px] flex h-[28px] items-center justify-between">
+                    <h2
+                      className={activeTheme.id !== "apsis" ? "text-[12px] leading-[18px] font-medium" : "font-mono-code text-[12px] leading-[18px] font-medium"}
+                      style={{ color: "var(--ink-secondary)" }}
+                    >
+                      Jump back in
+                    </h2>
+
+                    <button
+                      type="button"
+                      onClick={() => onSelectSection("artifacts")}
+                      className="kt-btn-secondary flex h-[28px] items-center px-[8px] text-[12px] leading-[16px] font-medium"
+                    >
+                      View all
+                    </button>
+                  </div>
+
+                  <div className={`grid gap-[12px] ${artifactGridCols}`}>
+                    {recentArtifacts.map((artifact) => (
+                      <MemoArtifactPreviewCard
+                        key={artifact.id}
+                        artifact={artifact}
+                        onOpen={openArtifact}
+                      />
+                    ))}
+                  </div>
+                </section>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </main>
+  );
+};

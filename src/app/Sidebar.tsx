@@ -1,0 +1,883 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  SquarePen,
+  Search,
+  PanelLeft,
+  Folder,
+  Layers,
+  Settings,
+  Pin,
+  Orbit,
+  Pencil,
+  Trash2,
+  Check,
+  X,
+} from "lucide-react";
+import { useKotobaStore } from "../lib/store";
+import type { Conversation, UpdateConversationPatch } from "../lib/types";
+import { KotobaLogo } from "../theme/KotobaLogo";
+import { resolveThemeManifest } from "../theme/themeEngine";
+
+export type SidebarSection = "home" | "projects" | "artifacts";
+
+const QUICK_ACTION_BTN =
+  "flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[5px]";
+
+// --- Conversation-list windowing (large lists only) -----------------------
+// Small lists render exactly as before (no spacer, no absolute rows).
+// Above this threshold only a fixed-height window is mounted; rows are
+// 31px with a 2px gap, section headers are 16px + 5px bottom margin.
+const WINDOW_THRESHOLD = 60;
+const ROW_HEIGHT = 31;
+const ROW_GAP = 2;
+const HEADER_HEIGHT = 21;
+const SECTION_GAP = 18;
+const WINDOW_OVERSCAN = 8;
+const WINDOW_OVERSCAN_PX = WINDOW_OVERSCAN * (ROW_HEIGHT + ROW_GAP);
+
+interface FlatItem {
+  key: string;
+  index: number;
+  kind: "header" | "row";
+  label: string;
+  conversation: Conversation | null;
+  showPinIndicator: boolean;
+  offset: number;
+  height: number;
+  /** 1-based position within its own section list (rows only). */
+  posInSet: number;
+  /** Total rows in its own section list (rows only). */
+  setSize: number;
+}
+
+/** Binary-search the [start, end) item window for a viewport. */
+function rangeForViewport(
+  items: FlatItem[],
+  top: number,
+  viewportHeight: number,
+): { start: number; end: number } {
+  const viewH = viewportHeight > 0 ? viewportHeight : 600;
+  const low = top - WINDOW_OVERSCAN_PX;
+  const high = top + viewH + WINDOW_OVERSCAN_PX;
+  let lo = 0;
+  let hi = items.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const it = items[mid];
+    if (it.offset + it.height <= low) lo = mid + 1;
+    else hi = mid;
+  }
+  const start = lo;
+  lo = start;
+  hi = items.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (items[mid].offset < high) lo = mid + 1;
+    else hi = mid;
+  }
+  return { start, end: lo };
+}
+
+/**
+ * One Pinned/Recent row. Sleek at rest (title only); Pin/Unpin, Rename and
+ * Delete quick actions fade in on hover / keyboard focus. Rename is inline
+ * (Enter commits, Escape cancels); Delete is a two-step inline confirm.
+ */
+interface ConversationRowProps {
+  conversation: Conversation;
+  isSelected: boolean;
+  showPinIndicator: boolean;
+  /** Stable, id-based: parent passes one callback for every row. */
+  onSelect: (id: string) => void;
+  /** Stable store actions passed from the parent (single subscription
+   *  there) so each row adds no per-row store subscription. */
+  patchConversation: (id: string, patch: UpdateConversationPatch) => Promise<void>;
+  removeConversation: (id: string) => Promise<void>;
+  /** Large-list windowing only; undefined in small mode (DOM unchanged).
+   *  When set, the li is absolutely positioned in its section list and
+   * carries validated listitem position info. */
+  flatIndex?: number;
+  windowOffset?: number;
+  ariaPosInSet?: number;
+  ariaSetSize?: number;
+}
+
+const ConversationRow = React.memo(function ConversationRow({
+  conversation: c,
+  isSelected,
+  showPinIndicator,
+  onSelect,
+  patchConversation,
+  removeConversation,
+  flatIndex,
+  windowOffset,
+  ariaPosInSet,
+  ariaSetSize,
+}: ConversationRowProps) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(c.title);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const cancelRenameRef = useRef(false);
+  const renameSettledRef = useRef(false);
+
+  const commitRename = () => {
+    // Enter + blur can both fire for one rename — settle exactly once.
+    if (renameSettledRef.current) return;
+    renameSettledRef.current = true;
+    if (cancelRenameRef.current) {
+      cancelRenameRef.current = false;
+      setEditing(false);
+      return;
+    }
+    const trimmed = draft.trim();
+    setEditing(false);
+    if (trimmed && trimmed !== c.title) {
+      void patchConversation(c.id, { title: trimmed });
+    }
+  };
+
+  const cancelRename = () => {
+    if (renameSettledRef.current) return;
+    renameSettledRef.current = true;
+    cancelRenameRef.current = true;
+    setDraft(c.title);
+    setEditing(false);
+  };
+
+  const isWindowed = windowOffset !== undefined;
+  return (
+    <li
+      data-flat-index={flatIndex}
+      aria-posinset={ariaPosInSet}
+      aria-setsize={ariaSetSize}
+      className={isWindowed ? "group absolute left-0 right-0 top-0" : "group relative"}
+      style={isWindowed ? { transform: `translateY(${windowOffset}px)` } : undefined}
+    >
+      {editing ? (
+        <div className="flex h-[31px] w-full items-center gap-[4px] px-[6px]">
+          <input
+            type="text"
+            value={draft}
+            autoFocus
+            aria-label={`Rename ${c.title}`}
+            data-testid="conversation-rename-input"
+            onChange={(e) => setDraft(e.target.value)}
+            onBlur={commitRename}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commitRename();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                cancelRename();
+              }
+            }}
+            onClick={(e) => e.stopPropagation()}
+            className="font-mono-code h-[24px] min-w-0 flex-1 rounded-[5px] px-[6px] text-[12.5px] leading-[18px] outline-none"
+            style={{
+              backgroundColor: "var(--rail-surface)",
+              border: "1px solid var(--border-strong)",
+              color: "var(--rail-ink)",
+            }}
+          />
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={commitRename}
+            aria-label="Save rename"
+            title="Save (Enter)"
+            className={`${QUICK_ACTION_BTN} hover:text-[var(--presence-mint)]`}
+            style={{ color: "var(--rail-muted)" }}
+          >
+            <Check className="h-[13px] w-[13px]" strokeWidth={2} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={cancelRename}
+            aria-label="Cancel rename"
+            title="Cancel (Escape)"
+            className={`${QUICK_ACTION_BTN} hover:text-[var(--rail-ink)]`}
+            style={{ color: "var(--rail-muted)" }}
+          >
+            <X className="h-[13px] w-[13px]" strokeWidth={2} aria-hidden="true" />
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => onSelect(c.id)}
+          aria-current={isSelected ? "true" : undefined}
+          data-active={isSelected ? "true" : undefined}
+          title={c.title}
+          className={`kt-rail-btn flex h-[31px] w-full items-center gap-[7px] px-[10px] text-left text-[13px] leading-[18px] ${
+            isSelected ? "font-medium" : "font-normal"
+          }`}
+        >
+          {showPinIndicator && (
+            <Pin
+              className="h-[12px] w-[12px] shrink-0"
+              strokeWidth={1.75}
+              style={{ color: isSelected ? "var(--rail-accent)" : "var(--rail-muted)" }}
+              aria-hidden="true"
+            />
+          )}
+          <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap">
+            {c.title}
+          </span>
+        </button>
+      )}
+
+      {!editing && (
+        <div
+          className="absolute top-1/2 right-[6px] flex -translate-y-1/2 items-center gap-[2px] pl-[6px] opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
+          style={{ backgroundColor: "var(--rail-bg)" }}
+        >
+          {confirmingDelete ? (
+            <>
+              <button
+                type="button"
+                onClick={() => void removeConversation(c.id)}
+                aria-label={`Confirm delete ${c.title}`}
+                title="Confirm delete"
+                data-testid="conversation-delete-confirm-btn"
+                className={`${QUICK_ACTION_BTN} hover:text-[#FF8A7A]`}
+                style={{ color: "var(--presence)", backgroundColor: "rgba(196, 43, 28, 0.18)" }}
+              >
+                <Trash2 className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmingDelete(false)}
+                aria-label="Cancel delete"
+                title="Keep conversation"
+                className={`${QUICK_ACTION_BTN} hover:text-[var(--rail-ink)]`}
+                style={{ color: "var(--rail-muted)" }}
+              >
+                <X className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => void patchConversation(c.id, { pinned: !c.pinned })}
+                aria-label={c.pinned ? `Unpin ${c.title}` : `Pin ${c.title}`}
+                title={c.pinned ? "Unpin" : "Pin"}
+                data-testid="conversation-pin-btn"
+                className={`${QUICK_ACTION_BTN} hover:text-[var(--rail-ink)]`}
+                style={{ color: c.pinned ? "var(--rail-accent)" : "var(--rail-muted)" }}
+              >
+                <Pin className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDraft(c.title);
+                  setConfirmingDelete(false);
+                  cancelRenameRef.current = false;
+                  renameSettledRef.current = false;
+                  setEditing(true);
+                }}
+                aria-label={`Rename ${c.title}`}
+                title="Rename"
+                data-testid="conversation-rename-btn"
+                className={`${QUICK_ACTION_BTN} hover:text-[var(--rail-ink)]`}
+                style={{ color: "var(--rail-muted)" }}
+              >
+                <Pencil className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmingDelete(true)}
+                aria-label={`Delete ${c.title}`}
+                title="Delete"
+                data-testid="conversation-delete-btn"
+                className={`${QUICK_ACTION_BTN} hover:text-[#FF8A7A]`}
+                style={{ color: "var(--rail-muted)" }}
+              >
+                <Trash2 className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </li>
+  );
+});
+
+interface SidebarProps {
+  activeSection: SidebarSection;
+  onSelectSection: (section: SidebarSection) => void;
+  onNewChat: () => void;
+  onOpenCommandPalette: () => void;
+  onOpenProviders: () => void;
+  onOpenOnboarding: () => void;
+}
+
+export const Sidebar: React.FC<SidebarProps> = ({
+  activeSection,
+  onSelectSection,
+  onNewChat,
+  onOpenCommandPalette,
+  onOpenProviders,
+  onOpenOnboarding,
+}) => {
+  // Granular selectors: no streaming / agent-activity subscription here, so
+  // chat deltas never re-render the sidebar.
+  const providers = useKotobaStore((s) => s.providers);
+  const loading = useKotobaStore((s) => s.loading);
+  const conversations = useKotobaStore((s) => s.conversations);
+  const activeConversationId = useKotobaStore((s) => s.activeConversationId);
+  const asciiMode = useKotobaStore((s) => s.asciiMode);
+  const themeId = useKotobaStore((s) => s.theme);
+  const customThemes = useKotobaStore((s) => s.customThemes);
+  const activeTheme = resolveThemeManifest(themeId, customThemes);
+  const setActiveConversation = useKotobaStore((s) => s.setActiveConversation);
+  const toggleSidebar = useKotobaStore((s) => s.toggleSidebar);
+  const setAsciiMode = useKotobaStore((s) => s.setAsciiMode);
+  // Granular primitive counts only — no whole-store subscription.
+  const activeMcpCount = useKotobaStore((s) => s.mcpServers.filter((x) => x.enabled).length);
+  const activeScheduledCount = useKotobaStore((s) => s.scheduledTasks.filter((t) => t.enabled).length);
+  const hasActiveSettings = activeMcpCount > 0 || activeScheduledCount > 0;
+  const settingsTitle = hasActiveSettings
+    ? `Providers and settings · ${activeScheduledCount} scheduled task${activeScheduledCount === 1 ? "" : "s"} active · ${activeMcpCount} MCP server${activeMcpCount === 1 ? "" : "s"} active`
+    : "Providers and settings";
+
+  const patchConversation = useKotobaStore((s) => s.patchConversation);
+  const removeConversation = useKotobaStore((s) => s.removeConversation);
+  // Memoized derivations: same filter/order as before, but not recomputed
+  // on unrelated re-renders (theme, ascii mode, ...). Rust already returns
+  // conversations pinned-first by updated_at, and the partition below
+  // preserves that order within Pinned and within Recent.
+  const visibleConversations = useMemo(
+    () => conversations.filter((c) => c.title.trim().toLowerCase() !== "new chat"),
+    [conversations],
+  );
+  const pinned = useMemo(() => visibleConversations.filter((c) => c.pinned), [visibleConversations]);
+  const recents = useMemo(() => visibleConversations.filter((c) => !c.pinned), [visibleConversations]);
+  const enabledProviders = useMemo(() => providers.filter((p) => p.enabled), [providers]);
+  const isLarge = visibleConversations.length > WINDOW_THRESHOLD;
+  const primaryProviderLabel =
+    enabledProviders.length === 0
+      ? "Connect a model"
+      : enabledProviders.length === 1
+        ? enabledProviders[0].name
+        : `${enabledProviders.length} providers`;
+
+  const isHomeNewChat = activeSection === "home" && activeConversationId === null;
+  const isProjectsActive = activeSection === "projects" && activeConversationId === null;
+  const isArtifactsActive = activeSection === "artifacts" && activeConversationId === null;
+
+  const cycleAsciiMode = () => {
+    const next = asciiMode === "on" ? "subtle" : asciiMode === "subtle" ? "off" : "on";
+    void setAsciiMode(next);
+  };
+
+  const asciiLabel =
+    asciiMode === "on" ? "Vivid" : asciiMode === "subtle" ? "Subtle" : "Off";
+
+  // One stable handler for every row, so React.memo rows never re-render
+  // just because the parent produced a fresh per-row closure.
+  const handleSelectConversation = useCallback(
+    (id: string) => {
+      onSelectSection("home");
+      setActiveConversation(id);
+    },
+    [onSelectSection, setActiveConversation],
+  );
+
+  // --- Windowing state (only used when isLarge) --------------------------
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [range, setRange] = useState<{ start: number; end: number }>({ start: 0, end: 80 });
+  const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
+  const flatItems = useMemo<FlatItem[]>(() => {
+    if (!isLarge) return [];
+    const items: FlatItem[] = [];
+    let offset = 0;
+    let prevKind: "header" | "row" | null = null;
+    let pinnedPos = 0;
+    let recentPos = 0;
+    const add = (kind: "header" | "row", label: string, conv: Conversation | null, showPin: boolean) => {
+      if (prevKind !== null) {
+        if (kind === "header") offset += SECTION_GAP;
+        else if (prevKind === "row") offset += ROW_GAP;
+      }
+      const height = kind === "header" ? HEADER_HEIGHT : ROW_HEIGHT;
+      const posInSet = kind === "row" ? (showPin ? ++pinnedPos : ++recentPos) : 0;
+      items.push({
+        key: kind === "header" ? `h-${label}` : `r-${conv?.id ?? items.length}`,
+        index: items.length,
+        kind,
+        label,
+        conversation: conv,
+        showPinIndicator: showPin,
+        offset,
+        height,
+        posInSet,
+        setSize: kind === "row" ? (showPin ? pinned.length : recents.length) : 0,
+      });
+      offset += height;
+      prevKind = kind;
+    };
+    if (pinned.length > 0) {
+      add("header", "Pinned", null, false);
+      pinned.forEach((c) => add("row", "", c, true));
+    }
+    add("header", "Recent", null, false);
+    recents.forEach((c) => add("row", "", c, false));
+    return items;
+  }, [isLarge, pinned, recents]);
+  const selectedIndex = useMemo(
+    () => flatItems.findIndex((it) => it.kind === "row" && it.conversation?.id === activeConversationId),
+    [flatItems, activeConversationId],
+  );
+
+  // Per-section row extents for the large-list spacers (one ul per section).
+  const sectionData = useMemo(() => {
+    const pinnedItems = flatItems.filter((it) => it.kind === "row" && it.showPinIndicator);
+    const recentItems = flatItems.filter((it) => it.kind === "row" && !it.showPinIndicator);
+    const pinnedOffset = pinnedItems.length > 0 ? pinnedItems[0].offset : 0;
+    const recentOffset = recentItems.length > 0 ? recentItems[0].offset : 0;
+    const pinnedHeight = pinnedItems.length > 0 ? pinnedItems[pinnedItems.length - 1].offset + pinnedItems[pinnedItems.length - 1].height - pinnedOffset : 0;
+    const recentHeight = recentItems.length > 0 ? recentItems[recentItems.length - 1].offset + recentItems[recentItems.length - 1].height - recentOffset : 0;
+    return { pinnedItems, recentItems, pinnedOffset, recentOffset, pinnedHeight, recentHeight };
+  }, [flatItems]);
+  // Windowed rows per section, plus the focused row as a single extra
+  // positioned row when mouse scroll moves it outside the window, so
+  // focus and any in-progress rename are not unmounted. The extra row
+  // is keyed by conversation id in the same sorted section map order.
+  const windowedItems = flatItems.slice(range.start, range.end);
+  let renderedPinned = windowedItems.filter((it) => it.kind === "row" && it.showPinIndicator);
+  let renderedRecents = windowedItems.filter((it) => it.kind === "row" && !it.showPinIndicator);
+  if (isLarge && focusedIndex !== null) {
+    const extra = flatItems[focusedIndex];
+    if (extra && extra.kind === "row" && extra.conversation && !windowedItems.some((it) => it.index === focusedIndex)) {
+      const insertSorted = (list: FlatItem[]) => {
+        const at = list.findIndex((it) => it.index > extra.index);
+        return at === -1 ? [...list, extra] : [...list.slice(0, at), extra, ...list.slice(at)];
+      };
+      if (extra.showPinIndicator) renderedPinned = insertSorted(renderedPinned);
+      else renderedRecents = insertSorted(renderedRecents);
+    }
+  }
+
+  const handleListScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || flatItems.length === 0) return;
+    const next = rangeForViewport(flatItems, el.scrollTop, el.clientHeight);
+    setRange((prev) => (prev.start === next.start && prev.end === next.end ? prev : next));
+  }, [flatItems]);
+
+  // Measure + keep the window correct on resize / list changes.
+  useEffect(() => {
+    if (!isLarge) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const sync = () => {
+      const next = rangeForViewport(flatItems, el.scrollTop, el.clientHeight);
+      setRange((prev) => (prev.start === next.start && prev.end === next.end ? prev : next));
+    };
+    sync();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(sync);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener("resize", sync);
+    return () => window.removeEventListener("resize", sync);
+  }, [isLarge, flatItems]);
+
+  // Keep the selected row rendered and visible when the selection itself
+  // changes (e.g. selected via palette / external state): scroll to it
+  // and move the window there. Guarded by the last handled id so that
+  // unrelated list updates (rename, pin, new message) never yank the
+  // scroll position away from where the user is browsing.
+  const lastSelectedScrollRef = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    if (!isLarge || selectedIndex < 0) return;
+    if (lastSelectedScrollRef.current === activeConversationId) return;
+    lastSelectedScrollRef.current = activeConversationId;
+    const el = scrollRef.current;
+    const item = flatItems[selectedIndex];
+    if (!el || !item) return;
+    const viewTop = el.scrollTop;
+    const viewBottom = viewTop + el.clientHeight;
+    if (item.offset >= viewTop && item.offset < viewBottom) return;
+    const targetTop = Math.max(0, item.offset - el.clientHeight / 2);
+    el.scrollTop = targetTop;
+    const next = rangeForViewport(flatItems, targetTop, el.clientHeight);
+    setRange((prev) => (prev.start === next.start && prev.end === next.end ? prev : next));
+  }, [isLarge, selectedIndex, flatItems, activeConversationId]);
+
+  // Keyboard (Tab / Shift+Tab) stays reachable: when focus lands on a
+  // row near a window edge, grow the window ahead/behind it so the next
+  // row is in the DOM before the browser moves focus to it. The focused
+  // row keeps its key, so focus itself is never lost or moved.
+  const handleListFocusCapture = (e: React.FocusEvent<HTMLDivElement>) => {
+    if (!isLarge || flatItems.length === 0) return;
+    const target = e.target as HTMLElement | null;
+    const wrap = target?.closest?.("[data-flat-index]");
+    if (!wrap) return;
+    const idx = Number(wrap.getAttribute("data-flat-index"));
+    if (!Number.isFinite(idx)) return;
+    setFocusedIndex((prev) => (prev === idx ? prev : idx));
+    setRange((prev) => {
+      let { start, end } = prev;
+      let changed = false;
+      if (idx < start) { start = Math.max(0, idx - WINDOW_OVERSCAN); changed = true; }
+      if (idx >= end) { end = Math.min(flatItems.length, idx + 31); changed = true; }
+      if (idx >= end - WINDOW_OVERSCAN && end < flatItems.length) {
+        end = Math.min(flatItems.length, Math.max(end, idx + 31)); changed = true;
+      }
+      if (idx < start + WINDOW_OVERSCAN && start > 0) {
+        start = Math.max(0, Math.min(start, idx - 30)); changed = true;
+      }
+      return changed ? { start, end } : prev;
+    });
+  };
+
+  // Clear the preserved focused row only once focus leaves the list
+  // entirely, so the extra row does not linger after the user moves on.
+  const handleListBlurCapture = (e: React.FocusEvent<HTMLDivElement>) => {
+    if (!isLarge) return;
+    const next = e.relatedTarget as Node | null;
+    if (next && scrollRef.current?.contains(next)) return;
+    setFocusedIndex((prev) => (prev === null ? prev : null));
+  };
+
+  return (
+    <aside
+      aria-label="Sidebar navigation"
+      data-testid="kotoba-sidebar"
+      className="flex h-full w-[236px] shrink-0 flex-col select-none"
+      style={{
+        backgroundColor: "var(--rail-bg)",
+        color: "var(--rail-ink)",
+        borderRight: "1px solid var(--rail-border)",
+        animation: "kt-sidebar-in 180ms ease-out",
+      }}
+    >
+      <style>{`@keyframes kt-sidebar-in{from{opacity:0;transform:translateX(-14px)}to{opacity:1;transform:none}}`}</style>
+      {/* Signature Mistral 5-band sunset stripe when active */}
+      {activeTheme.slots?.headerAccent === "mistral-stripe" && (
+        <div className="mistral-sunset-stripe shrink-0" aria-hidden="true" />
+      )}
+
+      {/* Top Header Rail (38px matching titlebar) */}
+      <div
+        data-tauri-drag-region
+        className="flex h-[38px] shrink-0 items-center justify-between px-[14px]"
+        style={{ borderBottom: "1px solid var(--rail-border)" }}
+      >
+        <div className="flex items-center gap-[9px]" data-tauri-drag-region>
+          <KotobaLogo size={20} onRail />
+          {activeTheme.id !== "apsis" ? (
+            <span
+              className="inline-flex items-center gap-[3px] text-[13px] leading-[18px] font-semibold"
+              style={{ color: "var(--rail-ink)" }}
+              data-tauri-drag-region
+            >
+              <span>{activeTheme.identity?.wordmark ?? "APSIS"}</span>
+            </span>
+          ) : (
+            <span
+              className="font-mono-code inline-flex items-center gap-[3px] text-[13px] leading-[18px] font-semibold tracking-[0.18em]"
+              style={{ color: "var(--rail-ink)" }}
+              data-tauri-drag-region
+            >
+              <span>{activeTheme.identity?.wordmark ?? "APSIS"}</span>
+              <span
+                className="inline-block h-[4px] w-[4px] rounded-full"
+                style={{ backgroundColor: "var(--presence-cyan)" }}
+                aria-hidden="true"
+              />
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-[2px]">
+          <button
+            type="button"
+            onClick={onOpenCommandPalette}
+            aria-label="Search workspace"
+            title="Search workspace (Ctrl+K)"
+            className="kt-rail-btn flex h-[28px] w-[28px] items-center justify-center"
+          >
+            <Search className="h-[15px] w-[15px]" strokeWidth={1.75} />
+          </button>
+          <button
+            type="button"
+            onClick={toggleSidebar}
+            aria-label="Collapse sidebar"
+            title="Collapse sidebar"
+            className="kt-rail-btn flex h-[28px] w-[28px] items-center justify-center"
+          >
+            <PanelLeft className="h-[15px] w-[15px]" strokeWidth={1.75} />
+          </button>
+        </div>
+      </div>
+
+      {/* Primary Action + Navigation */}
+      <nav aria-label="Workspace sections" className="mt-[10px] flex flex-col gap-[4px] px-[8px]">
+        {/* New session: outlined action button (distinct from active location tabs) */}
+        <button
+          type="button"
+          onClick={onNewChat}
+          data-testid="new-chat-btn"
+          className="kt-transition group mb-[4px] flex h-[34px] w-full items-center justify-between rounded-[7px] px-[10px] text-[13px] leading-[18px] font-medium hover:bg-[var(--rail-hover)] active:bg-[var(--rail-active)]"
+          style={{
+            color: "var(--rail-ink)",
+            border: isHomeNewChat
+              ? "1px solid var(--border-strong)"
+              : "1px solid var(--rail-border)",
+            backgroundColor: isHomeNewChat ? "rgba(100, 184, 255, 0.08)" : "transparent",
+          }}
+        >
+          <span className="flex items-center gap-[8px]">
+            <SquarePen
+              className="h-[15px] w-[15px] shrink-0"
+              strokeWidth={1.65}
+              style={{ color: "var(--rail-accent)" }}
+              aria-hidden="true"
+            />
+            <span>New session</span>
+          </span>
+          {activeTheme.id === "apsis" && (
+            <kbd
+              className="font-mono-code rounded-[4px] px-[5px] py-[1px] text-[10px] leading-[14px]"
+              style={{
+                backgroundColor: "var(--rail-surface)",
+                border: "1px solid var(--rail-border)",
+                color: "var(--rail-muted)",
+              }}
+            >
+              Ctrl N
+            </kbd>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setActiveConversation(null);
+            onSelectSection("projects");
+          }}
+          aria-current={isProjectsActive ? "page" : undefined}
+          data-active={isProjectsActive ? "true" : undefined}
+          className="kt-rail-btn flex h-[32px] w-full items-center gap-[8px] px-[10px] text-[13px] leading-[18px] font-medium"
+          style={
+            isProjectsActive
+              ? {
+                  backgroundColor: "rgba(100, 184, 255, 0.11)",
+                  color: "var(--rail-ink)",
+                }
+              : undefined
+          }
+        >
+          <Folder
+            className="h-[15px] w-[15px] shrink-0"
+            strokeWidth={1.65}
+            style={{ color: isProjectsActive ? "var(--presence-cyan)" : "var(--rail-muted)" }}
+            aria-hidden="true"
+          />
+          <span>Projects</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setActiveConversation(null);
+            onSelectSection("artifacts");
+          }}
+          aria-current={isArtifactsActive ? "page" : undefined}
+          data-active={isArtifactsActive ? "true" : undefined}
+          className="kt-rail-btn flex h-[32px] w-full items-center gap-[8px] px-[10px] text-[13px] leading-[18px] font-medium"
+          style={
+            isArtifactsActive
+              ? {
+                  backgroundColor: "rgba(100, 184, 255, 0.11)",
+                  color: "var(--rail-ink)",
+                }
+              : undefined
+          }
+        >
+          <Layers
+            className="h-[15px] w-[15px] shrink-0"
+            strokeWidth={1.65}
+            style={{ color: isArtifactsActive ? "var(--presence-cyan)" : "var(--rail-muted)" }}
+            aria-hidden="true"
+          />
+          <span>Artifacts</span>
+        </button>
+      </nav>
+
+      {/* Scrollable Pinned & Recents */}
+      <div ref={scrollRef} onScroll={handleListScroll} onFocusCapture={handleListFocusCapture} onBlurCapture={handleListBlurCapture} className="mt-[20px] flex min-h-0 flex-1 flex-col gap-[18px] overflow-y-auto px-[8px] pb-[12px]">
+        {isLarge ? (
+          <div className="flex w-full shrink-0 flex-col gap-[18px]">
+            {pinned.length > 0 && (
+              <section aria-label="Pinned conversations" className="shrink-0">
+                <div className="mb-[5px] flex items-center gap-[8px] px-[10px]">
+                  <h2 className={activeTheme.id !== "apsis" ? "shrink-0 text-[10.5px] leading-[16px] font-medium" : "font-mono-code shrink-0 text-[10.5px] leading-[16px] font-medium"} style={{ color: "var(--rail-muted)" }}>Pinned</h2>
+                  <span className="h-px flex-1" style={{ backgroundColor: "var(--rail-border)" }} aria-hidden="true" />
+                </div>
+                <ul aria-label="Pinned conversations" className="relative flex shrink-0 flex-col" style={{ height: sectionData.pinnedHeight }}>
+                  {renderedPinned.map((item) => item.conversation ? (
+                    <ConversationRow key={item.conversation.id} conversation={item.conversation} isSelected={item.conversation.id === activeConversationId} showPinIndicator={item.showPinIndicator} onSelect={handleSelectConversation} patchConversation={patchConversation} removeConversation={removeConversation} flatIndex={item.index} windowOffset={item.offset - sectionData.pinnedOffset} ariaPosInSet={item.posInSet} ariaSetSize={item.setSize} />
+                  ) : null)}
+                </ul>
+              </section>
+            )}
+            <section aria-label="Recent conversations" className="shrink-0">
+              <div className="mb-[5px] flex items-center gap-[8px] px-[10px]">
+                <h2 className={activeTheme.id !== "apsis" ? "shrink-0 text-[10.5px] leading-[16px] font-medium" : "font-mono-code shrink-0 text-[10.5px] leading-[16px] font-medium"} style={{ color: "var(--rail-muted)" }}>Recent</h2>
+                <span className="h-px flex-1" style={{ backgroundColor: "var(--rail-border)" }} aria-hidden="true" />
+              </div>
+              <ul aria-label="Recent conversations" className="relative flex shrink-0 flex-col" style={{ height: sectionData.recentHeight }}>
+                {renderedRecents.map((item) => item.conversation ? (
+                  <ConversationRow key={item.conversation.id} conversation={item.conversation} isSelected={item.conversation.id === activeConversationId} showPinIndicator={item.showPinIndicator} onSelect={handleSelectConversation} patchConversation={patchConversation} removeConversation={removeConversation} flatIndex={item.index} windowOffset={item.offset - sectionData.recentOffset} ariaPosInSet={item.posInSet} ariaSetSize={item.setSize} />
+                ) : null)}
+              </ul>
+            </section>
+          </div>
+        ) : (
+        <>
+        {pinned.length > 0 && (
+          <section aria-label="Pinned conversations">
+            <div className="mb-[5px] flex items-center gap-[8px] px-[10px]">
+              <h2
+                className={activeTheme.id !== "apsis" ? "shrink-0 text-[10.5px] leading-[16px] font-medium" : "font-mono-code shrink-0 text-[10.5px] leading-[16px] font-medium"}
+                style={{ color: "var(--rail-muted)" }}
+              >
+                Pinned
+              </h2>
+              <span className="h-px flex-1" style={{ backgroundColor: "var(--rail-border)" }} aria-hidden="true" />
+            </div>
+            <ul className="flex flex-col gap-[2px]">
+              {pinned.map((c) => (
+                <ConversationRow
+                  key={c.id}
+                  conversation={c}
+                  isSelected={c.id === activeConversationId}
+                  showPinIndicator
+                  onSelect={handleSelectConversation}
+                  patchConversation={patchConversation}
+                  removeConversation={removeConversation}
+                />
+              ))}
+            </ul>
+          </section>
+        )}
+
+        <section aria-label="Recent conversations">
+          <div className="mb-[5px] flex items-center gap-[8px] px-[10px]">
+            <h2
+              className={activeTheme.id !== "apsis" ? "shrink-0 text-[10.5px] leading-[16px] font-medium" : "font-mono-code shrink-0 text-[10.5px] leading-[16px] font-medium"}
+              style={{ color: "var(--rail-muted)" }}
+            >
+              Recent
+            </h2>
+            <span className="h-px flex-1" style={{ backgroundColor: "var(--rail-border)" }} aria-hidden="true" />
+          </div>
+          {loading && visibleConversations.length === 0 ? (
+            <p className="px-[10px] py-[4px] text-[12px] leading-[16px]" style={{ color: "var(--rail-muted)" }}>
+              Loading…
+            </p>
+          ) : recents.length === 0 && pinned.length === 0 ? (
+            <p className="font-mono-code px-[10px] py-[4px] text-[11px] leading-[16px]" style={{ color: "var(--rail-muted)" }}>
+              no sessions in orbit
+            </p>
+          ) : (
+            <ul className="flex flex-col gap-[2px]">
+              {recents.map((c) => (
+                <ConversationRow
+                  key={c.id}
+                  conversation={c}
+                  isSelected={c.id === activeConversationId}
+                  showPinIndicator={false}
+                  onSelect={handleSelectConversation}
+                  patchConversation={patchConversation}
+                  removeConversation={removeConversation}
+                />
+              ))}
+            </ul>
+          )}
+        </section>
+        </>
+        )}
+      </div>
+
+      {/* Pinned Footer */}
+      <footer
+        className="flex h-[58px] shrink-0 items-center justify-between gap-[4px] px-[8px]"
+        style={{ borderTop: "1px solid var(--rail-border)" }}
+      >
+        <button
+          type="button"
+          onClick={enabledProviders.length > 0 ? onOpenProviders : onOpenOnboarding}
+          aria-label="Workspace and model providers"
+          className="kt-rail-btn flex h-[42px] min-w-0 flex-1 items-center gap-[8px] px-[8px] text-left"
+        >
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span className="flex items-center gap-[6px]">
+              <span
+                className="h-[6px] w-[6px] shrink-0 rounded-full"
+                style={{
+                  backgroundColor: enabledProviders.length > 0 ? "var(--presence-mint)" : "var(--presence)",
+                }}
+                aria-hidden="true"
+              />
+              <span
+                className="truncate text-[12.5px] leading-[16px] font-medium"
+                style={{ color: "var(--rail-ink)" }}
+              >
+                Personal
+              </span>
+            </span>
+            <span
+              className={activeTheme.id !== "apsis" ? "truncate pl-[12px] text-[10.5px] leading-[15px]" : "font-mono-code truncate pl-[12px] text-[10.5px] leading-[15px]"}
+              style={{ color: "var(--rail-muted)" }}
+            >
+              {primaryProviderLabel}
+            </span>
+          </span>
+        </button>
+
+        {activeTheme.slots?.backdrop === "saturn-ascii" && (
+          <button
+            type="button"
+            onClick={cycleAsciiMode}
+            aria-label={`ASCII Saturn backdrop: ${asciiLabel}`}
+            title={`Saturn ASCII field: ${asciiLabel} (click to cycle)`}
+            data-testid="ascii-mode-toggle"
+            className="kt-rail-btn flex h-[30px] w-[30px] shrink-0 items-center justify-center"
+          >
+            <Orbit className="h-[15px] w-[15px]" strokeWidth={1.65} />
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={onOpenProviders}
+          aria-label="Open settings"
+          title={settingsTitle}
+          className="kt-rail-btn relative flex h-[30px] w-[30px] shrink-0 items-center justify-center"
+        >
+          <Settings className="h-[15px] w-[15px]" strokeWidth={1.65} />
+          {hasActiveSettings && (
+            <span
+              data-testid="settings-activity-badge"
+              aria-hidden="true"
+              className="absolute top-[5px] right-[5px] h-[7px] w-[7px] rounded-full"
+              style={{
+                backgroundColor: "var(--presence-mint)",
+                border: "1px solid var(--rail-bg)",
+              }}
+            />
+          )}
+        </button>
+      </footer>
+    </aside>
+  );
+};
