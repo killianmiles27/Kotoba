@@ -32,7 +32,7 @@ import {
   Ellipsis,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { useKotobaStore } from "../lib/store";
+import { selectOtherLocalAiChat, useKotobaStore } from "../lib/store";
 import { ThemeBackdrop } from "../theme/ThemeBackdrop";
 import { KotobaLogo } from "../theme/KotobaLogo";
 import { MistralChonkCat, type ChonkCatMood } from "../theme/MistralChonkCat";
@@ -193,6 +193,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
     refreshSkills,
     models,
     openPdfFile,
+    conversations,
+    providers,
+    selectedModelId,
+    streamingByConversation,
+    setActiveConversation,
   } = useKotobaStore(
     useShallow((s) => ({
       error: s.error,
@@ -217,14 +222,42 @@ export const HomeView: React.FC<HomeViewProps> = ({
       refreshSkills: s.refreshSkills,
       models: s.models,
       openPdfFile: s.openPdfFile,
+      conversations: s.conversations,
+      providers: s.providers,
+      selectedModelId: s.selectedModelId,
+      streamingByConversation: s.streamingByConversation,
+      setActiveConversation: s.setActiveConversation,
     })),
+  );
+
+  // Built-in Local AI answers one chat at a time. When a *different*
+  // conversation is mid-answer on Local AI, the composer must not fire a
+  // second turn that can only be rejected by the backend.
+  const activeOtherLocalChat = useMemo(
+    () =>
+      selectOtherLocalAiChat({
+        activeConversationId,
+        streamingByConversation,
+        conversations,
+        models,
+        providers,
+        selectedModelId,
+      }),
+    [
+      activeConversationId,
+      streamingByConversation,
+      conversations,
+      models,
+      providers,
+      selectedModelId,
+    ],
   );
   const activeMessages = useKotobaStore((s) =>
     s.activeConversationId ? (s.messagesByConversation[s.activeConversationId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
   );
-  const activeStreaming = useKotobaStore((s) =>
-    s.activeConversationId ? s.streamingByConversation[s.activeConversationId] : undefined,
-  );
+  const activeStreaming = activeConversationId
+    ? streamingByConversation[activeConversationId]
+    : undefined;
 
   const [draft, setDraft] = useState("");
   const [deepResearch, setDeepResearch] = useState(false);
@@ -315,6 +348,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
   // Shown when someone with no enabled model hits Send. The draft is kept and
   // the provider flow opens, instead of a conversation that can only error.
   const [noProviderNotice, setNoProviderNotice] = useState(false);
+  // Set for a beat when Send is pressed while Local AI is busy elsewhere, so
+  // the banner the user should read is the thing that visibly reacts.
+  const [localBusyNudged, setLocalBusyNudged] = useState(false);
+  const localBusyNudgeTimer = useRef<number | null>(null);
+  const nudgeLocalBusyBanner = useCallback(() => {
+    setLocalBusyNudged(true);
+    if (localBusyNudgeTimer.current !== null) {
+      window.clearTimeout(localBusyNudgeTimer.current);
+    }
+    localBusyNudgeTimer.current = window.setTimeout(() => {
+      localBusyNudgeTimer.current = null;
+      setLocalBusyNudged(false);
+    }, 1600);
+  }, []);
   const [plusMenuPlacement, setPlusMenuPlacement] = useState<MenuPlacement>("top");
   const [projectMenuPlacement, setProjectMenuPlacement] = useState<MenuPlacement>("top");
   const [plusMenuMaxHeight, setPlusMenuMaxHeight] = useState<number | null>(null);
@@ -378,6 +425,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
   });
 
   const isStreaming = Boolean(activeStreaming?.isStreaming);
+  const otherLocalChatId = activeOtherLocalChat?.id ?? null;
+
+  // The nudge is only meaningful while another Local AI chat holds the turn.
+  useEffect(() => {
+    if (otherLocalChatId === null) setLocalBusyNudged(false);
+  }, [otherLocalChatId]);
+  useEffect(
+    () => () => {
+      if (localBusyNudgeTimer.current !== null) {
+        window.clearTimeout(localBusyNudgeTimer.current);
+      }
+    },
+    [],
+  );
   // Home must not start a conversation when no enabled model can answer it.
   const hasUsableModel = models.some((m) => m.enabled);
   const showThread =
@@ -781,6 +842,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const handleSubmit = async (overrideText?: string) => {
     const rawText = (overrideText ?? draft).trim();
     if (!rawText || isStreaming) return;
+    if (activeOtherLocalChat) {
+      // Local AI is mid-answer in another chat. Keep the draft (including a
+      // tapped suggestion) and let the banner explain, instead of starting a
+      // turn the one-chat guard would reject.
+      if (overrideText !== undefined) setDraft(rawText);
+      nudgeLocalBusyBanner();
+      textareaRef.current?.focus();
+      return;
+    }
     if (!hasUsableModel) {
       // Dead end avoided: keep the text (moving a suggestion into the draft so
       // it is not lost), surface a gentle notice, and open provider setup
@@ -1169,6 +1239,57 @@ export const HomeView: React.FC<HomeViewProps> = ({
         >
           <span className="text-[13px] leading-[18px] font-medium" style={{ color: "var(--ink)" }}>
             Drop files to attach
+          </span>
+        </div>
+      )}
+
+      {/* Local AI runs one chat at a time: say which chat has the turn and
+          offer the two things a person actually wants to do next. */}
+      {activeOtherLocalChat && (
+        <div
+          id="local-ai-busy-banner"
+          role="status"
+          aria-live="polite"
+          data-testid="local-ai-busy-banner"
+          data-nudged={localBusyNudged ? "true" : undefined}
+          className="mx-[10px] mt-[10px] flex flex-wrap items-center justify-between gap-x-[12px] gap-y-[8px] rounded-[8px] px-[11px] py-[9px] text-[12px] leading-[17px]"
+          style={{
+            backgroundColor: "var(--accent-soft)",
+            color: "var(--ink)",
+            border: `1px solid ${localBusyNudged ? "var(--accent)" : "var(--border-strong)"}`,
+            boxShadow: localBusyNudged ? "0 0 0 3px var(--accent-soft)" : "none",
+            transition: "border-color 140ms ease-out, box-shadow 140ms ease-out",
+          }}
+        >
+          <span className="min-w-[220px] flex-1">
+            Local AI is finishing another chat — it answers one chat at a time on your PC.
+            {activeOtherLocalChat.title !== "another chat" && (
+              <span
+                className="mt-[1px] block break-words text-[11.5px] leading-[16px]"
+                style={{ color: "var(--muted)" }}
+              >
+                In “{activeOtherLocalChat.title}”
+              </span>
+            )}
+          </span>
+          <span className="flex shrink-0 flex-wrap items-center gap-[6px]">
+            <button
+              type="button"
+              onClick={() => setActiveConversation(activeOtherLocalChat.id)}
+              data-testid="local-ai-busy-goto"
+              className="kt-btn-primary flex h-[24px] items-center px-[8px] text-[11.5px] leading-[16px] font-medium"
+            >
+              Go to active chat
+            </button>
+            <button
+              type="button"
+              onClick={() => void cancelStream(activeOtherLocalChat.id)}
+              data-testid="local-ai-busy-stop"
+              className="kt-btn-secondary flex h-[24px] items-center px-[8px] text-[11.5px] leading-[16px] font-medium"
+              style={{ border: "1px solid var(--border-strong)" }}
+            >
+              Stop other chat
+            </button>
           </span>
         </div>
       )}
@@ -1801,6 +1922,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               disabled={!hasDraft}
               onClick={() => void handleSubmit()}
               aria-label="Send message"
+              aria-describedby={activeOtherLocalChat ? "local-ai-busy-banner" : undefined}
               title="Send message"
               data-testid="composer-send"
               className="kt-btn-primary flex h-[32px] w-[32px] items-center justify-center"

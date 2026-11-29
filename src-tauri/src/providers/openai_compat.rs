@@ -310,6 +310,10 @@ struct ChatCompletionBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<Function<ToolDefinition>>,
@@ -839,12 +843,26 @@ impl LlmProvider for OpenAiCompatProvider {
         // Mistral Vibe + deepseek-v4-1-flash-1017: map reasoning_effort
         // (medium -> low, low -> low, high -> high, auto/none -> omit)
         // so Mistral never rejects code 3051.
+        // Local AI / Strata (Inkling-2-Mini): ALWAYS send an explicit
+        // reasoning_effort (defaulting auto/none to "low" for snappy everyday
+        // replies) and a bounded max_tokens + tuned temperature/top_p so it
+        // never gets stuck in unbounded thinking loops.
+        let is_strata = self.kind == Kind::Strata;
         let mapped_reasoning_effort: Option<String> = if is_vibe_deepseek {
             match req.effort.as_deref() {
                 Some("medium") | Some("low") => Some("low".to_string()),
                 Some("high") => Some("high".to_string()),
                 // auto/none (and anything unknown) -> omit
                 _ => None,
+            }
+        } else if is_strata {
+            match req.effort.as_deref() {
+                Some("none") => Some("none".to_string()),
+                Some("low") => Some("low".to_string()),
+                Some("medium") => Some("medium".to_string()),
+                Some("high") => Some("high".to_string()),
+                // Auto / unset -> fast "low" reasoning for responsive chat
+                _ => Some("low".to_string()),
             }
         } else {
             req.effort.clone().filter(|effort| {
@@ -859,15 +877,28 @@ impl LlmProvider for OpenAiCompatProvider {
                 ) && matches!(effort.as_str(), "low" | "medium" | "high")
             })
         };
-        // Mistral Vibe + deepseek-v4-1-flash-1017: enforce
-        // max_tokens >= 65536.
-        let mistral_vibe_max_tokens: Option<u32> =
-            if is_vibe_deepseek { Some(65_536) } else { None };
+        let resolved_max_tokens: Option<u32> = if is_vibe_deepseek {
+            Some(65_536)
+        } else if is_strata {
+            match mapped_reasoning_effort.as_deref() {
+                Some("high") => Some(8_192),
+                _ => Some(4_096),
+            }
+        } else {
+            None
+        };
+        let (temperature, top_p) = if is_strata {
+            (Some(0.6_f32), Some(0.95_f32))
+        } else {
+            (None, None)
+        };
         let body = ChatCompletionBody {
             model: req.model_id.clone(),
             messages: wire_messages,
             stream: true,
-            max_tokens: mistral_vibe_max_tokens,
+            max_tokens: resolved_max_tokens,
+            temperature,
+            top_p,
             reasoning_effort: mapped_reasoning_effort,
             tools: req
                 .tools
@@ -906,11 +937,32 @@ impl LlmProvider for OpenAiCompatProvider {
         })));
         let mut buffer = Vec::new();
         let mut tool_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut saw_finish_reason = false;
 
-        'stream: while let Some(chunk) = stream.next().await {
-            if cancel.is_cancelled() {
-                return Err(ProviderError::Cancelled);
-            }
+        'stream: loop {
+            // Once a server emits finish_reason ("stop" / "tool_calls" / "length"),
+            // wait at most 1.5s for trailing usage/[DONE] frames so HTTP/1.1
+            // keep-alive connections never hang the end of a turn.
+            let chunk_wait = if saw_finish_reason {
+                std::time::Duration::from_millis(1500)
+            } else {
+                std::time::Duration::from_secs(90)
+            };
+            let next_chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                res = tokio::time::timeout(chunk_wait, stream.next()) => res,
+            };
+            let chunk = match next_chunk {
+                Ok(Some(c)) => c,
+                Ok(None) => break 'stream,
+                Err(_) if saw_finish_reason => break 'stream,
+                Err(_) => {
+                    return Err(ProviderError::Network(
+                        "The AI stream timed out waiting for the next token.".to_string(),
+                    ));
+                }
+            };
             let bytes = chunk.map_err(|e| ProviderError::Network(e.to_string()))?;
             buffer.extend_from_slice(&bytes);
             let Some(last_newline) = buffer.iter().rposition(|&byte| byte == b'\n') else {
@@ -959,14 +1011,16 @@ impl LlmProvider for OpenAiCompatProvider {
                                 }
                             }
                             for choice in parsed.choices.into_iter().take(1) {
+                                if matches!(choice.finish_reason.as_deref(), Some("content_filter")) {
+                                    return Err(ProviderError::Protocol(
+                                        "Chat completion stopped: content_filter".to_string(),
+                                    ));
+                                }
                                 if matches!(
                                     choice.finish_reason.as_deref(),
-                                    Some("length" | "content_filter")
+                                    Some("stop" | "tool_calls" | "length")
                                 ) {
-                                    return Err(ProviderError::Protocol(format!(
-                                        "Chat completion stopped: {}",
-                                        choice.finish_reason.as_deref().unwrap_or_default()
-                                    )));
+                                    saw_finish_reason = true;
                                 }
                                 let delta = choice.delta.or_else(|| {
                                     choice.message.map(|m| StreamDelta {

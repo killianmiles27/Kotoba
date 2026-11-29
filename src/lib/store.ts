@@ -371,6 +371,124 @@ export interface StreamingState {
   error: string | null;
 }
 
+// ---------------------------------------------------------------------------
+// Built-in Local AI: one chat at a time
+//
+// Local AI answers a single conversation at a time on the GPU, so the UI needs
+// to know when *another* chat currently holds that turn. Everything below is
+// pure and derived from state, so the banner can never disagree with the
+// stream indicators.
+// ---------------------------------------------------------------------------
+
+/** Provider kind used by the built-in, on-device Local AI (see src-tauri). */
+const LOCAL_AI_PROVIDER_KIND = "local_ai";
+
+/** Calm fallback used when the backend sends no human sentence of its own. */
+export const LOCAL_AI_BUSY_FALLBACK =
+  "Local AI is finishing another chat — it answers one chat at a time on your PC. Wait a moment or stop the other chat first.";
+
+export interface OtherLocalAiChat {
+  id: string;
+  title: string;
+}
+
+export interface OtherLocalAiChatInput {
+  activeConversationId: string | null;
+  streamingByConversation: Record<string, StreamingState>;
+  conversations: Conversation[];
+  models: Model[];
+  providers: Provider[];
+  selectedModelId: string | null;
+}
+
+/**
+ * Find the other conversation currently holding Local AI's single turn.
+ *
+ * A conversation counts as Local AI when the selected model belongs to a
+ * `local_ai` provider (the usual case, since the picker is global) or when the
+ * conversation itself recorded a Local AI model before the user switched
+ * models mid-stream. Returns null when nothing else is streaming, when no
+ * Local AI provider exists, or when the only running chat is the active one.
+ */
+export function selectOtherLocalAiChat(
+  state: OtherLocalAiChatInput,
+): OtherLocalAiChat | null {
+  const localProviderIds = new Set(
+    state.providers
+      .filter((p) => (p.kind ?? "").toLowerCase() === LOCAL_AI_PROVIDER_KIND)
+      .map((p) => p.id),
+  );
+  if (localProviderIds.size === 0) return null;
+
+  const localModels = state.models.filter((m) => localProviderIds.has(m.provider_id));
+  const localModelIds = new Set(localModels.map((m) => m.id.toLowerCase()));
+  const localModelKeys = new Set(
+    localModels.flatMap((m) => [m.id.toLowerCase(), m.model_id.toLowerCase()]),
+  );
+
+  const others = Object.keys(state.streamingByConversation).filter(
+    (id) =>
+      id !== state.activeConversationId &&
+      Boolean(state.streamingByConversation[id]?.isStreaming),
+  );
+  if (others.length === 0) return null;
+
+  // A conversation that recorded a Local AI model is definitive; otherwise
+  // fall back to the global selection (the model the next turn would use).
+  const explicitlyLocal = others.find((id) => {
+    const recorded = state.conversations.find((c) => c.id === id)?.model_id;
+    if (!recorded) return false;
+    const key = recorded.toLowerCase();
+    return localModelKeys.has(key) || localModelIds.has(key);
+  });
+  const selected = state.models.find((m) => m.id === state.selectedModelId);
+  const selectedIsLocal = selected ? localProviderIds.has(selected.provider_id) : false;
+  const busyId = explicitlyLocal ?? (selectedIsLocal ? others[0] : undefined);
+  if (!busyId) return null;
+
+  const title = state.conversations.find((c) => c.id === busyId)?.title?.trim();
+  return { id: busyId, title: title || "another chat" };
+}
+
+/**
+ * The backend rejects a second concurrent Local AI turn with
+ * `LOCAL_AI_BUSY:<conversation_id>:<human message>`. Split that apart so the
+ * UI can show the sentence and never leak the machine prefix.
+ */
+export function parseLocalAiBusyError(
+  raw: string,
+): { conversationId: string | null; message: string } | null {
+  const text = (raw ?? "").trim();
+  const markerAt = text.indexOf("LOCAL_AI_BUSY");
+  if (markerAt === -1) return null;
+  let rest = text.slice(markerAt + "LOCAL_AI_BUSY".length).trim();
+  let conversationId: string | null = null;
+  if (rest.startsWith(":")) {
+    rest = rest.slice(1).trim();
+    const splitAt = rest.indexOf(":");
+    if (splitAt > 0) {
+      const candidate = rest.slice(0, splitAt).trim();
+      const tail = rest.slice(splitAt + 1).trim();
+      // The id is a bare token; anything with spaces is already the sentence.
+      if (candidate && !/\s/.test(candidate)) {
+        conversationId = candidate;
+        rest = tail;
+      }
+    }
+  }
+  return { conversationId, message: rest || LOCAL_AI_BUSY_FALLBACK };
+}
+
+/**
+ * Normalise an error for display. Local AI's one-chat guard arrives with a
+ * `LOCAL_AI_BUSY:` machine prefix; every other error is passed through so the
+ * existing provider/JSON formatting in ChatThread keeps working.
+ */
+export function friendlyChatError(raw: string): string {
+  const busy = parseLocalAiBusyError(raw);
+  return busy ? busy.message : raw;
+}
+
 function asTheme(value: string | undefined): Theme {
   if (!value || value === "sumi" || value === "pc98" || value === "quiet") {
     return "apsis";
@@ -840,7 +958,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
             thinking: "",
             toolCalls: [],
             isStreaming: false,
-            error: e instanceof Error ? e.message : String(e),
+            error: friendlyChatError(e instanceof Error ? e.message : String(e)),
           },
         },
       }));
@@ -892,6 +1010,22 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
   },
 
   cancelStream: async (conversationId) => {
+    // Optimistic stop: the guard banner and the composer's Stop button must
+    // react the moment the user asks, not whenever the terminal event lands.
+    // Buffered deltas for this chat are dropped so a late frame cannot flip
+    // it back to streaming.
+    pendingStreamDeltas.delete(conversationId);
+    dropTpsTracker(conversationId);
+    set((s) => {
+      const prev = s.streamingByConversation[conversationId];
+      if (!prev || !prev.isStreaming) return {};
+      return {
+        streamingByConversation: {
+          ...s.streamingByConversation,
+          [conversationId]: { ...prev, isStreaming: false },
+        },
+      };
+    });
     await cancelChatStream(conversationId);
   },
 
@@ -1779,7 +1913,7 @@ function ensureStreamListener(): void {
           browserAiStatus: null,
           liveTps: null,
         });
-        next = { ...prev, isStreaming: false, error: event.error };
+        next = { ...prev, isStreaming: false, error: friendlyChatError(event.error) };
         break;
     }
     useKotobaStore.setState({

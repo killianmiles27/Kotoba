@@ -848,12 +848,16 @@ pub async fn send_chat_message(
     } else {
         state.load_api_key(&provider.id)
     };
-    if provider.kind == crate::local_ai::LOCAL_AI_PROVIDER_KIND {
+    let local_turn_guard = if provider.kind == crate::local_ai::LOCAL_AI_PROVIDER_KIND {
+        let guard = state.local_ai.try_acquire_turn(&conv_id)?;
         state
             .local_ai
             .ensure_running(Some(&app), &state.db, api_key.as_deref().unwrap_or(""))
             .await?;
-    }
+        Some(guard)
+    } else {
+        None
+    };
     let llm = providers::build_provider(provider, api_key)
         .map_err(|e| e.to_string())?;
     let is_mock = llm.kind() == providers::KIND_MOCK_STUDIO;
@@ -1043,6 +1047,7 @@ pub async fn send_chat_message(
         let mut full_thinking = String::new();
         let mut records = Vec::new();
         let mut touched_reviewable_artifacts: Vec<(String, String, String)> = Vec::new();
+        let _local_turn_guard = local_turn_guard;
         let mut visited_urls: Vec<String> = Vec::new();
         let mut goldfish_ran = false;
         let mut first_token_at: Option<std::time::Instant> = None;
@@ -1153,7 +1158,7 @@ pub async fn send_chat_message(
                         let goldfish_request = UnifiedChatRequest {
                             messages: vec![UnifiedMessage::text("user", review_message)],
                             model_id: model.model_id.clone(),
-                            effort: None,
+                            effort: Some("low".to_string()),
                             system_prompt: Some(agent_tools::GOLDFISH_REVIEW_PROMPT.to_string()),
                             session_id: None,
                             tools: Vec::new(),

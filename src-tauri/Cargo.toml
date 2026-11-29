@@ -1,6 +1,6 @@
 [package]
 name = "kotoba"
-version = "0.1.0"
+version = "0.1.1"
 description = "Kotoba — BYOK AI Cowork desktop app (Tauri v2)"
 authors = ["Kotoba"]
 edition = "2021"

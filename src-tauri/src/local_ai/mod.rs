@@ -349,6 +349,29 @@ struct RuntimeState {
     downloading: bool,
     last_used: Instant,
     download_cancel: Option<CancellationToken>,
+    active_conversation: Option<String>,
+}
+
+/// RAII guard ensuring only one Local AI chat turn runs at a time on the
+/// single-slot local GPU server (`--parallel 1`). Automatically releases on
+/// normal completion, error, or cancellation.
+pub struct LocalAiTurnGuard {
+    manager: Arc<LocalAiManager>,
+    conversation_id: String,
+}
+
+impl Drop for LocalAiTurnGuard {
+    fn drop(&mut self) {
+        let mut st = self
+            .manager
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if st.active_conversation.as_deref() == Some(self.conversation_id.as_str()) {
+            st.active_conversation = None;
+        }
+        st.last_used = Instant::now();
+    }
 }
 
 pub struct LocalAiManager {
@@ -375,6 +398,7 @@ impl LocalAiManager {
                 downloading: false,
                 last_used: Instant::now(),
                 download_cancel: None,
+                active_conversation: None,
             }),
             start_lock: AsyncMutex::new(()),
             hardware_cache: Mutex::new(None),
@@ -425,6 +449,28 @@ impl LocalAiManager {
     pub fn mark_used(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.last_used = Instant::now();
+    }
+
+    /// Acquire exclusive single-slot access for a Local AI chat turn.
+    /// Rejects a second concurrent chat with a clear, friendly message.
+    pub fn try_acquire_turn(
+        self: &Arc<Self>,
+        conversation_id: &str,
+    ) -> Result<LocalAiTurnGuard, String> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref active) = st.active_conversation {
+            if active != conversation_id {
+                return Err(format!(
+                    "LOCAL_AI_BUSY:{active}:Local AI is finishing another chat — it answers one chat at a time on your PC. Wait a moment or stop the other chat first."
+                ));
+            }
+        }
+        st.active_conversation = Some(conversation_id.to_string());
+        st.last_used = Instant::now();
+        Ok(LocalAiTurnGuard {
+            manager: Arc::clone(self),
+            conversation_id: conversation_id.to_string(),
+        })
     }
 
     pub fn cancel_setup(&self) {
@@ -1250,6 +1296,21 @@ mod tests {
         assert_eq!(compact.kv_format, "k8v4");
         assert_eq!(compact.kv_offload, "off");
         assert_eq!(compact.vram_experts_gb, "4.5");
+    }
+
+    #[test]
+    fn concurrent_local_ai_turns_are_blocked_until_first_finishes() {
+        let mgr = Arc::new(LocalAiManager::new());
+        let g1 = mgr.try_acquire_turn("conv-1").expect("first chat acquires slot");
+        let err = mgr
+            .try_acquire_turn("conv-2")
+            .err()
+            .expect("second concurrent chat must be rejected");
+        assert!(err.starts_with("LOCAL_AI_BUSY:conv-1:"));
+        drop(g1);
+        let _g2 = mgr
+            .try_acquire_turn("conv-2")
+            .expect("second chat acquires slot after first drops");
     }
 
     /// Live 5-case multi-tool hillclimb against the local Inkling-2-Mini SQ-10
