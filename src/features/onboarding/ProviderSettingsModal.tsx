@@ -9,6 +9,7 @@ import {
   cancelLocalAiSetup,
   startLocalAi,
   stopLocalAi,
+  uninstallLocalAi,
   onLocalAiProgress,
   onLocalAiStatus,
 } from "../../lib/ipc";
@@ -335,6 +336,8 @@ const LocalAiCard: React.FC = () => {
     }
   };
 
+  const [confirmUninstall, setConfirmUninstall] = useState(false);
+
   const handleUseAsDefault = async () => {
     if (!status) return;
     setWorking(true);
@@ -344,6 +347,23 @@ const LocalAiCard: React.FC = () => {
     } catch (e) {
       console.warn("[local-ai] default model failed", e);
       setError("Couldn't switch to Local AI. Try again in a moment.");
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const handleUninstall = async () => {
+    setWorking(true);
+    setError(null);
+    try {
+      const next = await uninstallLocalAi();
+      setStatus(next);
+      setConfirmUninstall(false);
+      await refreshProviders().catch(() => {});
+      const removedPid = status?.provider_id; if (removedPid) { useKotobaStore.setState((st) => { const models = st.models.filter((m) => m.provider_id !== removedPid); const selectedModelId = st.selectedModelId && models.some((m) => m.id === st.selectedModelId) ? st.selectedModelId : (models.find((m) => m.enabled)?.id ?? null); return { models, selectedModelId }; }); }
+    } catch (e) {
+      console.warn("[local-ai] uninstall failed", e);
+      setError(errMsg(e));
     } finally {
       setWorking(false);
     }
@@ -455,41 +475,79 @@ const LocalAiCard: React.FC = () => {
 
           <div className="mt-[9px] flex flex-wrap items-center gap-[6px]">
             {installed ? (
-              status.running ? (
-                <button
-                  type="button"
-                  onClick={() => void handleSleep()}
-                  disabled={working}
-                  data-testid="local-ai-sleep-btn"
-                  className="kt-btn-secondary flex h-[28px] items-center gap-[5px] px-[10px] text-[11.5px] leading-[15px] font-medium disabled:opacity-50"
-                >
-                  <Moon className="h-[12px] w-[12px]" strokeWidth={1.85} aria-hidden="true" />
-                  <span>Sleep now</span>
-                </button>
-              ) : (
-                <>
+              <>
+                {status.running ? (
                   <button
                     type="button"
-                    onClick={() => void handleWake()}
-                    disabled={working || status.starting}
-                    data-testid="local-ai-test-btn"
+                    onClick={() => void handleSleep()}
+                    disabled={working}
+                    data-testid="local-ai-sleep-btn"
                     className="kt-btn-secondary flex h-[28px] items-center gap-[5px] px-[10px] text-[11.5px] leading-[15px] font-medium disabled:opacity-50"
                   >
-                    <Play className="h-[12px] w-[12px]" strokeWidth={1.85} aria-hidden="true" />
-                    <span>{status.starting ? "Waking…" : "Test"}</span>
+                    <Moon className="h-[12px] w-[12px]" strokeWidth={1.85} aria-hidden="true" />
+                    <span>Sleep now</span>
                   </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleWake()}
+                      disabled={working || status.starting}
+                      data-testid="local-ai-test-btn"
+                      className="kt-btn-secondary flex h-[28px] items-center gap-[5px] px-[10px] text-[11.5px] leading-[15px] font-medium disabled:opacity-50"
+                    >
+                      <Play className="h-[12px] w-[12px]" strokeWidth={1.85} aria-hidden="true" />
+                      <span>{status.starting ? "Waking…" : "Test"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleUseAsDefault()}
+                      disabled={working}
+                      data-testid="local-ai-default-btn"
+                      className="kt-btn-primary flex h-[28px] items-center gap-[5px] px-[10px] text-[11.5px] leading-[15px] font-semibold disabled:opacity-50"
+                    >
+                      <Star className="h-[12px] w-[12px]" strokeWidth={1.85} aria-hidden="true" />
+                      <span>Use as default</span>
+                    </button>
+                  </>
+                )}
+                {confirmUninstall ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleUninstall()}
+                      disabled={working}
+                      data-testid="local-ai-confirm-remove-btn"
+                      className="kt-btn-secondary flex h-[28px] items-center gap-[5px] px-[10px] text-[11.5px] leading-[15px] font-semibold disabled:opacity-50"
+                      style={{ color: "var(--danger)", borderColor: "var(--danger)" }}
+                    >
+                      <Trash2 className="h-[12px] w-[12px]" strokeWidth={1.85} aria-hidden="true" />
+                      <span>{working ? "Removing…" : `Confirm remove (~${Math.round(totalGb)} GB)`}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmUninstall(false)}
+                      disabled={working}
+                      data-testid="local-ai-cancel-remove-btn"
+                      className="kt-btn-secondary h-[28px] px-[9px] text-[11.5px] leading-[15px] font-medium disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
                   <button
                     type="button"
-                    onClick={() => void handleUseAsDefault()}
+                    onClick={() => setConfirmUninstall(true)}
                     disabled={working}
-                    data-testid="local-ai-default-btn"
-                    className="kt-btn-primary flex h-[28px] items-center gap-[5px] px-[10px] text-[11.5px] leading-[15px] font-semibold disabled:opacity-50"
+                    data-testid="local-ai-remove-btn"
+                    title="Delete downloaded Local AI model & runtime to free disk space"
+                    className="kt-btn-secondary flex h-[28px] items-center gap-[5px] px-[9px] text-[11.5px] leading-[15px] font-medium hover:text-[var(--danger)] disabled:opacity-50"
                   >
-                    <Star className="h-[12px] w-[12px]" strokeWidth={1.85} aria-hidden="true" />
-                    <span>Use as default</span>
+                    <Trash2 className="h-[12px] w-[12px]" strokeWidth={1.85} aria-hidden="true" />
+                    <span>Remove</span>
                   </button>
-                </>
-              )
+                )}
+              </>
             ) : !downloading ? (
               <button
                 type="button"

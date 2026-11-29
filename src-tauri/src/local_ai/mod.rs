@@ -520,6 +520,44 @@ impl LocalAiManager {
         st
     }
 
+    /// Stop Built-in Local AI, unregister its provider/model, and delete the
+    /// managed `%LOCALAPPDATA%\kotoba\local-ai\` directory (~11 GB).
+    pub fn uninstall(
+        &self,
+        app: Option<&AppHandle>,
+        db: &Database,
+        secrets: &SecretStore,
+    ) -> Result<LocalAiStatus, String> {
+        self.cancel_setup();
+        self.stop_sync();
+
+        #[cfg(windows)]
+        std::thread::sleep(Duration::from_millis(250));
+
+        if let Ok(providers) = db.list_providers() {
+            for p in providers.into_iter().filter(|p| p.kind == LOCAL_AI_PROVIDER_KIND) {
+                let _ = secrets.delete_secret(&format!("provider:{}", p.id));
+                let _ = db.delete_provider(&p.id);
+            }
+        }
+
+        let root = managed_local_ai_root();
+        if root.exists() {
+            fs::remove_dir_all(&root).map_err(|e| {
+                format!(
+                    "Could not remove all Local AI files in {}: {e}. Close any running chat and try again.",
+                    root.display()
+                )
+            })?;
+        }
+
+        let st = self.status(db);
+        if let Some(app) = app {
+            let _ = app.emit("local_ai://status", &st);
+        }
+        Ok(st)
+    }
+
     /// Headless start helper (zero `tauri::AppHandle` dependency) used by both
     /// `ensure_running` and standalone eval/CLI harnesses.
     pub async fn ensure_running_headless(

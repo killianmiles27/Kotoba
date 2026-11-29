@@ -1617,6 +1617,21 @@ export async function stopLocalAi(): Promise<LocalAiStatus> {
   return invoke<LocalAiStatus>("stop_local_ai");
 }
 
+/** Stop Local AI, unregister its provider, and delete its ~11 GB local directory. */
+export async function uninstallLocalAi(): Promise<LocalAiStatus> {
+  if (!isTauri()) {
+    mockLocalAi.installed = false;
+    mockLocalAi.running = false;
+    mockLocalAi.starting = false;
+    mockLocalAi.downloading = false;
+    mockLocalAi.provider_id = null;
+    mockLocalAi.model_id = null;
+    emitLocalAiStatus();
+    return snapshotLocalAiStatus();
+  }
+  return invoke<LocalAiStatus>("uninstall_local_ai");
+}
+
 /**
  * Subscribe to download progress. Returns an unsubscribe function.
  * In browser fallback mode the mock setup emits real progress events.

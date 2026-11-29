@@ -280,6 +280,7 @@ pub fn run() {
             commands::cancel_local_ai_setup,
             commands::start_local_ai,
             commands::stop_local_ai,
+            commands::uninstall_local_ai,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| {

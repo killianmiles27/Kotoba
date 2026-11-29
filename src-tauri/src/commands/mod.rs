@@ -3602,4 +3602,14 @@ pub async fn stop_local_ai(
     Ok(state.local_ai.stop(Some(&app), &state.db))
 }
 
+#[tauri::command]
+pub async fn uninstall_local_ai(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::local_ai::LocalAiStatus, String> {
+    state
+        .local_ai
+        .uninstall(Some(&app), &state.db, &state.secrets)
+}
+
 
