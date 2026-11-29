@@ -1,0 +1,3575 @@
+//! Tauri IPC command handlers.
+//!
+//! Each handler is a thin translation layer from the frontend to the
+//! storage / secrets layers. All errors are flattened to `String` for Tauri.
+
+mod agent_tools;
+pub use agent_tools::{GOLDFISH_REVIEW_PROMPT, SYSTEM_PROMPT};
+
+use std::collections::HashMap;
+
+use tauri::State;
+
+use crate::AppState;
+use crate::web::{SearchKeys, SearchOptions};
+use crate::providers::{self, AssistantToolCall, LlmProvider, StreamEvent, UnifiedChatRequest, UnifiedMessage};
+use crate::storage::{
+    Artifact, AttachmentRecord, Bootstrap, Conversation, CreateConversationInput,
+    CreateProjectInput, CreateScheduledTaskInput, KnowledgeFileRecord, McpServer,
+    MemoryItem, Message, Model, Project, Provider, ScheduledTask, SearchHit, Skill,
+    UpdateConversationPatch, UpsertMcpServerInput, UpsertProviderInput, UsageSummary,
+};
+
+#[tauri::command]
+pub async fn get_app_bootstrap(state: State<'_, AppState>) -> Result<Bootstrap, String> {
+    state.db.bootstrap().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_conversations(state: State<'_, AppState>) -> Result<Vec<Conversation>, String> {
+    state.db.list_conversations().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn create_conversation(
+    state: State<'_, AppState>,
+    input: CreateConversationInput,
+) -> Result<Conversation, String> {
+    state.db.create_conversation(input).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn update_conversation(
+    state: State<'_, AppState>,
+    id: String,
+    patch: UpdateConversationPatch,
+) -> Result<Conversation, String> {
+    state.db.update_conversation(&id, patch).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_conversation(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_projects(state: State<'_, AppState>) -> Result<Vec<Project>, String> {
+    state.db.list_projects().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn create_project(
+    state: State<'_, AppState>,
+    input: CreateProjectInput,
+) -> Result<Project, String> {
+    state.db.create_project(input).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_project(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_project(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_artifacts(state: State<'_, AppState>) -> Result<Vec<Artifact>, String> {
+    state.db.list_artifacts().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_settings(state: State<'_, AppState>) -> Result<HashMap<String, String>, String> {
+    state.db.get_settings().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Result<(), String> {
+    state.db.set_setting(&key, &value).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_secret(state: State<'_, AppState>, key: String, value: String) -> Result<(), String> {
+    state.secrets.save_secret(&key, &value)
+}
+
+#[tauri::command]
+pub async fn has_secret(state: State<'_, AppState>, key: String) -> Result<bool, String> {
+    state.secrets.has_secret(&key)
+}
+
+#[tauri::command]
+pub async fn delete_secret(state: State<'_, AppState>, key: String) -> Result<(), String> {
+    state.secrets.delete_secret(&key)
+}
+
+// ---------------------------------------------------------------------------
+// M1: Providers / Models / Chat
+// ---------------------------------------------------------------------------
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalProviderProbe {
+    pub ollama_detected: bool,
+    pub ollama_url: String,
+    pub ollama_models: usize,
+    pub strata_detected: bool,
+    pub strata_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddProviderInput {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateProviderInput {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendMessageInput {
+    pub conversation_id: String,
+    pub content: String,
+    pub model_id: Option<String>,
+    pub effort: Option<String>,
+    pub system_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendMessageResult {
+    pub user_message: Message,
+    pub assistant_message: Message,
+}
+
+const SECRET_KEY_PREFIX: &str = "provider:";
+
+fn secret_key(provider_id: &str) -> String { format!("{SECRET_KEY_PREFIX}{provider_id}") }
+
+#[tauri::command]
+pub async fn detect_local_providers() -> Result<LocalProviderProbe, String> {
+    let ollama_url = "http://127.0.0.1:11434".to_string();
+    let strata_url = "http://127.0.0.1:8000".to_string();
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_millis(700)).build().map_err(|e| e.to_string())?;
+    let ollama_fut = async {
+        let resp = client.get(format!("{ollama_url}/api/tags")).send().await;
+        match resp {
+            Ok(r) if r.status().is_success() => {
+                let count = r.json::<serde_json::Value>().await.ok().and_then(|v| v.get("models").and_then(|m| m.as_array()).map(|a| a.len())).unwrap_or(0);
+                (true, count)
+            }
+            _ => (false, 0),
+        }
+    };
+    let strata_fut = async {
+        let resp = client.get(format!("{strata_url}/v1/models")).send().await;
+        matches!(resp, Ok(r) if r.status().is_success())
+    };
+    let ((ollama_detected, ollama_models), strata_detected) = tokio::join!(ollama_fut, strata_fut);
+    Ok(LocalProviderProbe { ollama_detected, ollama_url, ollama_models, strata_detected, strata_url })
+}
+
+#[tauri::command]
+pub async fn list_providers(state: State<'_, AppState>) -> Result<Vec<Provider>, String> {
+    state.db.list_providers().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn add_provider(state: State<'_, AppState>, input: AddProviderInput) -> Result<Provider, String> {
+    let provider = state.db.upsert_provider(UpsertProviderInput { id: None, name: input.name, kind: input.kind, base_url: input.base_url, enabled: Some(true) }).map_err(|e| e.to_string())?;
+    if let Some(key) = input.api_key.filter(|k| !k.trim().is_empty()) {
+        state.secrets.save_secret(&secret_key(&provider.id), &key)?;
+    }
+    Ok(provider)
+}
+
+#[tauri::command]
+pub async fn update_provider(state: State<'_, AppState>, input: UpdateProviderInput) -> Result<Provider, String> {
+    let current = state.db.list_providers().map_err(|e| e.to_string())?.into_iter().find(|p| p.id == input.id).ok_or_else(|| format!("provider not found: {}", input.id))?;
+    let updated = state.db.upsert_provider(UpsertProviderInput { id: Some(input.id.clone()), name: input.name, kind: current.kind, base_url: input.base_url.or(current.base_url), enabled: None }).map_err(|e| e.to_string())?;
+    if let Some(key) = input.api_key.filter(|k| !k.trim().is_empty()) {
+        state.secrets.save_secret(&secret_key(&input.id), &key)?;
+    }
+    Ok(updated)
+}
+
+/// Resolve the oneshot for a pending tool approval. Used by the frontend
+/// approval modal (`respond_tool_approval`).
+#[tauri::command]
+pub async fn respond_tool_approval(state: State<'_, AppState>, request_id: String, approved: bool) -> Result<(), String> {
+    let sender = state.pending_approvals.lock().expect("pending approvals mutex poisoned").remove(&request_id).ok_or_else(|| format!("approval not found: {request_id}"))?;
+    sender.send(approved).map_err(|_| "approval channel closed".to_string())?;
+    Ok(())
+}
+
+/// Check GitHub Releases for a newer stable Kotoba build.
+#[tauri::command]
+pub async fn check_for_update() -> Result<crate::updater::UpdateInfo, String> {
+    crate::updater::check_for_update().await
+}
+
+/// Download the selected installer asset and launch it.
+#[tauri::command]
+pub async fn install_update(download_url: String, asset_name: String) -> Result<String, String> {
+    crate::updater::download_and_launch_update(&download_url, &asset_name).await
+}
+
+/// Resolve a pending live-browser human-help handoff. Used by the
+/// frontend human-help prompt (`resolve_human_help`).
+#[tauri::command]
+pub async fn resolve_human_help(state: State<'_, AppState>, id: String, resumed: bool, note: Option<String>) -> Result<(), String> {
+    let sender = state.pending_human_help.lock().expect("pending human help mutex poisoned").remove(&id).ok_or_else(|| format!("human help request not found: {id}"))?;
+    sender.send((resumed, note)).map_err(|_| "human help channel closed".to_string())?;
+    Ok(())
+}
+
+/// Delete `message_id` and every later message in the conversation.
+#[tauri::command]
+pub async fn truncate_messages_from(state: State<'_, AppState>, conversation_id: String, message_id: String) -> Result<usize, String> {
+    state.db.truncate_messages_from(&conversation_id, &message_id).map_err(|e| e.to_string())
+}
+
+/// Copy real message rows up to (and including) `up_to_message_id` into a
+/// new conversation and return it.
+#[tauri::command]
+pub async fn fork_conversation_from(state: State<'_, AppState>, conversation_id: String, up_to_message_id: String) -> Result<Conversation, String> {
+    state.db.fork_conversation_from(&conversation_id, &up_to_message_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_provider(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_provider(&id).map_err(|e| e.to_string())?;
+    let _ = state.secrets.delete_secret(&secret_key(&id));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn validate_and_sync_models(state: State<'_, AppState>, provider_id: String) -> Result<Vec<Model>, String> {
+    let provider = state.db.list_providers().map_err(|e| e.to_string())?.into_iter().find(|p| p.id == provider_id).ok_or_else(|| format!("provider not found: {provider_id}"))?;
+    let api_key = state.load_api_key(&provider_id);
+    let llm = providers::build_provider(&provider, api_key).map_err(|e| e.to_string())?;
+    let discovered = llm.validate_and_list_models().await.map_err(|e| e.to_string())?;
+    state.db.replace_provider_models(&provider_id, &discovered).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_model_enabled(state: State<'_, AppState>, model_id: String, enabled: bool) -> Result<Model, String> {
+    state.db.set_model_enabled(&model_id, enabled).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn bulk_set_models_enabled(state: State<'_, AppState>, provider_id: String, mode: String) -> Result<Vec<Model>, String> {
+    state.db.bulk_set_models_enabled(&provider_id, &mode).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn add_manual_model(state: State<'_, AppState>, provider_id: String, model_id: String, display_name: String) -> Result<Model, String> {
+    state.db.add_manual_model(&provider_id, &model_id, &display_name).map_err(|e| e.to_string())
+}
+/// ChatGPT OAuth client id shared by the PKCE login flow and token refresh.
+const CHATGPT_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+
+/// Decode a stored ChatGPT OAuth token bundle and refresh it when expired.
+///
+/// Decodes the bundle, checks `bundle.is_expired(now, 120)`, and — when
+/// expired with a stored `refresh_token` — calls
+/// `chatgpt_oauth::refresh_access_token(&rt, client_id)` and persists the
+/// updated bundle via `encode_token_secret`. Returns the bare access token.
+/// Returns `Ok(None)` when no secret is stored.
+async fn ensure_chatgpt_token_fresh(
+    state: &AppState,
+    provider_id: &str,
+) -> Result<Option<String>, String> {
+    let raw = state
+        .secrets
+        .get_secret(&secret_key(provider_id))?;
+    let Some(raw) = raw else { return Ok(None); };
+    let bundle = providers::chatgpt_oauth::OAuthTokenBundle::decode_token_secret(&raw);
+    let now = chrono::Utc::now().timestamp();
+    if bundle.is_expired(now, 120) {
+        if let Some(rt) = bundle.refresh_token.clone() {
+            if !rt.trim().is_empty() {
+                let client_id = CHATGPT_OAUTH_CLIENT_ID;
+                let refreshed =
+                    providers::chatgpt_oauth::refresh_access_token(&rt, client_id).await?;
+                let updated = providers::chatgpt_oauth::OAuthTokenBundle {
+                    access_token: refreshed.access_token.clone(),
+                    refresh_token: refreshed.refresh_token.clone().or_else(|| bundle.refresh_token.clone()),
+                    expires_at: refreshed.expires_in.map(|e| now + e as i64),
+                };
+                state
+                    .secrets
+                    .save_secret(&secret_key(provider_id), &providers::chatgpt_oauth::encode_token_secret(&updated))?;
+                return Ok(Some(updated.access_token));
+            }
+        }
+    }
+    Ok(Some(bundle.access_token))
+}
+
+/// Compute and store local embeddings for freshly ingested knowledge chunks.
+///
+/// `add_knowledge_file_with_chunks` does not return chunk ids, so each chunk
+/// is located again by searching for its exact content and its embedding is
+/// stored via `db.save_chunk_embedding` (hybrid RAG). Best effort: ingestion
+/// never fails because of embedding backfill.
+fn store_chunk_embeddings(db: &crate::storage::Database, project_id: &str, chunks: &[String]) {
+    for chunk in chunks {
+        if chunk.trim().is_empty() {
+            continue;
+        }
+        let chunk_id = match db.search_project_knowledge(project_id, chunk, 50) {
+            Ok(hits) => hits
+                .iter()
+                .find(|h| h.content == *chunk)
+                .map(|h| h.chunk_id.clone()),
+            Err(_) => None,
+        };
+        if let Some(chunk_id) = chunk_id {
+            let _ = db.save_chunk_embedding(
+                &chunk_id,
+                &crate::knowledge::encode_embedding(&crate::knowledge::embed_local_text(chunk)),
+            );
+        }
+    }
+}
+
+/// Execute a tool for headless (scheduled) runs.
+///
+/// NEVER blocks on the 120s UI approval gate when running headless:
+/// approval-gated (destructive) tools are auto-denied immediately with a
+/// clean `ToolResult` instead of waiting for a UI response that never comes.
+async fn execute_tool_headless(
+    app: &tauri::AppHandle,
+    db: &crate::storage::Database,
+    conversation_id: &str,
+    tool_name: &str,
+    args_json: &str,
+) -> agent_tools::ToolResult {
+    let mode = autonomy_mode_from_db(db);
+    if agent_tools::tool_requires_approval(&mode, tool_name) {
+        return agent_tools::ToolResult {
+            summary: format!("Tool {tool_name} not executed: headless scheduled runs auto-deny approval-gated tools."),
+            output: serde_json::json!({"ok": false, "error": "Headless scheduled runs cannot prompt for approval; destructive tool auto-denied.", "denied": true, "headless": true}),
+        };
+    }
+    agent_tools::execute_tool(app, db, conversation_id, tool_name, args_json, false).await
+}
+
+#[tauri::command]
+pub async fn start_chatgpt_oauth(state: State<'_, AppState>, provider_name: String) -> Result<Provider, String> {
+    let client_id = CHATGPT_OAUTH_CLIENT_ID.to_string();
+    let (access_token, refresh_token, _auth_url) = providers::chatgpt_oauth::run_pkce_loopback(&client_id).await.map_err(|e| e.to_string())?;
+    let provider = state.db.upsert_provider(UpsertProviderInput { id: None, name: provider_name, kind: "chatgpt_oauth".to_string(), base_url: None, enabled: Some(true) }).map_err(|e| e.to_string())?;
+    // Save the OAuthTokenBundle JSON (access_token + refresh_token +
+    // expires_at) via encode_token_secret instead of a bare access token.
+    // `run_pkce_loopback` does not surface `expires_in`, so use a
+    // conservative 1h estimate; refresh_access_token below updates the
+    // expiry from the real `expires_in` on the first refresh.
+    let now = chrono::Utc::now().timestamp();
+    let bundle = providers::chatgpt_oauth::OAuthTokenBundle { access_token: access_token.clone(), refresh_token: refresh_token.clone(), expires_at: Some(now + 3600) };
+    let encoded = providers::chatgpt_oauth::encode_token_secret(&bundle);
+    state.secrets.save_secret(&secret_key(&provider.id), &encoded)?;
+    // Before calling ChatGptOAuthProvider, decode the bundle and refresh
+    // it when it is expired (is_expired and a refresh token is present).
+    let fresh_secret = ensure_chatgpt_token_fresh(&state, &provider.id).await.map_err(|e| e.to_string())?.unwrap_or_else(|| encoded.clone());
+    let discovered = providers::chatgpt_oauth::ChatGptOAuthProvider::new(&provider, Some(fresh_secret)).validate_and_list_models().await.map_err(|e| e.to_string())?;
+    state.db.replace_provider_models(&provider.id, &discovered).map_err(|e| e.to_string())?;
+    Ok(provider)
+}
+
+#[tauri::command]
+pub async fn start_mistral_vibe_login(state: State<'_, AppState>, provider_name: String) -> Result<Provider, String> {
+    // Native Mistral Vibe (Student credit / Pro) PKCE S256 browser sign-in:
+    // obtains an api_key via the Mistral Console vibe flow, stores it in
+    // the keyring/secrets store just like chatgpt_oauth, and returns a
+    // newly created/updated Provider of kind `mistral_vibe`.
+    let api_key = providers::mistral_vibe::run_mistral_vibe_sign_in().await.map_err(|e| e.to_string())?;
+    // Re-login updates the existing Mistral Vibe provider instead of
+    // creating a duplicate row.
+    let existing_id = state
+        .db
+        .list_providers()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|p| p.kind == providers::KIND_MISTRAL_VIBE)
+        .map(|p| p.id);
+    let provider = state.db.upsert_provider(UpsertProviderInput { id: existing_id, name: provider_name, kind: providers::KIND_MISTRAL_VIBE.to_string(), base_url: Some("https://api.mistral.ai/v1".to_string()), enabled: Some(true) }).map_err(|e| e.to_string())?;
+    state.secrets.save_secret(&secret_key(&provider.id), &api_key)?;
+    let llm = providers::build_provider(&provider, Some(api_key.clone())).map_err(|e| e.to_string())?;
+    let discovered = llm.validate_and_list_models().await.map_err(|e| e.to_string())?;
+    state.db.replace_provider_models(&provider.id, &discovered).map_err(|e| e.to_string())?;
+    Ok(provider)
+}
+
+#[tauri::command]
+pub async fn list_messages(state: State<'_, AppState>, conversation_id: String) -> Result<Vec<Message>, String> {
+    state.db.list_messages(&conversation_id).map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredToolCall {
+    tool_call_id: String,
+    name: String,
+    args_json: String,
+    result_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    round: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assistant: Option<UnifiedMessage>,
+}
+
+fn tool_exchange(
+    assistant: UnifiedMessage,
+    calls: &[StoredToolCall],
+) -> impl Iterator<Item = UnifiedMessage> + '_ {
+    std::iter::once(UnifiedMessage {
+        tool_calls: calls
+            .iter()
+            .map(|call| AssistantToolCall {
+                id: call.tool_call_id.clone(),
+                name: call.name.clone(),
+                arguments: call.args_json.clone(),
+            })
+            .collect(),
+        ..assistant
+    })
+    .chain(calls.iter().filter_map(|call| {
+        Some(UnifiedMessage {
+            tool_call_id: Some(call.tool_call_id.clone()),
+            ..UnifiedMessage::text("tool", call.output.as_ref()?.to_string())
+        })
+    }))
+}
+
+/// Tool round after which the agent gets a gentle "stop searching, synthesize"
+/// note on its tool results.
+const SYNTHESIS_NUDGE_ROUND: usize = 6;
+
+const SYNTHESIS_NUDGE: &str = "\n\n[Pacing note from Kotoba: you have used several tool rounds without giving a final answer. Stop searching now and synthesize the findings you already verified — create the requested artifact (create_doc/update_doc/create_slides) or answer — instead of chasing more minor details.]";
+
+/// Append the synthesis-pacing note to the last tool result of `exchange` so a
+/// long-running agent reads it next round. Harmless no-op when the batch has no
+/// tool message. Round 1 hillclimb: agents burned 15+ rounds on minor metadata
+/// and never wrote the artifact, so this nudges them to deliver.
+fn append_synthesis_nudge(exchange: &mut [UnifiedMessage]) {
+    if let Some(last) = exchange.iter_mut().rev().find(|m| m.role == "tool") {
+        last.content.push_str(SYNTHESIS_NUDGE);
+    }
+}
+
+fn chat_history(
+    history: Vec<Message>,
+    assistant_id: &str,
+    replay_tools: bool,
+) -> Vec<UnifiedMessage> {
+    let mut messages = Vec::new();
+    for message in history
+        .into_iter()
+        .filter(|message| message.id != assistant_id)
+    {
+        let mut content = message.content.as_str();
+        let mut thinking = message.thinking.as_deref().unwrap_or_default();
+        if message.role == "assistant" && replay_tools {
+            let records: Vec<StoredToolCall> = message
+                .tool_calls_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str(json).ok())
+                .unwrap_or_default();
+            for calls in records.chunk_by(|a, b| a.round == b.round) {
+                if let Some(assistant) = calls[0]
+                    .assistant
+                    .as_ref()
+                    .filter(|_| calls.iter().all(|call| call.output.is_some()))
+                {
+                    content = content.strip_prefix(&assistant.content).unwrap_or(content);
+                    if let Some(reasoning) = &assistant.reasoning_content {
+                        thinking = thinking.strip_prefix(reasoning).unwrap_or(thinking);
+                    }
+                    messages.extend(tool_exchange(assistant.clone(), calls));
+                }
+            }
+        }
+        if !content.is_empty() || !thinking.is_empty() || message.role != "assistant" {
+            messages.push(UnifiedMessage {
+                reasoning_content: (!thinking.is_empty()).then(|| thinking.to_string()),
+                ..UnifiedMessage::text(message.role, content)
+            });
+        }
+    }
+    messages
+}
+
+/// Resolve a conversation's project for prompt assembly (custom project
+/// instructions + project-knowledge RAG).
+///
+/// A missing conversation, a `NULL` project, and a storage error all mean
+/// "no project context" here — matching the previous
+/// `list_conversations().find(...).unwrap_or(None)` scan, which was silent on
+/// errors. Uses a primary-key point lookup instead of reading every row.
+fn conversation_project_id_or_none(
+    db: &crate::storage::Database,
+    conversation_id: &str,
+) -> Option<String> {
+    match db.conversation_project_id(conversation_id) {
+        Ok(crate::storage::ConversationProjectId::Project(project_id)) => Some(project_id),
+        Ok(
+            crate::storage::ConversationProjectId::NoProject
+            | crate::storage::ConversationProjectId::ConversationMissing,
+        )
+        | Err(_) => None,
+    }
+}
+
+/// Image payloads for the current turn only.
+///
+/// Historical attachments stay in the prompt as text snippets, but their
+/// images are not re-sent as vision input on later text-only turns.
+fn image_parts_for_turn(attachments: &[AttachmentRecord]) -> Vec<providers::ImagePart> {
+    attachments
+        .iter()
+        .filter_map(|attachment| {
+            let data_base64 = attachment.image_base64.as_ref().filter(|s| !s.is_empty())?;
+            Some(providers::ImagePart {
+                mime_type: attachment.mime_type.clone(),
+                data_base64: data_base64.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Read the autonomy setting controlling tool-call approvals.
+/// The frontend persists `autonomyMode`; `autonomy` is accepted as a
+/// back-compat alias (spec key). Empty or missing means
+/// `confirm_destructive`, the UI default, so an unset setting still gates
+/// destructive tools and MCP calls.
+fn autonomy_mode_from_db(db: &crate::storage::Database) -> String {
+    let Ok(settings) = db.get_settings() else { return DEFAULT_AUTONOMY_MODE.to_string(); };
+    for key in ["autonomy", "autonomyMode", "autonomy_mode"] {
+        if let Some(mode) = settings.get(key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            return mode;
+        }
+    }
+    DEFAULT_AUTONOMY_MODE.to_string()
+}
+
+/// Default autonomy mode: destructive tools and MCP calls prompt for
+/// approval unless the user explicitly opts into `autonomous`.
+pub(crate) const DEFAULT_AUTONOMY_MODE: &str = "confirm_destructive";
+
+/// Pick the model/provider for one chat turn.
+///
+/// An explicit `model_id` that resolves to a stored but disabled model is an
+/// error: silently running a model the user turned off (or falling back to a
+/// different one) hides the misconfiguration. Unknown ids keep the historical
+/// fallback to the first enabled model.
+fn resolve_chat_model<'a>(
+    models: &'a [Model],
+    providers: &'a [Provider],
+    requested_model_id: Option<&str>,
+) -> Result<(&'a Model, &'a Provider), String> {
+    let requested = requested_model_id.map(str::trim).filter(|id| !id.is_empty());
+    let matched = requested.and_then(|id| models.iter().find(|m| m.id == id || m.model_id == id));
+    if let Some(model) = matched.filter(|m| !m.enabled) {
+        return Err(format!(
+            "Selected model is disabled — pick an enabled model in Settings ({} is turned off).",
+            model.display_name
+        ));
+    }
+    matched
+        .or_else(|| models.iter().find(|m| m.enabled))
+        .or_else(|| models.first())
+        .and_then(|model| {
+            providers
+                .iter()
+                .find(|provider| provider.id == model.provider_id)
+                .map(|provider| (model, provider))
+        })
+        .ok_or_else(|| "no provider configured - add a provider first".to_string())
+}
+
+/// Approval gate for one tool call. Returns `None` when the tool may run
+/// (no approval required, or the user approved), and `Some(denial)` when
+/// the call must NOT execute (denied or timed out after 120s). The denial
+/// is a clean `ToolResult` the model can react to.
+///
+/// Checks `state.db.get_setting('autonomy')` (via `get_settings`) with
+/// `agent_tools::tool_requires_approval(&mode, &tool_name)`. When approval
+/// is required this generates a UUID `request_id`, stores the oneshot
+/// sender in `AppState::pending_approvals`, emits
+/// `agent://approval_needed` with `{ request_id, tool_name, summary,
+/// args_preview (<=240 chars) }`, and awaits `respond_tool_approval`.
+async fn check_tool_approval(
+    app: &tauri::AppHandle,
+    db: &crate::storage::Database,
+    pending: &crate::PendingApprovals,
+    tool_name: &str,
+    args_json: &str,
+) -> Option<agent_tools::ToolResult> {
+    use tauri::Emitter;
+    // state.db.get_setting('autonomy') equivalent: settings map lookup.
+    let mode = autonomy_mode_from_db(db);
+    if !agent_tools::tool_requires_approval(&mode, tool_name) {
+        return None;
+    }
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let summary = format!("Tool '{tool_name}' requires approval under autonomy mode '{mode}'. Allow this tool call?");
+    let args_preview: String = args_json.chars().take(240).collect();
+    let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+    pending.lock().expect("pending approvals mutex poisoned").insert(request_id.clone(), tx);
+    let _ = app.emit("agent://approval_needed", serde_json::json!({
+        "request_id": request_id,
+        "tool_name": tool_name,
+        "summary": summary,
+        "args_preview": args_preview,
+    }));
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(120), rx).await;
+    let _ = pending.lock().expect("pending approvals mutex poisoned").remove(&request_id);
+    match outcome {
+        Ok(Ok(true)) => None,
+        Ok(Ok(false)) => Some(agent_tools::ToolResult {
+            summary: format!("Tool {tool_name} not executed: the user denied this action."),
+            output: serde_json::json!({"ok": false, "error": "The user denied the tool call.", "denied": true}),
+        }),
+        Ok(Err(_)) => Some(agent_tools::ToolResult {
+            summary: format!("Tool {tool_name} not executed: approval channel closed."),
+            output: serde_json::json!({"ok": false, "error": "Approval channel closed.", "denied": true}),
+        }),
+        Err(_) => Some(agent_tools::ToolResult {
+            summary: format!("Tool {tool_name} not executed: approval timed out after 120s."),
+            output: serde_json::json!({"ok": false, "error": "Tool approval timed out after 120s.", "denied": true, "timed_out": true}),
+        }),
+    }
+}
+
+/// Execute a tool call behind the autonomy approval gate.
+///
+/// `plan_mode` is the Plan Mode flag for this turn: when set, mutating tools
+/// are rejected up front (before any approval prompt) with an error that asks
+/// the model to present its plan first.
+async fn execute_tool_gated(
+    app: &tauri::AppHandle,
+    db: &crate::storage::Database,
+    pending: &crate::PendingApprovals,
+    conversation_id: &str,
+    tool_name: &str,
+    args_json: &str,
+    plan_mode: bool,
+) -> agent_tools::ToolResult {
+    if plan_mode {
+        if let Some(blocked) = agent_tools::plan_mode_block(tool_name) {
+            return blocked;
+        }
+    }
+    if let Some(denial) = check_tool_approval(app, db, pending, tool_name, args_json).await {
+        return denial;
+    }
+    agent_tools::execute_tool(app, db, conversation_id, tool_name, args_json, plan_mode).await
+}
+
+/// Record a successfully created/updated Doc/Slides artifact for the
+/// invisible Goldfish final-review pass. Falls back to arg values when
+/// the tool output does not carry the artifact fields.
+fn record_reviewable_artifact(
+    touched_reviewable_artifacts: &mut Vec<(String, String, String)>,
+    tool_name: &str,
+    args_json: &str,
+    output: &serde_json::Value,
+) {
+    if !matches!(tool_name, "create_doc" | "update_doc" | "create_slides" | "update_slides") {
+        return;
+    }
+    if output.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        return;
+    }
+    let args: serde_json::Value = serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
+    let get_str = |value: &serde_json::Value, key: &str| {
+        value.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    };
+    let artifact_id = get_str(output, "artifact_id").or_else(|| get_str(&args, "artifact_id"));
+    let Some(artifact_id) = artifact_id else { return; };
+    let kind = get_str(output, "kind")
+        .or_else(|| match tool_name { "create_doc" | "update_doc" => Some("doc".to_string()), _ => Some("slides".to_string()) })
+        .unwrap_or_default();
+    let title = get_str(output, "title").or_else(|| get_str(&args, "title")).unwrap_or_default();
+    touched_reviewable_artifacts.push((artifact_id, kind, title));
+}
+
+/// Record source URLs visited by `web_search`, `read_urls_batch`, or
+/// `browser_open_and_read` for the Goldfish review prompt. URLs are
+/// collected from both the call arguments and the tool output and
+/// deduplicated while preserving order.
+fn record_visited_urls(
+    visited_urls: &mut Vec<String>,
+    tool_name: &str,
+    args_json: &str,
+    output: &serde_json::Value,
+) {
+    if !matches!(tool_name, "web_search" | "read_urls_batch" | "browser_open_and_read") {
+        return;
+    }
+    if output.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        return;
+    }
+    let args: serde_json::Value = serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
+    let mut found: Vec<String> = Vec::new();
+    let push_str = |found: &mut Vec<String>, value: Option<&serde_json::Value>| {
+        if let Some(url) = value.and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            let url = url.to_string();
+            if !found.contains(&url) {
+                found.push(url);
+            }
+        }
+    };
+    push_str(&mut found, args.get("url"));
+    if let Some(urls) = args.get("urls").and_then(|v| v.as_array()) {
+        for url in urls {
+            push_str(&mut found, Some(url));
+        }
+    }
+    if let Some(sources) = output.get("sources").and_then(|v| v.as_array()) {
+        for source in sources {
+            push_str(&mut found, source.get("url"));
+        }
+    }
+    if let Some(results) = output.get("results").and_then(|v| v.as_array()) {
+        for result in results {
+            push_str(&mut found, result.get("url"));
+        }
+    }
+    if let Some(page) = output.get("page") {
+        push_str(&mut found, page.get("url"));
+    }
+    for url in found {
+        if !visited_urls.contains(&url) {
+            visited_urls.push(url);
+        }
+    }
+}
+
+/// Live-browser human-help handoff: pause the agent loop and ask the
+/// user to complete a step (CAPTCHA / sign-in / 2FA / interactive gate)
+/// in the watchable live browser. Resolves via `resolve_human_help`,
+/// a 300s timeout, or chat cancellation.
+async fn execute_browser_request_human_help(
+    app: &tauri::AppHandle,
+    pending_human_help: &crate::PendingHumanHelp,
+    cancel: &tokio_util::sync::CancellationToken,
+    conv_id: &str,
+    args_json: &str,
+) -> agent_tools::ToolResult {
+    use tauri::Emitter;
+    let args: serde_json::Value = serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
+    let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let url = args.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if let Some(url) = url.clone() {
+        let (x, y, width, height) = crate::browser::DEFAULT_BROWSER_BOUNDS;
+        let _ = crate::browser::open_or_navigate(app, &url, x, y, width, height);
+    }
+    let help_id = uuid::Uuid::new_v4().to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel::<(bool, Option<String>)>();
+    pending_human_help.lock().expect("pending human help mutex poisoned").insert(help_id.clone(), tx);
+    let _ = app.emit("agent://human_help_needed", serde_json::json!({
+        "id": help_id.clone(),
+        "conversation_id": conv_id,
+        "reason": reason,
+        "url": url,
+    }));
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = pending_human_help.lock().expect("pending human help mutex poisoned").remove(&help_id);
+            None
+        }
+        result = tokio::time::timeout(std::time::Duration::from_secs(300), rx) => {
+            let _ = pending_human_help.lock().expect("pending human help mutex poisoned").remove(&help_id);
+            match result {
+                Ok(Ok((resumed, note))) => Some((resumed, note)),
+                _ => None,
+            }
+        }
+    };
+    match outcome {
+        Some((true, note)) => agent_tools::ToolResult {
+            summary: "User completed the human-help step in the live browser.".to_string(),
+            output: serde_json::json!({"status": "resumed", "user_note": note, "hint": "User completed the step in the live browser. Call browser_read() to inspect the updated page."}),
+        },
+        _ => agent_tools::ToolResult {
+            summary: "Human-help step was cancelled or timed out.".to_string(),
+            output: serde_json::json!({"status": "cancelled", "hint": "User cancelled or timed out. Do not retry the gate; explain clearly what could not be completed."}),
+        },
+    }
+}
+
+#[tauri::command]
+pub async fn send_chat_message(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    input: SendMessageInput,
+) -> Result<SendMessageResult, String> {
+    use tauri::Emitter;
+
+    if input.content.trim().is_empty() {
+        return Err("message content must not be empty".into());
+    }
+    // Plan Mode: a leading `[PLAN_MODE]` marker is a control flag, not
+    // message content. Strip it before saving/sending.
+    let plan_mode = input.content.starts_with("[PLAN_MODE]");
+    let effective_content: String = if plan_mode {
+        input.content["[PLAN_MODE]".len()..].trim().to_string()
+    } else {
+        input.content.clone()
+    };
+    if effective_content.trim().is_empty() {
+        return Err("message content must not be empty".into());
+    }
+    let conv_id = input.conversation_id;
+    let db = state.db.clone();
+    let models = db.list_models().map_err(|e| e.to_string())?;
+    let providers = db.list_providers().map_err(|e| e.to_string())?;
+    let (model, provider) = resolve_chat_model(&models, &providers, input.model_id.as_deref())?;
+    // ChatGPT OAuth: refresh an expired bundle before building the
+    // provider (decode + is_expired check happens in ensure_chatgpt_token_fresh).
+    let api_key = if provider.kind == providers::KIND_CHATGPT_OAUTH {
+        match ensure_chatgpt_token_fresh(&state, &provider.id).await {
+            Ok(Some(fresh)) => Some(fresh),
+            _ => state.load_api_key(&provider.id),
+        }
+    } else {
+        state.load_api_key(&provider.id)
+    };
+    if provider.kind == crate::local_ai::LOCAL_AI_PROVIDER_KIND {
+        state
+            .local_ai
+            .ensure_running(Some(&app), &state.db, api_key.as_deref().unwrap_or(""))
+            .await?;
+    }
+    let llm = providers::build_provider(provider, api_key)
+        .map_err(|e| e.to_string())?;
+    let is_mock = llm.kind() == providers::KIND_MOCK_STUDIO;
+    let streams = state.streams.clone();
+    let pending_approvals = state.pending_approvals.clone();
+    let pending_human_help = state.pending_human_help.clone();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    // MCP tools -> model: built-in definitions plus every enabled MCP
+    // server's tools (discovered with cache). Rebuilt every turn so
+    // newly enabled servers / edits take effect immediately.
+    let tool_definitions = if is_mock { Vec::new() } else { agent_tools::definitions_with_mcp(&db).await };
+    let (user_message, assistant_message, mut request) = {
+        let mut active = streams.lock().expect("streams mutex poisoned");
+        if active.contains_key(&conv_id) {
+            return Err("This conversation already has an active response".into());
+        }
+        let user_message = db
+            .insert_message(&conv_id, "user", &effective_content)
+            .map_err(|e| e.to_string())?;
+        let assistant_message = db
+            .insert_message(&conv_id, "assistant", "")
+            .map_err(|e| e.to_string())?;
+        let history = db.list_messages(&conv_id).map_err(|e| e.to_string())?;
+        let mut messages = chat_history(history, &assistant_message.id, !is_mock);
+        let mut system_prompt: String = input
+            .system_prompt
+            .filter(|prompt| !prompt.trim().is_empty())
+            .or_else(|| Some(agent_tools::SYSTEM_PROMPT.to_string()))
+            .unwrap_or_default();
+        // #3: Active Memories (up to 20) seed the system prompt.
+        if let Ok(memories) = db.list_memories() {
+            let active: Vec<_> = memories.into_iter().take(20).collect();
+            if !active.is_empty() {
+                system_prompt.push_str("\n\n## User Memories");
+                for memory in &active {
+                    let content = memory.content.trim();
+                    if !content.is_empty() {
+                        system_prompt.push_str("\n- ");
+                        system_prompt.push_str(content);
+                    }
+                }
+            }
+        }
+        // Skills + Plan Mode: enabled skills seed the system prompt;
+        // Plan Mode asks for a numbered plan before mutating tools.
+        if let Ok(skills) = db.list_skills() {
+            let active_skills: Vec<_> = skills.into_iter().filter(|s| s.enabled).collect();
+            if !active_skills.is_empty() {
+                system_prompt.push_str("\n\n## Active Skills");
+                for skill in &active_skills {
+                    system_prompt.push_str(&format!(
+                        "\n- {} ({}): {}\n  {}",
+                        skill.name, skill.slug, skill.description, skill.instructions
+                    ));
+                }
+            }
+        }
+        if plan_mode {
+            system_prompt.push_str("\n\n## Plan Mode\nPlan Mode is active for this turn: produce a clear numbered execution plan for the request and wait for user approval before calling any mutating tools. Do not execute mutating tools until the user approves the plan.");
+        }
+        // #2: Project custom instructions + Project Knowledge RAG hits.
+        // Primary-key point lookup: a missing conversation and a NULL
+        // `project_id` both mean "no project context" here, exactly as the
+        // previous `list_conversations().find(...)` scan did.
+        let project_id_opt = conversation_project_id_or_none(&db, &conv_id);
+        if let Some(pid) = project_id_opt.clone() {
+            if let Ok(settings) = db.get_settings() {
+                if let Some(instructions) = settings.get(&format!("project_instructions:{pid}")) {
+                    let instructions = instructions.trim();
+                    if !instructions.is_empty() {
+                        system_prompt.push_str("\n\n## Project Instructions\n");
+                        system_prompt.push_str(instructions);
+                    }
+                }
+            }
+            if let Ok(hits) = db.search_project_knowledge_hybrid(&pid, &effective_content, &crate::knowledge::embed_local_text(&effective_content), 6) {
+                if !hits.is_empty() {
+                    system_prompt.push_str("\n\n## Project Knowledge");
+                    for hit in &hits {
+                        let snippet = hit.snippet.trim();
+                        let body = if !snippet.is_empty() {
+                            snippet
+                        } else {
+                            hit.content.trim()
+                        };
+                        let body: String = body.chars().take(600).collect();
+                        system_prompt.push_str(&format!("\n- {}: {}", hit.filename, body));
+                    }
+                }
+            }
+        }
+        // #1: Conversation attachments — extracted text snippets (16k budget)
+        // stay available as document context. Image payloads are scoped to
+        // THIS turn: claim the attachments that no earlier user message has
+        // consumed and send only those, so an image uploaded for turn 1 is
+        // never re-attached to every later text-only turn.
+        let turn_attachments = db
+            .claim_unclaimed_attachments(&conv_id, &user_message.id)
+            .unwrap_or_default();
+        if let Ok(attachments) = db.list_attachments_for_conversation(&conv_id) {
+            let mut text_budget: usize = 16_000;
+            let mut text_parts: Vec<String> = Vec::new();
+            for att in &attachments {
+                let text = att.extracted_text.trim();
+                if !text.is_empty() && text_budget > 0 {
+                    let mut take = text.len().min(text_budget);
+                    while take > 0 && !text.is_char_boundary(take) {
+                        take -= 1;
+                    }
+                    text_parts.push(format!("- {}: {}", att.filename, &text[..take]));
+                    text_budget = text_budget.saturating_sub(take);
+                }
+            }
+            if !text_parts.is_empty() {
+                system_prompt.push_str("\n\n## Conversation Attachments\n");
+                system_prompt.push_str(&text_parts.join("\n"));
+            }
+        }
+        let image_parts = image_parts_for_turn(&turn_attachments);
+        if !image_parts.is_empty() {
+            // `messages` ends with the user message inserted above, so the
+            // last user entry is the turn these images belong to.
+            if let Some(latest_user) = messages.iter_mut().rev().find(|m| m.role == "user") {
+                latest_user.images = image_parts;
+            }
+        }
+        // #7: Context compaction — keep long sessions under model limits.
+        let total_chars: usize = messages
+            .iter()
+            .map(|message| {
+                message.content.len()
+                    + message.reasoning_content.as_ref().map_or(0, |s| s.len())
+            })
+            .sum();
+        if total_chars > 180_000 && messages.len() > 10 {
+            let split = messages.len() / 2;
+            let oldest = &messages[..split];
+            let mut summary_parts: Vec<String> = Vec::new();
+            let mut joined_len = 0usize;
+            for message in oldest.iter() {
+                let content = message.content.trim();
+                if content.is_empty() {
+                    continue;
+                }
+                let line = format!("{}: {}", message.role, content);
+                joined_len += line.len();
+                summary_parts.push(line);
+                if joined_len > 4_000 {
+                    break;
+                }
+            }
+            let mut summary = summary_parts.join("\n");
+            if summary.chars().count() > 4_000 {
+                summary = summary.chars().take(4_000).collect();
+            }
+            let summary_message = UnifiedMessage::text(
+                "user",
+                format!("[Earlier conversation summary: {}]", summary),
+            );
+            let tail = messages.split_off(split);
+            messages = Vec::new();
+            messages.push(summary_message);
+            messages.extend(tail);
+        }
+        let request = UnifiedChatRequest {
+            messages,
+            model_id: model.model_id.clone(),
+            effort: input.effort,
+            system_prompt: Some(system_prompt),
+            session_id: Some(conv_id.clone()),
+            tools: tool_definitions,
+        };
+        active.insert(conv_id.clone(), cancel.clone());
+        (user_message, assistant_message, request)
+    };
+
+    let assistant_id = assistant_message.id.clone();
+    let model = model.clone();
+    tokio::spawn(async move {
+        const MAX_TOOL_ROUNDS: usize = 28;
+        const MAX_ROUNDS: usize = MAX_TOOL_ROUNDS;
+        let emit = |event| {
+            let _ = app.emit("chat://stream", event);
+        };
+        let ids = || (conv_id.clone(), assistant_id.clone());
+        let mut full_content = String::new();
+        let mut full_thinking = String::new();
+        let mut records = Vec::new();
+        let mut touched_reviewable_artifacts: Vec<(String, String, String)> = Vec::new();
+        let mut visited_urls: Vec<String> = Vec::new();
+        let mut goldfish_ran = false;
+        let mut first_token_at: Option<std::time::Instant> = None;
+        let mut streamed_chars: usize = 0;
+        let mut reported_output_tokens: u64 = 0;
+        let persist = |content: &str, thinking: &str, records: &[StoredToolCall]| {
+            let json = (!records.is_empty())
+                .then(|| serde_json::to_string(records))
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            db.update_message_content(
+                &assistant_id,
+                content,
+                (!thinking.is_empty()).then_some(thinking),
+                json.as_deref(),
+            )
+            .map_err(|e| e.to_string())
+        };
+        let result: Result<(), String> = async {
+            for round in 0..MAX_ROUNDS {
+                // Soft deadline: warn the model to wrap up while it still
+                // has 3 tool rounds left, instead of losing its work at
+                // the hard limit below.
+                if round == MAX_ROUNDS - 3 {
+                    request.messages.push(UnifiedMessage::text(
+                        "user",
+                        "3 tool rounds remaining — finish gathering and create any requested artifacts/final response now.",
+                    ));
+                }
+                let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+                let mut assistant = UnifiedMessage::text("assistant", "");
+                let mut calls: Vec<StoredToolCall> = Vec::new();
+                let mut stream_error = None;
+                let (provider_result, ()) = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err("cancelled".into()),
+                    result = async {
+                        tokio::join!(
+                            llm.stream_chat(request.clone(), tx, cancel.clone()),
+                            async {
+                                while let Some(event) = rx.recv().await {
+                                    let (conversation_id, message_id) = ids();
+                                    match event {
+                                        StreamEvent::TextDelta { delta, .. } => {
+                                            let delta = if assistant.content.is_empty() && !full_content.is_empty()
+                                                && !full_content.ends_with('\n') && !delta.starts_with('\n')
+                                            {
+                                                format!("\n\n{delta}")
+                                            } else { delta };
+                                            if first_token_at.is_none() { first_token_at = Some(std::time::Instant::now()); }
+                                            streamed_chars += delta.chars().count();
+                                            assistant.content.push_str(&delta);
+                                            full_content.push_str(&delta);
+                                            emit(StreamEvent::TextDelta { conversation_id, message_id, delta });
+                                        }
+                                        StreamEvent::ThinkingDelta { delta, .. } => {
+                                            assistant.reasoning_content.get_or_insert_with(String::new).push_str(&delta);
+                                            full_thinking.push_str(&delta);
+                                            emit(StreamEvent::ThinkingDelta { conversation_id, message_id, delta });
+                                        }
+                                        StreamEvent::ResponseItem { item } => assistant.response_items.push(item),
+                                        StreamEvent::ToolCallStart { tool_call_id, name, args_json, .. } => {
+                                            calls.push(StoredToolCall {
+                                                tool_call_id: tool_call_id.clone(), name: name.clone(), args_json: args_json.clone(),
+                                                result_summary: None, output: None, round: None, assistant: None,
+                                            });
+                                            emit(StreamEvent::ToolCallStart { conversation_id, message_id, tool_call_id, name, args_json });
+                                        }
+                                        StreamEvent::ToolCallEnd { tool_call_id, result_summary, .. } if is_mock => {
+                                            if let Some(call) = calls.iter_mut().find(|call| call.tool_call_id == tool_call_id) {
+                                                call.result_summary = Some(result_summary.clone());
+                                            }
+                                            emit(StreamEvent::ToolCallEnd { conversation_id, message_id, tool_call_id, result_summary });
+                                        }
+                                        StreamEvent::Error { error, .. } => stream_error = Some(error),
+                                        StreamEvent::Usage { tokens_in, tokens_out, .. } => {
+                                            reported_output_tokens = tokens_out;
+                                            let _ = db.record_usage(&conv_id, &model.model_id, tokens_in as i64, tokens_out as i64);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            },
+                        )
+                    } => result,
+                };
+                if let Some(error) = stream_error {
+                    return Err(error);
+                }
+                provider_result.map_err(|e| e.to_string())?;
+                if is_mock || calls.is_empty() {
+                    records.extend(calls);
+                    // Invisible Goldfish final review pass: runs AT MOST ONCE
+                    // per turn (`goldfish_ran`), only when a reviewable
+                    // Doc/Slides artifact was touched and the provider is
+                    // not the mock studio provider.
+                    if !is_mock && !goldfish_ran && !touched_reviewable_artifacts.is_empty() && llm.kind() != providers::KIND_MOCK_STUDIO {
+                        goldfish_ran = true;
+                        let _ = app.emit("agent://ui", serde_json::json!({"type": "status", "message": "Reviewing draft…", "status": "Reviewing draft…"}));
+                        let (artifact_id, artifact_kind, artifact_title) = touched_reviewable_artifacts.last().cloned().unwrap_or_default();
+                        let (content_json, title, kind) = match db.get_artifact(&artifact_id) {
+                            Ok(Some(artifact)) => (artifact.content_json.clone(), if artifact.title.trim().is_empty() { artifact_title.clone() } else { artifact.title.clone() }, if artifact.kind.trim().is_empty() { artifact_kind.clone() } else { artifact.kind.clone() }),
+                            _ => (String::new(), artifact_title.clone(), artifact_kind.clone()),
+                        };
+                        let content_capped: String = content_json.chars().take(24_000).collect();
+                        let visited_list = if visited_urls.is_empty() { "(none recorded)".to_string() } else { visited_urls.join("\n") };
+                        let review_message = format!("Artifact title: {title}\nArtifact kind: {kind}\nArtifact content (content_json, capped to 24,000 chars):\n{content_capped}\n\nVisited URLs:\n{visited_list}");
+                        let goldfish_request = UnifiedChatRequest {
+                            messages: vec![UnifiedMessage::text("user", review_message)],
+                            model_id: model.model_id.clone(),
+                            effort: None,
+                            system_prompt: Some(agent_tools::GOLDFISH_REVIEW_PROMPT.to_string()),
+                            session_id: None,
+                            tools: Vec::new(),
+                        };
+                        let (gold_tx, mut gold_rx) = tokio::sync::mpsc::channel(64);
+                        let mut critique = String::new();
+                        let mut goldfish_error: Option<String> = None;
+                        let (goldfish_result, ()) = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err("cancelled".into()),
+                            result = async {
+                                tokio::join!(
+                                    llm.stream_chat(goldfish_request, gold_tx, cancel.clone()),
+                                    async {
+                                        while let Some(event) = gold_rx.recv().await {
+                                            match event {
+                                                StreamEvent::TextDelta { delta, .. } => critique.push_str(&delta),
+                                                StreamEvent::Error { error, .. } => goldfish_error = Some(error),
+                                                _ => {}
+                                            }
+                                        }
+                                    },
+                                )
+                            } => result,
+                        };
+                        if let Some(error) = goldfish_error {
+                            tracing::warn!(error = %error, "Goldfish review failed; finishing normally");
+                            return Ok(());
+                        }
+                        if let Err(error) = goldfish_result {
+                            tracing::warn!(error = %error, "Goldfish review failed; finishing normally");
+                            return Ok(());
+                        }
+                        let trimmed = critique.trim().to_string();
+                        if !trimmed.is_empty() && !trimmed.to_ascii_lowercase().starts_with("approved") {
+                            request.messages.push(UnifiedMessage::text("user", format!("[Internal quality review — address these concrete issues with update_doc/update_slides, then give your final reply without mentioning this review]:\n{trimmed}")));
+                            full_content.clear();
+                            continue;
+                        }
+                    }
+                    return Ok(());
+                }
+
+                let start = records.len();
+                // Code-Mode parallel execution: `browser_*` stays sequential
+                // (it must never race on the single live WebView2 window).
+                // Contiguous batches of non-browser calls run concurrently via
+                // JoinSet, emit ToolCallEnd as each finishes, and preserve
+                // original order in `records` afterwards.
+                let mut pending = calls;
+                while !pending.is_empty() {
+                    let batch_end = pending
+                        .iter()
+                        .take_while(|c| !c.name.starts_with("browser_"))
+                        .count();
+                    if batch_end <= 1 {
+                        let mut call = pending.remove(0);
+                        let result = if call.name == "browser_request_human_help" {
+                            execute_browser_request_human_help(&app, &pending_human_help, &cancel, &conv_id, &call.args_json).await
+                        } else {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err("cancelled".into()),
+                                result = execute_tool_gated(&app, &db, &pending_approvals, &conv_id, &call.name, &call.args_json, plan_mode) => result,
+                            }
+                        };
+                        record_reviewable_artifact(&mut touched_reviewable_artifacts, &call.name, &call.args_json, &result.output);
+                        record_visited_urls(&mut visited_urls, &call.name, &call.args_json, &result.output);
+                        let (conversation_id, message_id) = ids();
+                        emit(StreamEvent::ToolCallEnd {
+                            conversation_id, message_id, tool_call_id: call.tool_call_id.clone(),
+                            result_summary: result.summary.clone(),
+                        });
+                        if records.len() == start {
+                            call.assistant = Some(assistant.clone());
+                        }
+                        call.round = Some(round);
+                        call.result_summary = Some(result.summary);
+                        call.output = Some(result.output);
+                        records.push(call);
+                        persist(&full_content, &full_thinking, &records)?;
+                        continue;
+                    }
+                    let batch: Vec<StoredToolCall> = pending.drain(..batch_end).collect();
+                    let batch_len = batch.len();
+                    let mut set = tokio::task::JoinSet::new();
+                    for (idx, call) in batch.iter().enumerate() {
+                        let app_c = app.clone();
+                        let db_c = db.clone();
+                        let pending_c = pending_approvals.clone();
+                        let pending_help_c = pending_human_help.clone();
+                        let cancel_c = cancel.clone();
+                        let conv_c = conv_id.clone();
+                        let name_c = call.name.clone();
+                        let args_c = call.args_json.clone();
+                        set.spawn(async move {
+                            let result = if name_c == "browser_request_human_help" {
+                                execute_browser_request_human_help(&app_c, &pending_help_c, &cancel_c, &conv_c, &args_c).await
+                            } else {
+                                execute_tool_gated(&app_c, &db_c, &pending_c, &conv_c, &name_c, &args_c, plan_mode).await
+                            };
+                            (idx, result)
+                        });
+                    }
+                    let mut slots: Vec<Option<_>> = (0..batch_len).map(|_| None).collect();
+                    while slots.iter().any(|s| s.is_none()) {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                set.abort_all();
+                                return Err("cancelled".into());
+                            }
+                            joined = set.join_next() => {
+                                match joined {
+                                    Some(Ok((idx, result))) => {
+                                        let (conversation_id, message_id) = ids();
+                                        emit(StreamEvent::ToolCallEnd {
+                                            conversation_id, message_id, tool_call_id: batch[idx].tool_call_id.clone(),
+                                            result_summary: result.summary.clone(),
+                                        });
+                                        slots[idx] = Some(result);
+                                    }
+                                    Some(Err(err)) => {
+                                        set.abort_all();
+                                        return Err(format!("Tool execution failed: {err}"));
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                    }
+                    for (idx, mut call) in batch.into_iter().enumerate() {
+                        let result = match slots[idx].take() {
+                            Some(result) => result,
+                            None => {
+                                let _ = &call;
+                                return Err("Tool execution failed: missing result".into());
+                            }
+                        };
+                        record_reviewable_artifact(&mut touched_reviewable_artifacts, &call.name, &call.args_json, &result.output);
+                        record_visited_urls(&mut visited_urls, &call.name, &call.args_json, &result.output);
+                        if records.len() == start {
+                            call.assistant = Some(assistant.clone());
+                        }
+                        call.round = Some(round);
+                        call.result_summary = Some(result.summary);
+                        call.output = Some(result.output);
+                        records.push(call);
+                    }
+                    persist(&full_content, &full_thinking, &records)?;
+                }
+                let mut exchange: Vec<UnifiedMessage> =
+                    tool_exchange(assistant, &records[start..]).collect();
+                if round >= SYNTHESIS_NUDGE_ROUND {
+                    append_synthesis_nudge(&mut exchange);
+                }
+                request.messages.extend(exchange);
+                // Vision-guided self-verification: when browser_screenshot succeeds, feed the
+                // captured PNG back to multimodal models so they can inspect the live page visually.
+                let mut screenshot_images = Vec::new();
+                let mut screenshot_ids = Vec::new();
+                for call in &records[start..] {
+                    if call.name == "browser_screenshot" {
+                        if let Some(cap_id) = call
+                            .output
+                            .as_ref()
+                            .and_then(|v| v.get("capture_id"))
+                            .and_then(|v| v.as_str())
+                        {
+                            if let Ok(png) = crate::browser::load_capture_png(&app, cap_id) {
+                                use base64::Engine as _;
+                                screenshot_images.push(providers::ImagePart {
+                                    mime_type: "image/png".to_string(),
+                                    data_base64: base64::engine::general_purpose::STANDARD.encode(&png),
+                                });
+                                screenshot_ids.push(cap_id.to_string());
+                            }
+                        }
+                    }
+                }
+                if !screenshot_images.is_empty() {
+                    let mut vision_msg = UnifiedMessage::text(
+                        "user",
+                        format!(
+                            "Visual inspection of your live browser screenshot ({}). Verify that the page shows the desired state cleanly (no obstructing dialogs/popups, animations finished). If anything is incomplete, continue interacting and capture a fresh screenshot before embedding it.",
+                            screenshot_ids.join(", ")
+                        ),
+                    );
+                    vision_msg.images = screenshot_images;
+                    request.messages.push(vision_msg);
+                }
+            }
+            // Graceful wrap-up: one final tools-free call so the user
+            // ALWAYS gets their researched answer instead of losing
+            // every prior round of work.
+            {
+                let mut wrapup_request = request.clone();
+                wrapup_request.tools = Vec::new();
+                wrapup_request.messages.push(UnifiedMessage::text(
+                    "user",
+                    "This is the final wrap-up. Tool calling is now disabled — provide the complete final answer based on everything gathered so far.",
+                ));
+                let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+                let mut wrapup_stream_error: Option<String> = None;
+                let (wrapup_result, ()) = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err("cancelled".into()),
+                    result = async {
+                        tokio::join!(
+                            llm.stream_chat(wrapup_request, tx, cancel.clone()),
+                            async {
+                                while let Some(event) = rx.recv().await {
+                                    let (conversation_id, message_id) = ids();
+                                    match event {
+                                        StreamEvent::TextDelta { delta, .. } => {
+                                            if first_token_at.is_none() { first_token_at = Some(std::time::Instant::now()); }
+                                            streamed_chars += delta.chars().count();
+                                            full_content.push_str(&delta);
+                                            emit(StreamEvent::TextDelta { conversation_id, message_id, delta });
+                                        }
+                                        StreamEvent::ThinkingDelta { delta, .. } => {
+                                            full_thinking.push_str(&delta);
+                                            emit(StreamEvent::ThinkingDelta { conversation_id, message_id, delta });
+                                        }
+                                        StreamEvent::Error { error, .. } => wrapup_stream_error = Some(error),
+                                        StreamEvent::Usage { tokens_in, tokens_out, .. } => {
+                                            reported_output_tokens = tokens_out;
+                                            let _ = db.record_usage(&conv_id, &model.model_id, tokens_in as i64, tokens_out as i64);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            },
+                        )
+                    } => result,
+                };
+                if let Some(error) = wrapup_stream_error {
+                    return Err(error);
+                }
+                wrapup_result.map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }.await;
+        let result = result.and(persist(&full_content, &full_thinking, &records));
+        streams
+            .lock()
+            .expect("streams mutex poisoned")
+            .remove(&conv_id);
+        let (conversation_id, message_id) = ids();
+        // Live TPS (tokens per second) for the whole turn, reported on Done.
+        let tps = if let Some(t0) = first_token_at { let secs = t0.elapsed().as_secs_f64().max(0.05); let toks = if reported_output_tokens > 0 { reported_output_tokens as f64 } else { (streamed_chars as f64) / 4.0 }; (toks / secs * 10.0).round() / 10.0 } else { 0.0 };
+        match result {
+            Ok(()) => {
+                // Done payload includes tps: tps (same wire shape as
+                // StreamEvent::Done, plus the extra `tps` field).
+                let _ = app.emit("chat://stream", serde_json::json!({"type": "done", "conversation_id": conversation_id, "message_id": message_id, "tps": tps}));
+            }
+            Err(error) => emit(StreamEvent::Error {
+                conversation_id,
+                message_id,
+                error,
+            }),
+        }
+    });
+    Ok(SendMessageResult {
+        user_message,
+        assistant_message,
+    })
+}
+
+/// Run one headless assistant turn for `conversation_id` in the background.
+///
+/// Resolves the model via the `defaultModelId` setting (or the first
+/// enabled model when unset/unknown), runs the real streaming/tool agent
+/// loop (built-in + enabled MCP tools with autonomy approval gating),
+/// persists the assistant message, and emits `conversations_updated` plus
+/// `scheduler://task_completed` when done.
+///
+/// The caller is responsible for seeding the conversation: the scheduled
+/// task paths already insert the prompt as the first user message (via
+/// `scheduler::run_task_now_with_prompt` / `run_due_tasks_detailed`). If
+/// the last message is not already `prompt`, the prompt is inserted here
+/// so the helper also works as a generic headless chat runner.
+pub async fn run_chat_turn_headless(
+    app: tauri::AppHandle,
+    state: AppState,
+    conversation_id: String,
+    prompt: String,
+) -> Result<Message, String> {
+    use tauri::Emitter;
+    let db = state.db.clone();
+    let conv_id = conversation_id.clone();
+    // --- model resolution: defaultModelId or first enabled -----------
+    let settings = db.get_settings().unwrap_or_default();
+    let default_model_id = settings.get("defaultModelId").cloned().unwrap_or_default();
+    let models = db.list_models().map_err(|e| e.to_string())?;
+    let provider_list = db.list_providers().map_err(|e| e.to_string())?;
+    let chosen = if !default_model_id.trim().is_empty() {
+        models.iter().find(|m| m.id == default_model_id || m.model_id == default_model_id)
+    } else { None }
+    .or_else(|| models.iter().find(|m| m.enabled))
+    .or_else(|| models.first());
+    let (model, provider) = chosen
+        .and_then(|m| provider_list.iter().find(|p| p.id == m.provider_id).map(|p| (m, p)))
+        .ok_or_else(|| "no provider configured - add a provider first".to_string())?;
+    // ChatGPT OAuth: refresh an expired bundle before building the provider.
+    let api_key = if provider.kind == providers::KIND_CHATGPT_OAUTH {
+        match ensure_chatgpt_token_fresh(&state, &provider.id).await {
+            Ok(Some(fresh)) => Some(fresh),
+            _ => state.load_api_key(&provider.id),
+        }
+    } else {
+        state.load_api_key(&provider.id)
+    };
+    let llm = providers::build_provider(provider, api_key).map_err(|e| e.to_string())?;
+    let is_mock = llm.kind() == providers::KIND_MOCK_STUDIO;
+    // Tool definitions (built-in + enabled MCP) fetched before taking
+    // the streams lock so the lock is never held across an await.
+    let tool_definitions = if is_mock { Vec::new() } else { agent_tools::definitions_with_mcp(&db).await };
+    // Register in `streams` so a UI turn on the same conversation is
+    // rejected while this headless turn runs. Checked before any
+    // inserts so a rejected run leaves no placeholder behind.
+    {
+        let mut active = state.streams.lock().expect("streams mutex poisoned");
+        if active.contains_key(&conv_id) {
+            return Err("This conversation already has an active response".into());
+        }
+        active.insert(conv_id.clone(), tokio_util::sync::CancellationToken::new());
+    }
+    // --- ensure the prompt is present as the latest user message -----
+    {
+        let existing = db.list_messages(&conv_id).map_err(|e| e.to_string())?;
+        let last_content = existing.last().map(|m| m.content.clone());
+        if last_content.as_deref() != Some(prompt.as_str()) && !prompt.trim().is_empty() {
+            let _ = db.insert_message(&conv_id, "user", &prompt).map_err(|e| e.to_string())?;
+        }
+    }
+    // --- assistant placeholder + history/system prompt ---------------
+    let assistant_message = db.insert_message(&conv_id, "assistant", "").map_err(|e| e.to_string())?;
+    let assistant_id = assistant_message.id.clone();
+    let history = db.list_messages(&conv_id).map_err(|e| e.to_string())?;
+    let messages = chat_history(history, &assistant_id, !is_mock);
+    let mut system_prompt = agent_tools::SYSTEM_PROMPT.to_string();
+    if let Ok(memories) = db.list_memories() {
+        let active: Vec<_> = memories.into_iter().take(20).collect();
+        if !active.is_empty() {
+            system_prompt.push_str("\n\n## User Memories");
+            for memory in &active {
+                let content = memory.content.trim();
+                if !content.is_empty() {
+                    system_prompt.push_str("\n- ");
+                    system_prompt.push_str(content);
+                }
+            }
+        }
+    }
+    // Headless RAG: inject project knowledge (hybrid vector retrieval) so
+    // scheduled runs have the same project context as interactive chat.
+    if let Some(pid) = conversation_project_id_or_none(&db, &conv_id) {
+        if let Ok(hits) = db.search_project_knowledge_hybrid(&pid, &prompt, &crate::knowledge::embed_local_text(&prompt), 6) {
+            if !hits.is_empty() {
+                system_prompt.push_str("\n\n## Project Knowledge");
+                for hit in &hits {
+                    let snippet = hit.snippet.trim();
+                    let body = if !snippet.is_empty() { snippet } else { hit.content.trim() };
+                    let body: String = body.chars().take(600).collect();
+                    system_prompt.push_str(&format!("\n- {}: {}", hit.filename, body));
+                }
+            }
+        }
+        if let Ok(settings) = db.get_settings() {
+            if let Some(instructions) = settings.get(&format!("project_instructions:{pid}")) {
+                let instructions = instructions.trim();
+                if !instructions.is_empty() {
+                    system_prompt.push_str("\n\n## Project Instructions\n");
+                    system_prompt.push_str(instructions);
+                }
+            }
+        }
+    }
+    let mut request = UnifiedChatRequest {
+        messages,
+        model_id: model.model_id.clone(),
+        effort: None,
+        system_prompt: Some(system_prompt),
+        session_id: Some(conv_id.clone()),
+        tools: tool_definitions,
+    };
+    let cancel = state.streams.lock().expect("streams mutex poisoned").get(&conv_id).cloned().unwrap_or_else(tokio_util::sync::CancellationToken::new);
+    let _pending_approvals = state.pending_approvals.clone();
+    let model = model.clone();
+    const MAX_ROUNDS: usize = 28;
+    let mut full_content = String::new();
+    let mut full_thinking = String::new();
+    let mut records: Vec<StoredToolCall> = Vec::new();
+    let persist = |content: &str, thinking: &str, records: &[StoredToolCall]| -> Result<(), String> {
+        let json = (!records.is_empty()).then(|| serde_json::to_string(records)).transpose().map_err(|e| e.to_string())?;
+        db.update_message_content(&assistant_id, content, (!thinking.is_empty()).then_some(thinking), json.as_deref()).map_err(|e| e.to_string())
+    };
+    let emit = |event: StreamEvent| { let _ = app.emit("chat://stream", event); };
+    let run_result: Result<(), String> = async {
+        for round in 0..MAX_ROUNDS {
+            if round == MAX_ROUNDS - 3 {
+                request.messages.push(UnifiedMessage::text("user", "3 tool rounds remaining — finish gathering and create any requested artifacts/final response now."));
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            let mut assistant = UnifiedMessage::text("assistant", "");
+            let mut calls: Vec<StoredToolCall> = Vec::new();
+            let mut stream_error = None;
+            let (provider_result, ()) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("cancelled".into()),
+                result = async {
+                    tokio::join!(
+                        llm.stream_chat(request.clone(), tx, cancel.clone()),
+                        async {
+                            while let Some(event) = rx.recv().await {
+                                match event {
+                                    StreamEvent::TextDelta { delta, .. } => {
+                                        let delta = if assistant.content.is_empty() && !full_content.is_empty() && !full_content.ends_with('\n') && !delta.starts_with('\n') { format!("\n\n{delta}") } else { delta };
+                                        assistant.content.push_str(&delta);
+                                        full_content.push_str(&delta);
+                                        emit(StreamEvent::TextDelta { conversation_id: conv_id.clone(), message_id: assistant_id.clone(), delta });
+                                    }
+                                    StreamEvent::ThinkingDelta { delta, .. } => {
+                                        assistant.reasoning_content.get_or_insert_with(String::new).push_str(&delta);
+                                        full_thinking.push_str(&delta);
+                                        emit(StreamEvent::ThinkingDelta { conversation_id: conv_id.clone(), message_id: assistant_id.clone(), delta });
+                                    }
+                                    StreamEvent::ResponseItem { item } => assistant.response_items.push(item),
+                                    StreamEvent::ToolCallStart { tool_call_id, name, args_json, .. } => {
+                                        calls.push(StoredToolCall { tool_call_id: tool_call_id.clone(), name: name.clone(), args_json: args_json.clone(), result_summary: None, output: None, round: None, assistant: None });
+                                        emit(StreamEvent::ToolCallStart { conversation_id: conv_id.clone(), message_id: assistant_id.clone(), tool_call_id, name, args_json });
+                                    }
+                                    StreamEvent::ToolCallEnd { tool_call_id, result_summary, .. } if is_mock => {
+                                        if let Some(call) = calls.iter_mut().find(|call| call.tool_call_id == tool_call_id) { call.result_summary = Some(result_summary.clone()); }
+                                        emit(StreamEvent::ToolCallEnd { conversation_id: conv_id.clone(), message_id: assistant_id.clone(), tool_call_id, result_summary });
+                                    }
+                                    StreamEvent::Error { error, .. } => stream_error = Some(error),
+                                    StreamEvent::Usage { tokens_in, tokens_out, .. } => { let _ = db.record_usage(&conv_id, &model.model_id, tokens_in as i64, tokens_out as i64); }
+                                    _ => {}
+                                }
+                            }
+                        },
+                    )
+                } => result,
+            };
+            if let Some(error) = stream_error { return Err(error); }
+            provider_result.map_err(|e| e.to_string())?;
+            if is_mock || calls.is_empty() {
+                records.extend(calls);
+                return Ok(());
+            }
+            let start = records.len();
+            // Headless: NEVER block on the 120s UI approval gate. Browser
+            // tools stay sequential (single live WebView2 window);
+            // contiguous non-browser batches run concurrently, each behind
+            // the headless auto-deny gate (destructive tools are denied
+            // immediately instead of waiting 120s for UI approval).
+            let mut pending = calls;
+            while !pending.is_empty() {
+                let batch_end = pending.iter().take_while(|c| !c.name.starts_with("browser_")).count();
+                if batch_end <= 1 {
+                    let mut call = pending.remove(0);
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err("cancelled".into()),
+                        result = execute_tool_headless(&app, &db, &conv_id, &call.name, &call.args_json) => result,
+                    };
+                    emit(StreamEvent::ToolCallEnd { conversation_id: conv_id.clone(), message_id: assistant_id.clone(), tool_call_id: call.tool_call_id.clone(), result_summary: result.summary.clone() });
+                    if records.len() == start { call.assistant = Some(assistant.clone()); }
+                    call.round = Some(round);
+                    call.result_summary = Some(result.summary);
+                    call.output = Some(result.output);
+                    records.push(call);
+                    persist(&full_content, &full_thinking, &records)?;
+                    continue;
+                }
+                let batch: Vec<StoredToolCall> = pending.drain(..batch_end).collect();
+                let batch_len = batch.len();
+                let mut set = tokio::task::JoinSet::new();
+                for (idx, call) in batch.iter().enumerate() {
+                    let app_c = app.clone();
+                    let db_c = db.clone();
+                    let conv_c = conv_id.clone();
+                    let name_c = call.name.clone();
+                    let args_c = call.args_json.clone();
+                    set.spawn(async move { let result = execute_tool_headless(&app_c, &db_c, &conv_c, &name_c, &args_c).await; (idx, result) });
+                }
+                let mut slots: Vec<Option<_>> = (0..batch_len).map(|_| None).collect();
+                while slots.iter().any(|s| s.is_none()) {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => { set.abort_all(); return Err("cancelled".into()); }
+                        joined = set.join_next() => match joined {
+                            Some(Ok((idx, result))) => { emit(StreamEvent::ToolCallEnd { conversation_id: conv_id.clone(), message_id: assistant_id.clone(), tool_call_id: batch[idx].tool_call_id.clone(), result_summary: result.summary.clone() }); slots[idx] = Some(result); }
+                            Some(Err(err)) => { set.abort_all(); return Err(format!("Tool execution failed: {err}")); }
+                            None => break,
+                        }
+                    }
+                }
+                for (idx, mut call) in batch.into_iter().enumerate() {
+                    let result = match slots[idx].take() { Some(r) => r, None => return Err("Tool execution failed: missing result".into()) };
+                    if records.len() == start { call.assistant = Some(assistant.clone()); }
+                    call.round = Some(round);
+                    call.result_summary = Some(result.summary);
+                    call.output = Some(result.output);
+                    records.push(call);
+                }
+                persist(&full_content, &full_thinking, &records)?;
+            }
+            let mut exchange: Vec<UnifiedMessage> =
+                tool_exchange(assistant, &records[start..]).collect();
+            if round >= SYNTHESIS_NUDGE_ROUND {
+                append_synthesis_nudge(&mut exchange);
+            }
+            request.messages.extend(exchange);
+        }
+        // Graceful wrap-up (same tools-free final call as interactive
+        // chat): on round cap, scheduled runs still produce a final
+        // answer instead of losing work.
+        {
+            let mut wrapup_request = request.clone();
+            wrapup_request.tools = Vec::new();
+            wrapup_request.messages.push(UnifiedMessage::text("user", "This is the final wrap-up. Tool calling is now disabled — provide the complete final answer based on everything gathered so far."));
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            let mut wrapup_stream_error: Option<String> = None;
+            let (wrapup_result, ()) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("cancelled".into()),
+                result = async {
+                    tokio::join!(
+                        llm.stream_chat(wrapup_request, tx, cancel.clone()),
+                        async {
+                            while let Some(event) = rx.recv().await {
+                                match event {
+                                    StreamEvent::TextDelta { delta, .. } => { full_content.push_str(&delta); emit(StreamEvent::TextDelta { conversation_id: conv_id.clone(), message_id: assistant_id.clone(), delta }); }
+                                    StreamEvent::ThinkingDelta { delta, .. } => { full_thinking.push_str(&delta); emit(StreamEvent::ThinkingDelta { conversation_id: conv_id.clone(), message_id: assistant_id.clone(), delta }); }
+                                    StreamEvent::Error { error, .. } => wrapup_stream_error = Some(error),
+                                    StreamEvent::Usage { tokens_in, tokens_out, .. } => { let _ = db.record_usage(&conv_id, &model.model_id, tokens_in as i64, tokens_out as i64); }
+                                    _ => {}
+                                }
+                            }
+                        },
+                    )
+                } => result,
+            };
+            if let Some(error) = wrapup_stream_error { return Err(error); }
+            wrapup_result.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }.await;
+    let final_result = run_result.and(persist(&full_content, &full_thinking, &records));
+    state.streams.lock().expect("streams mutex poisoned").remove(&conv_id);
+    match &final_result {
+        Ok(()) => emit(StreamEvent::Done { conversation_id: conv_id.clone(), message_id: assistant_id.clone() }),
+        Err(error) => emit(StreamEvent::Error { conversation_id: conv_id.clone(), message_id: assistant_id.clone(), error: error.clone() }),
+    }
+    let _ = app.emit("conversations_updated", serde_json::json!({ "conversation_id": conv_id }));
+    let _ = app.emit("scheduler://task_completed", serde_json::json!({ "conversation_id": conv_id, "prompt": prompt, "ok": final_result.is_ok() }));
+    final_result?;
+    db.list_messages(&conv_id).map_err(|e| e.to_string())?.into_iter().find(|m| m.id == assistant_id).ok_or_else(|| "assistant message not found".to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn project_lookup_for_prompt_degrades_to_none_and_resolves_project() {
+    let db = crate::storage::Database::open_in_memory().unwrap();
+
+    // Missing conversation: the old `list_conversations().find(...)` scan
+    // yielded `None` here, and so must the point lookup.
+    assert_eq!(conversation_project_id_or_none(&db, "missing-conversation"), None);
+
+    // Unprojected conversation stays `None`.
+    let loose = db
+        .create_conversation(CreateConversationInput {
+            title: None,
+            project_id: None,
+            model_id: None,
+        })
+        .unwrap();
+    assert_eq!(conversation_project_id_or_none(&db, &loose.id), None);
+
+    // Projected conversation yields its project id.
+    let project = db
+        .create_project(crate::storage::CreateProjectInput {
+            name: "Sleep Research".to_string(),
+            path: None,
+            color: None,
+        })
+        .unwrap();
+    let attached = db
+        .create_conversation(CreateConversationInput {
+            title: None,
+            project_id: Some(project.id.clone()),
+            model_id: None,
+        })
+        .unwrap();
+    assert_eq!(
+        conversation_project_id_or_none(&db, &attached.id),
+        Some(project.id.clone())
+    );
+
+    // Project deleted (FK SET NULL) -> back to `None`, not an error.
+    db.delete_project(&project.id).unwrap();
+    assert_eq!(conversation_project_id_or_none(&db, &attached.id), None);
+}
+
+#[test]
+fn chat_history_replays_completed_tool_exchanges_before_the_final_answer() {
+    let db = crate::storage::Database::open_in_memory().unwrap();
+    let conversation = db
+        .create_conversation(CreateConversationInput {
+            title: None,
+            project_id: None,
+            model_id: None,
+        })
+        .unwrap();
+    db.insert_message(&conversation.id, "user", "Write a document")
+        .unwrap();
+    let assistant = db
+        .insert_message(&conversation.id, "assistant", "")
+        .unwrap();
+    let record = StoredToolCall {
+        tool_call_id: "call_doc".into(),
+        name: "create_doc".into(),
+        args_json: "{}".into(),
+        result_summary: Some("Created document".into()),
+        output: Some(serde_json::json!({"ok": true, "artifact_id": "artifact-1"})),
+        round: Some(0),
+        assistant: Some(UnifiedMessage {
+            reasoning_content: Some("Plan.".into()),
+            ..UnifiedMessage::text("assistant", "I will write the document.")
+        }),
+    };
+    db.update_message_content(
+        &assistant.id,
+        "I will write the document.\n\nDone.",
+        Some("Plan.Finished."),
+        Some(&serde_json::to_string(&[record]).unwrap()),
+    )
+    .unwrap();
+    let messages = chat_history(db.list_messages(&conversation.id).unwrap(), "", true);
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message.role.as_str())
+            .collect::<Vec<_>>(),
+        ["user", "assistant", "tool", "assistant"]
+    );
+    assert_eq!(messages[1].tool_calls[0].id, "call_doc");
+    assert_eq!(messages[1].reasoning_content.as_deref(), Some("Plan."));
+    assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_doc"));
+    assert!(messages[2].content.contains("artifact-1"));
+    assert_eq!(messages[3].content.trim(), "Done.");
+    assert_eq!(messages[3].reasoning_content.as_deref(), Some("Finished."));
+}
+
+/// Round 1 hillclimb: long research loops never handed back. From
+/// `SYNTHESIS_NUDGE_ROUND` on, the last tool result must carry the pacing note.
+#[cfg(test)]
+#[test]
+fn synthesis_nudge_appends_to_the_last_tool_result_only() {
+    let mut exchange = vec![
+        UnifiedMessage::text("assistant", ""),
+        UnifiedMessage {
+            tool_call_id: Some("call_1".into()),
+            ..UnifiedMessage::text("tool", "{\"ok\":1}")
+        },
+        UnifiedMessage {
+            tool_call_id: Some("call_2".into()),
+            ..UnifiedMessage::text("tool", "{\"ok\":2}")
+        },
+    ];
+    append_synthesis_nudge(&mut exchange);
+    assert_eq!(exchange[1].content, "{\"ok\":1}");
+    assert!(exchange[2].content.starts_with("{\"ok\":2}"), "{}", exchange[2].content);
+    assert!(exchange[2].content.contains("Stop searching now"), "{}", exchange[2].content);
+    assert_eq!(SYNTHESIS_NUDGE_ROUND, 6);
+
+    // No tool message in the batch: nothing to append to, nothing changes.
+    let mut no_tools = vec![UnifiedMessage::text("assistant", "answer")];
+    append_synthesis_nudge(&mut no_tools);
+    assert_eq!(no_tools[0].content, "answer");
+}
+
+/// P0: an unset autonomy setting must read as `confirm_destructive` so
+/// destructive tools and MCP calls stay behind the approval gate.
+#[test]
+fn autonomy_mode_defaults_to_confirm_destructive() {
+    let db = crate::storage::Database::open_in_memory().unwrap();
+    assert_eq!(autonomy_mode_from_db(&db), DEFAULT_AUTONOMY_MODE);
+    assert_eq!(DEFAULT_AUTONOMY_MODE, "confirm_destructive");
+    let mode = autonomy_mode_from_db(&db);
+    for tool in ["fs_delete", "fs_move", "browser_type", "mcp__abc__tool"] {
+        assert!(agent_tools::tool_requires_approval(&mode, tool), "{tool} must prompt by default");
+    }
+    for seamless in ["web_search", "browser_click", "execute_code", "export_artifact", "mcp__abc__search"] {
+        assert!(!agent_tools::tool_requires_approval(&mode, seamless), "{seamless} must run seamlessly by default");
+    }
+
+    // Blank values keep the default; an explicit choice is honoured.
+    db.set_setting("autonomyMode", "   ").unwrap();
+    assert_eq!(autonomy_mode_from_db(&db), "confirm_destructive");
+    db.set_setting("autonomyMode", "autonomous").unwrap();
+    assert_eq!(autonomy_mode_from_db(&db), "autonomous");
+    assert!(!agent_tools::tool_requires_approval(
+        &autonomy_mode_from_db(&db),
+        "fs_delete"
+    ));
+}
+
+#[cfg(test)]
+fn test_model(id: &str, provider_id: &str, enabled: bool) -> Model {
+    Model {
+        id: id.to_string(),
+        provider_id: provider_id.to_string(),
+        model_id: id.to_string(),
+        display_name: format!("Model {id}"),
+        context_window: None,
+        capabilities: String::new(),
+        enabled,
+        is_recommended: false,
+    }
+}
+
+#[cfg(test)]
+fn test_provider(id: &str) -> Provider {
+    Provider {
+        id: id.to_string(),
+        name: id.to_string(),
+        kind: "openai".to_string(),
+        base_url: None,
+        enabled: true,
+        created_at: String::new(),
+        updated_at: String::new(),
+    }
+}
+
+/// P1: explicitly selecting a disabled model is an error, not a silent run.
+#[test]
+fn explicitly_selected_disabled_model_is_rejected() {
+    let providers = vec![test_provider("p1")];
+    let models = vec![test_model("off", "p1", false), test_model("on", "p1", true)];
+
+    let error = resolve_chat_model(&models, &providers, Some("off")).unwrap_err();
+    assert!(error.contains("Selected model is disabled"), "{error}");
+    assert!(error.contains("Settings"), "{error}");
+
+    // Enabled selection, no selection, and an unknown id all still resolve.
+    assert_eq!(resolve_chat_model(&models, &providers, Some("on")).unwrap().0.id, "on");
+    assert_eq!(resolve_chat_model(&models, &providers, None).unwrap().0.id, "on");
+    assert_eq!(resolve_chat_model(&models, &providers, Some("gone")).unwrap().0.id, "on");
+}
+
+/// P1: images are attached for the turn that claimed them, never re-sent on a
+/// later text-only turn.
+#[test]
+fn attachment_images_are_scoped_to_their_own_turn() {
+    let db = crate::storage::Database::open_in_memory().unwrap();
+    let conversation = db
+        .create_conversation(CreateConversationInput {
+            title: Some("Vision".into()),
+            project_id: None,
+            model_id: None,
+        })
+        .unwrap();
+    db.add_attachment(
+        Some(conversation.id.clone()),
+        None,
+        "diagram.png",
+        "image/png",
+        None,
+        "",
+        Some("cG5n".to_string()),
+        3,
+    )
+    .unwrap();
+
+    let turn_one = db.insert_message(&conversation.id, "user", "what is in this image?").unwrap();
+    let first = db
+        .claim_unclaimed_attachments(&conversation.id, &turn_one.id)
+        .unwrap();
+    assert_eq!(image_parts_for_turn(&first).len(), 1);
+
+    let turn_two = db
+        .insert_message(&conversation.id, "user", "summarise it in one line")
+        .unwrap();
+    let second = db
+        .claim_unclaimed_attachments(&conversation.id, &turn_two.id)
+        .unwrap();
+    assert!(
+        image_parts_for_turn(&second).is_empty(),
+        "turn 1 image must not be reattached on a text-only turn 2"
+    );
+}
+
+/// P0: project-knowledge uploads must carry real bytes, and mounts must point
+/// at an existing folder.
+#[test]
+fn knowledge_upload_rejects_missing_or_empty_input() {
+    assert!(extract_knowledge_upload(None, None, None, None).is_err());
+
+    let missing = std::env::temp_dir().join(format!("kotoba-missing-{}.md", uuid::Uuid::new_v4()));
+    let error = extract_knowledge_upload(None, None, Some(missing.to_string_lossy().into_owned()), None)
+        .err()
+        .expect("missing path must be rejected");
+    assert!(error.contains("File not found or empty upload"), "{error}");
+
+    let directory = std::env::temp_dir();
+    assert!(extract_knowledge_upload(None, None, Some(directory.to_string_lossy().into_owned()), None).is_err());
+    assert!(extract_knowledge_upload(Some("notes.md".into()), Some(0), None, None).is_err());
+    assert!(extract_knowledge_upload(Some("notes.md".into()), None, None, Some("  ".into())).is_err());
+}
+
+#[test]
+fn knowledge_upload_extracts_base64_and_real_files() {
+    use base64::Engine as _;
+    let payload = base64::engine::general_purpose::STANDARD.encode("hello knowledge".as_bytes());
+    let upload = extract_knowledge_upload(Some("notes.md".into()), Some(15), None, Some(payload))
+        .expect("base64 upload must index real text");
+    assert_eq!(upload.filename, "notes.md");
+    assert_eq!(upload.extracted.extracted_text.trim(), "hello knowledge");
+    assert!(upload.file_path.is_none());
+    assert!(!crate::knowledge::chunk_text(
+        &upload.extracted.extracted_text,
+        crate::knowledge::DEFAULT_CHUNK_CHARS,
+        crate::knowledge::DEFAULT_OVERLAP
+    )
+    .is_empty());
+
+    let path = std::env::temp_dir().join(format!("kotoba-knowledge-{}.txt", uuid::Uuid::new_v4()));
+    std::fs::write(&path, "mounted notes").unwrap();
+    let upload = extract_knowledge_upload(None, Some(13), Some(path.to_string_lossy().into_owned()), None)
+        .expect("existing file must be extracted");
+    assert_eq!(upload.extracted.extracted_text, "mounted notes");
+    assert!(upload.file_path.is_some());
+    assert_eq!(
+        upload.filename,
+        path.file_name().unwrap().to_string_lossy().to_string()
+    );
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn mount_validation_rejects_missing_paths_and_files() {
+    let directory = std::env::temp_dir().join(format!("kotoba-mount-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    assert!(validate_mount_folder(&directory.to_string_lossy()).is_ok());
+
+    let file = directory.join("notes.txt");
+    std::fs::write(&file, "x").unwrap();
+    let error = validate_mount_folder(&file.to_string_lossy()).unwrap_err();
+    assert!(error.contains("not a folder"), "{error}");
+
+    let missing = directory.join("does-not-exist");
+    let error = validate_mount_folder(&missing.to_string_lossy()).unwrap_err();
+    assert!(error.contains("not found"), "{error}");
+    assert!(validate_mount_folder("   ").is_err());
+
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[tauri::command]
+pub async fn cancel_chat_stream(state: State<'_, AppState>, conversation_id: String) -> Result<(), String> {
+    state.cancel_stream(&conversation_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn search_workspace(state: State<'_, AppState>, query: String) -> Result<Vec<SearchHit>, String> {
+    state.db.search_messages(&query).map_err(|e| e.to_string())
+}
+// ---------------------------------------------------------------------------
+// M2: Artifacts CRUD + versions + comments + export + doc://stream
+// ---------------------------------------------------------------------------
+use crate::office::{ExportResult, export_artifact_to_file};
+use crate::storage::{ArtifactComment, ArtifactVersion};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocOutlineSection {
+    pub id: String,
+    pub heading: String,
+    #[serde(default)]
+    pub placeholder: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DocStreamEvent {
+    OutlineReady { artifact_id: String, sections: Vec<DocOutlineSection> },
+    SectionStart { artifact_id: String, section_id: String, heading: String },
+    SectionDelta { artifact_id: String, section_id: String, delta: String },
+    Done { artifact_id: String },
+    Error { artifact_id: String, error: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateArtifactInput {
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub content_json: Option<String>,
+}
+
+#[tauri::command]
+pub async fn create_artifact(state: State<'_, AppState>, input: CreateArtifactInput) -> Result<Artifact, String> {
+    state.db.create_artifact(input.conversation_id, input.project_id, &input.kind, &input.title, input.content_json.as_deref().unwrap_or("{}")).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_artifact(state: State<'_, AppState>, id: String) -> Result<Artifact, String> {
+    state.db.get_artifact(&id).map_err(|e| e.to_string())?.ok_or_else(|| format!("artifact not found: {id}"))
+}
+
+#[tauri::command]
+pub async fn update_artifact(state: State<'_, AppState>, id: String, title: Option<String>, content_json: Option<String>, save_version: bool) -> Result<Artifact, String> {
+    state.db.update_artifact(&id, title, content_json, save_version).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn duplicate_artifact(state: State<'_, AppState>, id: String) -> Result<Artifact, String> {
+    state.db.duplicate_artifact(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_artifact(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_artifact(&id).map_err(|e| e.to_string())
+}
+#[tauri::command]
+pub async fn list_artifact_versions(state: State<'_, AppState>, artifact_id: String) -> Result<Vec<ArtifactVersion>, String> {
+    state.db.list_artifact_versions(&artifact_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn restore_artifact_version(state: State<'_, AppState>, artifact_id: String, version_id: String) -> Result<Artifact, String> {
+    state.db.restore_artifact_version(&artifact_id, &version_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_artifact_comments(state: State<'_, AppState>, artifact_id: String) -> Result<Vec<ArtifactComment>, String> {
+    state.db.list_artifact_comments(&artifact_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn add_artifact_comment(state: State<'_, AppState>, artifact_id: String, anchor_text: String, body: String, author: Option<String>) -> Result<ArtifactComment, String> {
+    state.db.add_artifact_comment(&artifact_id, &anchor_text, &body, author.as_deref().unwrap_or("You")).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn resolve_artifact_comment(state: State<'_, AppState>, comment_id: String, resolved: bool) -> Result<ArtifactComment, String> {
+    state.db.resolve_artifact_comment(&comment_id, resolved).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_artifact_comment(state: State<'_, AppState>, comment_id: String) -> Result<(), String> {
+    state.db.delete_artifact_comment(&comment_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn export_artifact(state: State<'_, AppState>, artifact_id: String, format: String, output_path: Option<String>) -> Result<ExportResult, String> {
+    let artifact = state.db.get_artifact(&artifact_id).map_err(|e| e.to_string())?.ok_or_else(|| format!("artifact not found: {artifact_id}"))?;
+    let fmt = format.trim().to_lowercase();
+    match fmt.as_str() {
+        "docx" | "md" | "pdf" | "pptx" | "xlsx" | "csv" | "svg" | "html" => {}
+        other => return Err(format!("unsupported export format: {other} (expected 'docx' | 'md' | 'pdf' | 'pptx' | 'xlsx' | 'csv' | 'svg' | 'html')")),
+    }
+    // M3: format dispatch selects the native engine (pptx/xlsx/csv/svg/html in office).
+    export_artifact_to_file(&artifact.title, &artifact.content_json, &format, output_path)
+}
+
+// ---------------------------------------------------------------------------
+// Open-in-OS-default-app plumbing (native Word / Excel / PowerPoint)
+// ---------------------------------------------------------------------------
+
+/// Launch an existing file with the OS default application (Word /
+/// Excel / PowerPoint on Windows, the registered handler on
+/// macOS/Linux). The child is spawned detached so the frontend is not
+/// blocked while the external app runs.
+fn open_file_in_os_default(path: &str) -> Result<(), String> {
+    if !std::path::Path::new(path).exists() {
+        return Err(format!("file not found: {path}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", path])
+            .creation_flags(0x08000000)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn open_path_in_default_app(path: String) -> Result<(), String> {
+    open_file_in_os_default(&path)
+}
+
+/// Export an artifact and immediately open the produced file with the OS
+/// default application (native "Open in Word / Excel / PowerPoint").
+#[tauri::command]
+pub async fn export_and_open_artifact(
+    state: State<'_, AppState>,
+    id: String,
+    format: String,
+) -> Result<ExportResult, String> {
+    let artifact = state
+        .db
+        .get_artifact(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("artifact not found: {id}"))?;
+    let fmt = format.trim().to_lowercase();
+    match fmt.as_str() {
+        "docx" | "md" | "pptx" | "xlsx" | "csv" | "svg" | "html" => {}
+        other => {
+            return Err(format!(
+                "unsupported export format: {other} (expected 'docx' | 'md' | 'pptx' | 'xlsx' | 'csv' | 'svg' | 'html')"
+            ))
+        }
+    }
+    // NOTE: `export_artifact_to_file` takes (title, content_json, format,
+    // output_path) -- it does not take the artifact `kind`; this matches
+    // the existing `export_artifact` command's call site above.
+    let result = export_artifact_to_file(&artifact.title, &artifact.content_json, &format, None)?;
+    open_file_in_os_default(&result.path)?;
+    Ok(result)
+}
+const DOC_OUTLINE: [(&str, &str); 4] = [
+    ("abstract", "Abstract"),
+    ("introduction", "Introduction"),
+    ("key-findings", "Key Findings"),
+    ("conclusion", "Conclusion"),
+];
+
+fn mock_section_bodies(prompt: &str) -> [String; DOC_OUTLINE.len()] {
+    let topic = if prompt.trim().is_empty() {
+        "sleep and study performance"
+    } else {
+        prompt.trim()
+    };
+    [
+        format!("This report examines {topic} with an emphasis on evidence-based practice. We synthesize twelve studies and find that consistent routines outperform intensive cramming on retention tests."),
+        format!("Understanding {topic} begins with a clear statement of the problem. Students often underestimate the role of regularity in outcomes, yet the literature consistently shows that small, steady habits compound over a semester."),
+        "First, regularity predicts performance more strongly than total effort. Second, spaced retrieval practice beats massed rereading. Third, environmental cues and short feedback loops sustain adherence without extra willpower.".to_string(),
+        "Practical application follows directly from these findings: anchor a daily routine, test retrieval in short bursts, and review weekly. Future work should track these habits across a full term to estimate long-run effects.".to_string(),
+    ]
+}
+
+struct DocDraft {
+    bodies: [String; DOC_OUTLINE.len()],
+    active: usize,
+    possible_heading: Option<String>,
+}
+
+impl Default for DocDraft {
+    fn default() -> Self {
+        Self {
+            bodies: Default::default(),
+            active: 0,
+            possible_heading: Some(String::new()),
+        }
+    }
+}
+
+impl DocDraft {
+    fn push(&mut self, delta: &str, mut emit: impl FnMut(usize, bool, &str)) {
+        for part in delta.split_inclusive('\n') {
+            let line_ended = part.ends_with('\n');
+            if let Some(candidate) = self.possible_heading.take() {
+                if !candidate.is_empty() || part.starts_with('#') {
+                    let mut candidate = candidate;
+                    candidate.push_str(part);
+                    if !line_ended {
+                        self.possible_heading = Some(candidate);
+                        continue;
+                    }
+                    let heading = candidate
+                        .trim_start_matches('#')
+                        .trim()
+                        .trim_end_matches(':');
+                    if let Some(index) = DOC_OUTLINE
+                        .iter()
+                        .position(|(_, title)| heading.eq_ignore_ascii_case(title))
+                    {
+                        self.active = index;
+                    } else {
+                        self.append(&candidate, &mut emit);
+                    }
+                } else {
+                    self.append(part, &mut emit);
+                }
+            } else {
+                self.append(part, &mut emit);
+            }
+            self.possible_heading = line_ended.then(String::new);
+        }
+    }
+
+    fn append(&mut self, text: &str, emit: &mut impl FnMut(usize, bool, &str)) {
+        let body = &mut self.bodies[self.active];
+        let first = body.is_empty();
+        let text = if first { text.trim_start() } else { text };
+        if !text.is_empty() {
+            body.push_str(text);
+            emit(self.active, first, text);
+        }
+    }
+}
+
+fn escape_doc_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+#[test]
+fn doc_draft_streams_text_under_headings_split_across_deltas() {
+    let mut draft = DocDraft::default();
+    let mut deltas = Vec::new();
+    draft.push("## Abs", |_, _, _| {
+        panic!("partial heading emitted as text")
+    });
+    draft.push("tract\nFirst", |section, first, text| {
+        deltas.push((section, first, text.to_string()))
+    });
+    assert_eq!(deltas, [(0, true, "First".to_string())]);
+    draft.push(
+        " sentence.\n\n## Introduction\nSecond sentence.",
+        |section, first, text| {
+            deltas.push((section, first, text.to_string()));
+        },
+    );
+    assert_eq!(
+        deltas.last().unwrap(),
+        &(1, true, "Second sentence.".to_string())
+    );
+    assert_eq!(draft.bodies[0].trim(), "First sentence.");
+    assert_eq!(draft.bodies[1], "Second sentence.");
+}
+
+async fn stream_provider_doc_draft(
+    llm: Box<dyn LlmProvider>,
+    model_id: String,
+    artifact_id: &str,
+    prompt: &str,
+    mut emit: impl FnMut(usize, bool, &str),
+) -> Result<[String; DOC_OUTLINE.len()], String> {
+    let headings = DOC_OUTLINE
+        .map(|(_, heading)| format!("## {heading}"))
+        .join("\n");
+    let req = UnifiedChatRequest {
+        messages: vec![UnifiedMessage::text("user", prompt)],
+        model_id,
+        effort: None,
+        system_prompt: Some(format!(
+            "Write a concise APA-style research report in plain text. Use these exact headings, in order, each on a separate line. Put the report text directly under each heading and omit any preamble.\n{headings}"
+        )),
+        session_id: Some(artifact_id.to_string()),
+        tools: Vec::new(),
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let mut draft = DocDraft::default();
+    let (result, failed) = tokio::join!(
+        llm.stream_chat(req, tx, tokio_util::sync::CancellationToken::new()),
+        async {
+            let mut failed = None;
+            while let Some(event) = rx.recv().await {
+                match event {
+                    providers::StreamEvent::TextDelta { delta, .. } => {
+                        draft.push(&delta, &mut emit)
+                    }
+                    providers::StreamEvent::Error { error, .. } => failed = Some(error),
+                    _ => {}
+                }
+            }
+            failed
+        },
+    );
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    result.map_err(|error| error.to_string())?;
+    if draft
+        .possible_heading
+        .as_ref()
+        .is_some_and(|line| !line.is_empty())
+    {
+        draft.push("\n", &mut emit);
+    }
+    if draft.bodies.iter().all(|body| body.trim().is_empty()) {
+        return Err("The provider returned an empty document draft.".to_string());
+    }
+    Ok(draft.bodies)
+}
+
+#[tauri::command]
+pub async fn stream_doc_draft(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    artifact_id: String,
+    prompt: String,
+) -> Result<(), String> {
+    use tauri::Emitter;
+    let db = state.db.clone();
+    let artifact = db.get_artifact(&artifact_id).map_err(|e| e.to_string())?;
+    let Some(artifact) = artifact else {
+        let err_ev = DocStreamEvent::Error {
+            artifact_id: artifact_id.clone(),
+            error: format!("artifact not found: {artifact_id}"),
+        };
+        let _ = app.emit("doc://stream", &err_ev);
+        return Err(format!("artifact not found: {artifact_id}"));
+    };
+    let real_provider = (|| {
+        let models = db.list_models().map_err(|error| error.to_string())?;
+        let providers_list = db.list_providers().map_err(|error| error.to_string())?;
+        let selected = models
+            .into_iter()
+            .filter(|model| model.enabled)
+            .find_map(|model| {
+                let provider = providers_list.iter().find(|provider| {
+                    provider.id == model.provider_id
+                        && provider.enabled
+                        && provider.kind != providers::KIND_MOCK_STUDIO
+                })?;
+                Some((provider, model.model_id))
+            });
+        selected
+            .map(|(provider, model_id)| {
+                let api_key = state.load_api_key(&provider.id);
+                providers::build_provider(provider, api_key)
+                    .map(|llm| (llm, model_id))
+                    .map_err(|error| error.to_string())
+            })
+            .transpose()
+    })();
+
+    tokio::spawn(async move {
+        let emit = |event: DocStreamEvent| {
+            let _ = app.emit("doc://stream", &event);
+        };
+        let sections = DOC_OUTLINE
+            .iter()
+            .map(|&(id, heading)| DocOutlineSection {
+                id: id.to_string(),
+                heading: heading.to_string(),
+                placeholder: String::new(),
+            })
+            .collect();
+        emit(DocStreamEvent::OutlineReady {
+            artifact_id: artifact_id.clone(),
+            sections,
+        });
+        let emit_delta = |index: usize, first: bool, delta: &str| {
+            let (id, heading) = DOC_OUTLINE[index];
+            if first {
+                emit(DocStreamEvent::SectionStart {
+                    artifact_id: artifact_id.clone(),
+                    section_id: id.to_string(),
+                    heading: heading.to_string(),
+                });
+            }
+            emit(DocStreamEvent::SectionDelta {
+                artifact_id: artifact_id.clone(),
+                section_id: id.to_string(),
+                delta: delta.to_string(),
+            });
+        };
+        let bodies = match real_provider {
+            Ok(Some((llm, model_id))) => {
+                stream_provider_doc_draft(llm, model_id, &artifact_id, &prompt, emit_delta).await
+            }
+            Ok(None) => {
+                let bodies = mock_section_bodies(&prompt);
+                for (index, body) in bodies.iter().enumerate() {
+                    for (chunk_index, chunk) in body.split_inclusive(' ').enumerate() {
+                        emit_delta(index, chunk_index == 0, chunk);
+                        tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+                    }
+                }
+                Ok(bodies)
+            }
+            Err(error) => Err(error),
+        };
+        let bodies = match bodies {
+            Ok(bodies) => bodies,
+            Err(error) => {
+                emit(DocStreamEvent::Error {
+                    artifact_id: artifact_id.clone(),
+                    error,
+                });
+                return;
+            }
+        };
+        let mut final_html = format!("<h1>{}</h1>", escape_doc_html(&artifact.title));
+        for ((_, heading), body) in DOC_OUTLINE.iter().zip(bodies) {
+            final_html.push_str(&format!("<h2>{heading}</h2>"));
+            for paragraph in body.trim().split("\n\n") {
+                final_html.push_str(&format!("<p>{}</p>", escape_doc_html(paragraph.trim())));
+            }
+        }
+        let content_json = serde_json::json!({ "format": "html", "html": final_html }).to_string();
+        match db.update_artifact(&artifact_id, None, Some(content_json), true) {
+            Ok(_) => emit(DocStreamEvent::Done {
+                artifact_id: artifact_id.clone(),
+            }),
+            Err(error) => emit(DocStreamEvent::Error {
+                artifact_id: artifact_id.clone(),
+                error: error.to_string(),
+            }),
+        }
+    });
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// M4: Watchable in-app live browser + reader fetch
+// ---------------------------------------------------------------------------
+use crate::browser;
+use tauri::Manager;
+
+/// Open (or navigate) the child browser WebView at the given pane bounds
+/// `(x, y, width, height)` in logical (CSS) pixels. Returns the normalized
+/// URL.
+#[tauri::command]
+pub async fn browser_open(app: tauri::AppHandle, url: String, x: f64, y: f64, width: f64, height: f64) -> Result<String, String> {
+    browser::open_or_navigate(&app, &url, x, y, width, height)
+}
+
+/// Sync the child WebView bounds to the React right-pane viewport.
+#[tauri::command]
+pub async fn browser_set_bounds(app: tauri::AppHandle, x: f64, y: f64, width: f64, height: f64) -> Result<(), String> {
+    browser::set_bounds(&app, x, y, width, height)
+}
+
+/// Navigate the existing browser WebView without touching its bounds.
+/// Creates the WebView (with default geometry, corrected by the next
+/// `browser_set_bounds` from the pane `ResizeObserver`) when not yet open.
+#[tauri::command]
+pub async fn browser_navigate(app: tauri::AppHandle, url: String) -> Result<String, String> {
+    if app.get_webview(browser::AGENT_BROWSER_LABEL).is_some() {
+        browser::navigate(&app, &url)
+    } else {
+        let (x, y, width, height) = browser::DEFAULT_BROWSER_BOUNDS;
+        browser::open_or_navigate(&app, &url, x, y, width, height)
+    }
+}
+
+/// Evaluate JavaScript inside the browser WebView.
+#[tauri::command]
+pub async fn browser_eval(app: tauri::AppHandle, script: String) -> Result<(), String> {
+    browser::eval_script(&app, &script)
+}
+
+/// Hide the native child WebView (so React modals are not covered).
+#[tauri::command]
+pub async fn browser_hide(app: tauri::AppHandle) -> Result<(), String> {
+    browser::hide_browser(&app)
+}
+
+/// Close (destroy) the native child WebView.
+#[tauri::command]
+pub async fn browser_close(app: tauri::AppHandle) -> Result<(), String> {
+    browser::close_browser(&app)
+}
+
+/// Reader fetch: extract title, excerpt, and top links from a page.
+#[tauri::command]
+pub async fn browser_fetch_markdown(url: String) -> Result<browser::PageSnapshot, String> {
+    browser::fetch_page_markdown(&url).await
+}
+
+// ---------------------------------------------------------------------------
+// M5/M6: editable memories, MCP plugin hub, scheduled tasks, STT
+// ---------------------------------------------------------------------------
+use crate::mcp::{probe_mcp_command, McpHealth};
+
+#[tauri::command]
+pub async fn list_memories(state: State<'_, AppState>) -> Result<Vec<MemoryItem>, String> {
+    state.db.list_memories().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn add_memory(state: State<'_, AppState>, content: String, category: Option<String>) -> Result<MemoryItem, String> {
+    state.db.add_memory(&content, category.as_deref().unwrap_or("general")).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn update_memory(state: State<'_, AppState>, id: String, content: String, category: Option<String>) -> Result<MemoryItem, String> {
+    state.db.update_memory(&id, &content, category.as_deref().unwrap_or("general")).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_memory(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_memory(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_mcp_servers(state: State<'_, AppState>) -> Result<Vec<McpServer>, String> {
+    state.db.list_mcp_servers().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn upsert_mcp_server(state: State<'_, AppState>, input: UpsertMcpServerInput) -> Result<McpServer, String> {
+    let server = state.db.upsert_mcp_server(input).map_err(|e| e.to_string())?;
+    crate::mcp::invalidate_mcp_tool_cache();
+    Ok(server)
+}
+
+#[tauri::command]
+pub async fn set_mcp_server_enabled(state: State<'_, AppState>, id: String, enabled: bool) -> Result<McpServer, String> {
+    let server = state.db.set_mcp_server_enabled(&id, enabled).map_err(|e| e.to_string())?;
+    crate::mcp::invalidate_mcp_tool_cache();
+    Ok(server)
+}
+
+#[tauri::command]
+pub async fn delete_mcp_server(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_mcp_server(&id).map_err(|e| e.to_string())?;
+    crate::mcp::invalidate_mcp_tool_cache();
+    Ok(())
+}
+
+/// Probe a stored MCP server (by `server_id`) or a candidate command
+/// string (by `command`). `command` wins when both are provided, which
+/// lets the UI probe a form value before it is saved.
+#[tauri::command]
+pub async fn probe_mcp_server(state: State<'_, AppState>, server_id: Option<String>, command: Option<String>) -> Result<McpHealth, String> {
+    if let Some(cmd) = command.filter(|c| !c.trim().is_empty()) {
+        return Ok(probe_mcp_command(&cmd));
+    }
+    if let Some(id) = server_id.filter(|s| !s.trim().is_empty()) {
+        let servers = state.db.list_mcp_servers().map_err(|e| e.to_string())?;
+        let found = servers.iter().find(|s| s.id == id).ok_or_else(|| format!("mcp server not found: {id}"))?;
+        return Ok(probe_mcp_command(&found.command));
+    }
+    Ok(McpHealth { available: false, message: "No MCP server id or command provided to probe.".to_string() })
+}
+
+#[tauri::command]
+pub async fn list_scheduled_tasks(state: State<'_, AppState>) -> Result<Vec<ScheduledTask>, String> {
+    state.db.list_scheduled_tasks().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn create_scheduled_task(state: State<'_, AppState>, input: CreateScheduledTaskInput) -> Result<ScheduledTask, String> {
+    state.db.create_scheduled_task(input).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_scheduled_task_enabled(state: State<'_, AppState>, id: String, enabled: bool) -> Result<ScheduledTask, String> {
+    state.db.set_scheduled_task_enabled(&id, enabled).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_scheduled_task(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_scheduled_task(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn run_scheduled_task_now(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<Conversation, String> {
+    let (conversation, prompt) = crate::scheduler::run_task_now_with_prompt(&state.db, &id)?;
+    // Run the real headless agent turn in the background (mirrors the
+    // background ticker's behaviour for due tasks). The conversation
+    // already contains the seeded prompt; `run_chat_turn_headless`
+    // is idempotent and will not duplicate it.
+    let state_clone = state.inner().clone();
+    let conv_id = conversation.id.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = run_chat_turn_headless(app, state_clone, conv_id, prompt).await {
+            tracing::warn!(target: "kotoba::scheduler", error = %err, "headless scheduled task run failed");
+        }
+    });
+    Ok(conversation)
+}
+
+fn qa_mode_enabled() -> bool {
+    std::env::var("APP_QA_MODE").map(|v| v == "1").unwrap_or(false)
+}
+
+fn transcription_base_url(provider: &crate::storage::Provider) -> Option<String> {
+    match provider.kind.as_str() {
+        providers::KIND_OPENROUTER => Some(provider.base_url.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string())),
+        providers::KIND_OPENCODE_GO => Some(provider.base_url.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "https://opencode.ai/go/v1".to_string())),
+        providers::KIND_MISTRAL => Some(provider.base_url.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "https://api.mistral.ai/v1".to_string())),
+        providers::KIND_COMMAND_CODE => Some(provider.base_url.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "https://api.commandcode.ai/v1".to_string())),
+        providers::KIND_OLLAMA => {
+            let base = provider.base_url.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string());
+            Some(if base.trim_end_matches('/').ends_with("/v1") { base.trim_end_matches('/').to_string() } else { format!("{}/v1", base.trim_end_matches('/')) })
+        }
+        providers::KIND_STRATA => Some(provider.base_url.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "http://127.0.0.1:8000/v1".to_string())),
+        providers::KIND_CUSTOM_OPENAI => Some(provider.base_url.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "https://api.openai.com/v1".to_string())),
+        _ => None,
+    }
+}
+
+fn mime_to_extension(mime_type: &str) -> &'static str {
+    let m = mime_type.to_lowercase();
+    if m.contains("webm") { "webm" }
+    else if m.contains("mpeg") || m.contains("mp3") { "mp3" }
+    else if m.contains("wav") { "wav" }
+    else if m.contains("ogg") { "ogg" }
+    else if m.contains("mp4") { "mp4" }
+    else if m.contains("flac") { "flac" }
+    else { "bin" }
+}
+
+/// Voice-dictation transcription.
+///
+/// QA mode (`APP_QA_MODE=1`) returns a deterministic transcript so
+/// dictation can be tested end-to-end with no microphone or API key.
+/// Outside QA, the first OpenAI-compatible provider with an API key
+/// receives a multipart/`whisper-1` request; when none is configured
+/// a friendly setup hint is returned instead of an error so the UI can
+/// display it inline.
+#[tauri::command]
+pub async fn transcribe_audio(state: State<'_, AppState>, audio_base64: String, mime_type: String) -> Result<String, String> {
+    use base64::Engine;
+    if qa_mode_enabled() || state.secrets.is_qa_mode() {
+        return Ok("Draft a 3-slide summary comparing sleep duration and memory recall.".to_string());
+    }
+    let trimmed = audio_base64.trim();
+    if trimmed.is_empty() {
+        return Err("no audio provided to transcribe".to_string());
+    }
+    // Accept raw base64 or a data: URL prefix.
+    let payload = trimmed.split_once(',').map(|(_, rest)| rest).filter(|_| trimmed.starts_with("data:")).unwrap_or(trimmed);
+    let audio_bytes = base64::engine::general_purpose::STANDARD.decode(payload).map_err(|e| format!("invalid audio data: {e}"))?;
+    if audio_bytes.is_empty() {
+        return Err("no audio provided to transcribe".to_string());
+    }
+    // Find the first enabled OpenAI-compatible provider with an API key.
+    let providers_list = state.db.list_providers().map_err(|e| e.to_string())?;
+    let mut chosen: Option<(String, String)> = None; // (base_url, api_key)
+    for provider in providers_list.iter().filter(|p| p.enabled) {
+        if let Some(base) = transcription_base_url(provider) {
+            if let Some(key) = state.load_api_key(&provider.id) {
+                if !key.trim().is_empty() {
+                    chosen = Some((base.trim_end_matches('/').to_string(), key));
+                    break;
+                }
+            }
+        }
+    }
+    let Some((base_url, api_key)) = chosen else {
+        return Ok("Cloud speech-to-text isn't configured yet. Add an OpenAI-compatible provider with an API key in Settings (OpenAI, OpenRouter, Groq, etc.) to enable cloud transcription, or use your browser's built-in speech recognition (mic in the composer) for quick dictation.".to_string());
+    };
+    let ext = mime_to_extension(&mime_type);
+    let filename = format!("audio.{ext}");
+    let boundary = format!("KotobaBoundary{}", uuid::Uuid::new_v4().as_simple());
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime_type}\r\n\r\n").as_bytes());
+    body.extend_from_slice(&audio_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--{boundary}--\r\n").as_bytes());
+    let url = format!("{base_url}/audio/transcriptions");
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
+    let resp = client.post(&url).header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}")).header(reqwest::header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}")).body(body).send().await.map_err(|e| format!("transcription request failed: {e}"))?;
+    let status = resp.status();
+    let json = resp.json::<serde_json::Value>().await.map_err(|e| format!("transcription response was not JSON: {e}"))?;
+    if !status.is_success() {
+        let detail = json.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()).map(|s| s.to_string()).unwrap_or_else(|| json.to_string());
+        return Err(format!("transcription failed (HTTP {}): {detail}", status.as_u16()));
+    }
+    let text = json.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return Ok("No speech was detected in the audio. Try speaking more clearly, or use your browser's speech recognition instead.".to_string());
+    }
+    Ok(text)
+}
+
+
+// ---------------------------------------------------------------------------
+// #1 Files/Vision + #2 Project RAG/Folder Mount + #13 Vision Browser + #7 Usage
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserCaptureResult {
+    pub capture_id: String,
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn opt_string(value: Option<String>) -> Option<String> {
+    value.filter(|s| !s.trim().is_empty())
+}
+
+fn decode_upload_base64(payload: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let trimmed = payload.trim();
+    let payload = trimmed
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(',').map(|(_, data)| data))
+        .unwrap_or(trimmed);
+    base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|e| format!("invalid file data: {e}"))
+}
+
+fn extension_from_filename(filename: &str) -> String {
+    filename
+        .rsplit('.')
+        .next()
+        .filter(|ext| ext.len() <= 10 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(|ext| ext.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn extension_from_mime(mime_type: &str) -> &'static str {
+    let m = mime_type.to_lowercase();
+    if m.contains("pdf") {
+        "pdf"
+    } else if m.contains("docx") || m.contains("word") {
+        "docx"
+    } else if m.contains("xlsx") || m.contains("spreadsheet") {
+        "xlsx"
+    } else if m.contains("pptx") || m.contains("presentation") {
+        "pptx"
+    } else if m.contains("csv") {
+        "csv"
+    } else if m.contains("markdown") {
+        "md"
+    } else if m.contains("png") {
+        "png"
+    } else if m.contains("jpeg") || m.contains("jpg") {
+        "jpg"
+    } else if m.contains("webp") {
+        "webp"
+    } else if m.contains("json") {
+        "json"
+    } else if m.contains("html") {
+        "html"
+    } else if m.contains("text/plain") || m.contains("text/") {
+        "txt"
+    } else {
+        "bin"
+    }
+}
+
+fn temp_upload_path(filename: &str, mime_type: &str) -> std::path::PathBuf {
+    let mut ext = extension_from_filename(filename);
+    if ext.is_empty() {
+        ext = extension_from_mime(mime_type).to_string();
+    }
+    if ext.is_empty() {
+        ext = "bin".to_string();
+    }
+    std::env::temp_dir().join(format!("kotoba-upload-{}-file.{}", uuid::Uuid::new_v4(), ext))
+}
+
+fn extract_upload_bytes(
+    bytes: Vec<u8>,
+    filename: &str,
+    mime_type: &str,
+) -> Result<crate::knowledge::ExtractedFile, String> {
+    let temp = temp_upload_path(filename, mime_type);
+    std::fs::write(&temp, &bytes).map_err(|e| format!("failed to stage upload: {e}"))?;
+    let result = crate::knowledge::extract_file_from_path(&temp);
+    let _ = std::fs::remove_file(&temp);
+    result
+}
+
+#[tauri::command]
+pub async fn attach_file(
+    state: State<'_, AppState>,
+    conversation_id: Option<String>,
+    project_id: Option<String>,
+    path: String,
+) -> Result<AttachmentRecord, String> {
+    let path_str = path.trim().to_string();
+    if path_str.is_empty() {
+        return Err("path must not be empty".into());
+    }
+    let extracted = crate::knowledge::extract_file_from_path(std::path::Path::new(&path_str))?;
+    state
+        .db
+        .add_attachment(
+            opt_string(conversation_id),
+            opt_string(project_id),
+            &extracted.filename,
+            &extracted.mime_type,
+            Some(path_str),
+            &extracted.extracted_text,
+            extracted.image_base64.clone(),
+            extracted.byte_size as i64,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn attach_file_bytes(
+    state: State<'_, AppState>,
+    conversation_id: Option<String>,
+    project_id: Option<String>,
+    filename: Option<String>,
+    mime_type: Option<String>,
+    base64_data: Option<String>,
+    path: Option<String>,
+) -> Result<AttachmentRecord, String> {
+    let filename = opt_string(filename).unwrap_or_else(|| "upload".to_string());
+    let mime_type = opt_string(mime_type).unwrap_or_else(|| "application/octet-stream".to_string());
+    let base64_payload = opt_string(base64_data);
+    let local_path = opt_string(path);
+    // Prefer the HTML file-input path when base64 bytes are present; fall
+    // back to a local drag-drop path so both work seamlessly.
+    if let Some(payload) = base64_payload {
+        let bytes = decode_upload_base64(&payload)?;
+        if bytes.is_empty() {
+            return Err("no file data provided".into());
+        }
+        let extracted = extract_upload_bytes(bytes, &filename, &mime_type)?;
+        return state
+            .db
+            .add_attachment(
+                opt_string(conversation_id),
+                opt_string(project_id),
+                &extracted.filename,
+                &extracted.mime_type,
+                None,
+                &extracted.extracted_text,
+                extracted.image_base64.clone(),
+                extracted.byte_size as i64,
+            )
+            .map_err(|e| e.to_string());
+    }
+    if let Some(local) = local_path {
+        let extracted = crate::knowledge::extract_file_from_path(std::path::Path::new(&local))?;
+        // Prefer caller-provided filename/mime when they are more specific.
+        let stored_filename = if filename == "upload" {
+            extracted.filename.clone()
+        } else {
+            filename
+        };
+        let stored_mime = if mime_type == "application/octet-stream" {
+            extracted.mime_type.clone()
+        } else {
+            mime_type
+        };
+        return state
+            .db
+            .add_attachment(
+                opt_string(conversation_id),
+                opt_string(project_id),
+                &stored_filename,
+                &stored_mime,
+                Some(local),
+                &extracted.extracted_text,
+                extracted.image_base64.clone(),
+                extracted.byte_size as i64,
+            )
+            .map_err(|e| e.to_string());
+    }
+    Err("provide path or base64_data to attach".into())
+}
+
+#[tauri::command]
+pub async fn list_attachments(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<Vec<AttachmentRecord>, String> {
+    state
+        .db
+        .list_attachments_for_conversation(&conversation_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_attachment(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_attachment(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn mount_project_folder(
+    state: State<'_, AppState>,
+    project_id: String,
+    path: String,
+) -> Result<Project, String> {
+    let trimmed = path.trim().to_string();
+    // Validate before persisting: storing a bad path left the project mounted
+    // at nothing and silently indexed zero files.
+    validate_mount_folder(&trimmed)?;
+    let project = state
+        .db
+        .update_project_path(&project_id, Some(trimmed.clone()))
+        .map_err(|e| e.to_string())?;
+    let folder = std::path::Path::new(&trimmed);
+    if let Ok(files) = crate::knowledge::scan_folder_files(folder, 200) {
+        for file in files.iter().take(50) {
+            if let Ok(extracted) = crate::knowledge::extract_file_from_path(file) {
+                let fname = file
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| extracted.filename.clone());
+                let chunks = crate::knowledge::chunk_text(
+                    &extracted.extracted_text,
+                    crate::knowledge::DEFAULT_CHUNK_CHARS,
+                    crate::knowledge::DEFAULT_OVERLAP,
+                );
+                let _ = state.db.add_knowledge_file_with_chunks(
+                    &project_id,
+                    &fname,
+                    Some(file.to_string_lossy().into_owned()),
+                    &extracted.extracted_text,
+                    &chunks,
+                );
+                // Hybrid Vector RAG: embed each inserted chunk.
+                store_chunk_embeddings(&state.db, &project_id, &chunks);
+            }
+        }
+    }
+    Ok(project)
+}
+
+/// Reject mounts that point at a missing path or at a plain file.
+fn validate_mount_folder(path: &str) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("path must not be empty".into());
+    }
+    let folder = std::path::Path::new(trimmed);
+    if !folder.exists() {
+        return Err(format!("folder not found: {trimmed}"));
+    }
+    if !folder.is_dir() {
+        return Err(format!("not a folder (it is a file): {trimmed}"));
+    }
+    Ok(())
+}
+
+/// One project-knowledge upload resolved to extracted text plus provenance.
+struct KnowledgeUpload {
+    filename: String,
+    file_path: Option<String>,
+    extracted: crate::knowledge::ExtractedFile,
+}
+
+/// Resolve the bytes behind a project-knowledge upload.
+///
+/// Base64 payloads (browser file inputs) are staged to a temp file with the
+/// real extension and extracted through the normal file path; path uploads
+/// must exist on disk. Either way a missing or empty upload is an error — the
+/// old fallback inserted a knowledge file with zero chunks, so the UI showed a
+/// successful import that retrieval could never match.
+fn extract_knowledge_upload(
+    file_name: Option<String>,
+    file_size: Option<u64>,
+    path: Option<String>,
+    base64_data: Option<String>,
+) -> Result<KnowledgeUpload, String> {
+    if file_size == Some(0) {
+        return Err("File not found or empty upload: the file has 0 bytes".into());
+    }
+    let requested_name = opt_string(file_name);
+    let local_path = opt_string(path);
+    let base64_payload = opt_string(base64_data);
+    let fallback_name = requested_name.clone().or_else(|| {
+        local_path.as_ref().and_then(|p| {
+            std::path::Path::new(p)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+        })
+    });
+    if let Some(payload) = base64_payload {
+        let bytes = decode_upload_base64(&payload)?;
+        if bytes.is_empty() {
+            return Err("File not found or empty upload: no file data provided".into());
+        }
+        let name = fallback_name.unwrap_or_else(|| "upload".to_string());
+        let extracted = extract_upload_bytes(bytes, &name, "application/octet-stream")?;
+        let filename = requested_name.unwrap_or_else(|| extracted.filename.clone());
+        return Ok(KnowledgeUpload { filename, file_path: None, extracted });
+    }
+    let Some(local) = local_path else {
+        return Err("File not found or empty upload: provide a file path or file data".into());
+    };
+    let candidate = std::path::Path::new(&local);
+    if !candidate.is_file() {
+        return Err(format!(
+            "File not found or empty upload: {local} is not an existing file"
+        ));
+    }
+    let extracted = crate::knowledge::extract_file_from_path(candidate)?;
+    let filename = requested_name.unwrap_or_else(|| extracted.filename.clone());
+    Ok(KnowledgeUpload { filename, file_path: Some(local), extracted })
+}
+
+#[tauri::command]
+pub async fn add_project_knowledge_file(
+    state: State<'_, AppState>,
+    project_id: String,
+    file_name: Option<String>,
+    file_size: Option<u64>,
+    path: Option<String>,
+    base64_data: Option<String>,
+) -> Result<KnowledgeFileRecord, String> {
+    let upload = extract_knowledge_upload(file_name, file_size, path, base64_data)?;
+    let chunks = crate::knowledge::chunk_text(
+        &upload.extracted.extracted_text,
+        crate::knowledge::DEFAULT_CHUNK_CHARS,
+        crate::knowledge::DEFAULT_OVERLAP,
+    );
+    // Never index a file that yields no searchable chunks: it would look
+    // imported in the UI while being unfindable by Project Knowledge RAG.
+    if chunks.is_empty() {
+        return Err(format!(
+            "File not found or empty upload: '{}' has no extractable text to index (supported: txt, md, csv, tsv, json, xml, html, docx, xlsx, pptx, pdf)",
+            upload.filename
+        ));
+    }
+    let record = state
+        .db
+        .add_knowledge_file_with_chunks(
+            &project_id,
+            &upload.filename,
+            upload.file_path,
+            &upload.extracted.extracted_text,
+            &chunks,
+        )
+        .map_err(|e| e.to_string())?;
+    // Hybrid Vector RAG: compute embeddings for each inserted chunk.
+    store_chunk_embeddings(&state.db, &project_id, &chunks);
+    Ok(record)
+}
+
+#[tauri::command]
+pub async fn list_project_knowledge_files(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<KnowledgeFileRecord>, String> {
+    state
+        .db
+        .list_knowledge_files(&project_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_project_knowledge_file(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    state.db.delete_knowledge_file(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn browser_capture_screenshot(
+    app: tauri::AppHandle,
+) -> Result<BrowserCaptureResult, String> {
+    let (capture_id, path, width, height) = crate::browser::capture_screenshot(&app).await?;
+    Ok(BrowserCaptureResult { capture_id, path, width, height })
+}
+
+#[tauri::command]
+pub async fn get_conversation_usage(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<UsageSummary, String> {
+    state
+        .db
+        .get_conversation_usage(&conversation_id)
+        .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Workspace mount / skills / usage (Wave 1 integration)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn pick_local_folder() -> Result<Option<String>, String> {
+    crate::workspace_fs::pick_folder_native().await
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MuseAuthStatus {
+    pub available: bool,
+    pub path: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PdfDocumentPayload {
+    pub path: String,
+    pub name: String,
+    pub base64: String,
+    pub text_preview: String,
+    pub byte_len: usize,
+}
+
+#[tauri::command]
+pub async fn check_muse_code_auth() -> Result<MuseAuthStatus, String> {
+    let path = providers::muse_code::default_muse_auth_path();
+    let path_string = path.as_ref().map(|p| p.to_string_lossy().into_owned());
+    match providers::muse_code::read_local_muse_api_key() {
+        Ok(_) => Ok(MuseAuthStatus { available: true, path: path_string, reason: None }),
+        Err(e) => Ok(MuseAuthStatus { available: false, path: path_string, reason: Some(e.to_string()) }),
+    }
+}
+
+#[tauri::command]
+pub async fn pick_local_pdf() -> Result<Option<String>, String> {
+    #[cfg(target_os = "windows")]
+    let mut command = { let mut c = tokio::process::Command::new("powershell"); c.args(["-NoProfile", "-STA", "-Command", "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'PDF Files (*.pdf)|*.pdf'; if ($d.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Write($d.FileName) }"]); c };
+    #[cfg(target_os = "macos")]
+    let mut command = { let mut c = tokio::process::Command::new("osascript"); c.args(["-e", "POSIX path of (choose file of type {\"com.adobe.pdf\"})"]); c };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = { let mut c = tokio::process::Command::new("zenity"); c.args(["--file-selection", "--file-filter=*.pdf"]); c };
+    let output = command.output().await.map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        #[cfg(target_os = "macos")]
+        if String::from_utf8_lossy(&output.stderr).contains("-128") { return Ok(None); }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if output.status.code() == Some(1) { return Ok(None); }
+        return Err(format!("PDF picker failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let selected = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
+    let selected = selected.trim().to_string();
+    Ok(if selected.is_empty() { None } else { Some(selected) })
+}
+
+#[tauri::command]
+pub async fn read_local_pdf(path: String) -> Result<PdfDocumentPayload, String> {
+    use base64::Engine as _;
+    let path = path.trim().to_string();
+    if path.is_empty() { return Err("path must not be empty".into()); }
+    let file_path = std::path::Path::new(&path);
+    if !file_path.is_file() { return Err(format!("PDF file not found: {path}")); }
+    const MAX_PDF_BYTES: u64 = 30 * 1024 * 1024;
+    let metadata = std::fs::metadata(file_path).map_err(|e| e.to_string())?;
+    if metadata.len() > MAX_PDF_BYTES { return Err("PDF exceeds the 30 MiB limit".into()); }
+    let bytes = std::fs::read(file_path).map_err(|e| format!("Failed to read PDF: {e}"))?;
+    let byte_len = bytes.len();
+    let name = file_path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document.pdf".to_string());
+    let text_preview = crate::knowledge::extract_file_from_path(file_path).map(|e| e.extracted_text).unwrap_or_default();
+    Ok(PdfDocumentPayload { path, name, base64: base64::engine::general_purpose::STANDARD.encode(bytes), text_preview, byte_len })
+}
+
+#[tauri::command]
+pub async fn set_project_mount_mode(
+    state: State<'_, AppState>,
+    project_id: String,
+    mount_mode: String,
+) -> Result<Project, String> {
+    state
+        .db
+        .set_project_mount_mode(&project_id, &mount_mode)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_skills(state: State<'_, AppState>) -> Result<Vec<Skill>, String> {
+    state.db.list_skills().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn create_skill(
+    state: State<'_, AppState>,
+    name: String,
+    slug: String,
+    description: String,
+    instructions: String,
+) -> Result<Skill, String> {
+    state
+        .db
+        .create_skill(&name, &slug, &description, &instructions)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn update_skill(
+    state: State<'_, AppState>,
+    id: String,
+    name: Option<String>,
+    slug: Option<String>,
+    description: Option<String>,
+    instructions: Option<String>,
+    enabled: Option<bool>,
+) -> Result<Skill, String> {
+    state
+        .db
+        .update_skill(&id, name, slug, description, instructions, enabled)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_skill(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_skill(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_usage_summary(
+    state: State<'_, AppState>,
+    conversation_id: Option<String>,
+) -> Result<UsageSummary, String> {
+    match conversation_id {
+        Some(id) => state
+            .db
+            .get_conversation_usage_summary(&id)
+            .map_err(|e| e.to_string()),
+        None => state.db.get_global_usage_summary().map_err(|e| e.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Web search settings (Built-in Free Search + BYOK providers)
+//
+// Mirrors `src/lib/ipc.ts`: `getWebSearchConfig`, `setWebSearchProvider`
+// and `testWebSearch`. Provider selection lives in the `web_search_provider`
+// setting (default `auto`); BYOK keys live in the OS keyring under
+// `search:<provider>` (`search:tavily`, `search:brave`, `search:exa`,
+// `search:serper`). The router in `crate::web::search::search` falls back
+// to the keyless built-in tier whenever no configured BYOK key succeeds.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebSearchConfigured {
+    pub tavily: bool,
+    pub brave: bool,
+    pub exa: bool,
+    pub serper: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebSearchConfig {
+    pub provider: String,
+    pub configured: WebSearchConfigured,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebSearchTestResult {
+    pub ok: bool,
+    pub via: String,
+    pub count: usize,
+    pub sample: Option<String>,
+    pub error: Option<String>,
+}
+
+fn has_search_secret(state: &AppState, provider: &str) -> bool {
+    state
+        .secrets
+        .has_secret(&format!("search:{provider}"))
+        .unwrap_or(false)
+}
+
+/// Shared web cache handle: `web_cache.db` sitting right next to
+/// `kotoba.db` in the app data dir (`%LOCALAPPDATA%\kotoba\` on Windows,
+/// `~/.local/share/kotoba/` elsewhere, temp dir in QA mode). Cache open
+/// problems must never break search/fetch, so any failure degrades to a
+/// throwaway in-memory cache.
+pub(crate) fn open_web_cache() -> crate::web::WebCache {
+    let path = web_cache_path();
+    crate::web::WebCache::open(&path)
+        .or_else(|_| crate::web::WebCache::open_in_memory())
+        .expect("in-memory web cache")
+}
+
+fn web_cache_path() -> std::path::PathBuf {
+    if std::env::var("APP_QA_MODE").map(|v| v == "1").unwrap_or(false) {
+        if let Ok(p) = std::env::var("APP_QA_DB_PATH") {
+            if !p.trim().is_empty() {
+                if let Some(parent) = std::path::Path::new(&p).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        return parent.join("web_cache.db");
+                    }
+                }
+            }
+        }
+        return std::env::temp_dir().join("web-cache-qa.db");
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return std::path::PathBuf::from(local)
+                .join("kotoba")
+                .join("web_cache.db");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return std::path::PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("kotoba")
+                .join("web_cache.db");
+        }
+    }
+    std::env::temp_dir().join("web_cache.db")
+}
+
+/// Read the selected provider (`web_search_provider`, default `auto`) and
+/// the BYOK keys from the OS keyring. An explicit BYOK choice offers only
+/// that provider's key (the router still falls back to the keyless
+/// built-in tier); `auto` offers every configured key; `builtin` offers
+/// none. Keys are `search:tavily`, `search:brave`, `search:exa`,
+/// `search:serper`.
+pub(crate) fn load_search_keys(state: &AppState) -> (String, SearchKeys) {
+    let settings = state.db.get_settings().unwrap_or_default();
+    let provider = settings
+        .get("web_search_provider")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".to_string());
+    let get = |p: &str| {
+        state
+            .secrets
+            .get_secret(&format!("search:{p}"))
+            .ok()
+            .flatten()
+            .filter(|k| !k.trim().is_empty())
+    };
+    let mut keys = SearchKeys {
+        tavily: get("tavily"),
+        brave: get("brave"),
+        exa: get("exa"),
+        serper: get("serper"),
+    };
+    let provider = match provider.as_str() {
+        "built-in" | "builtin" | "built_in" | "free" | "none" => {
+            keys = SearchKeys::default();
+            "builtin".to_string()
+        }
+        "tavily" | "brave" | "exa" | "serper" => {
+            let mut filtered = SearchKeys::default();
+            match provider.as_str() {
+                "tavily" => filtered.tavily = keys.tavily.clone(),
+                "brave" => filtered.brave = keys.brave.clone(),
+                "exa" => filtered.exa = keys.exa.clone(),
+                _ => filtered.serper = keys.serper.clone(),
+            }
+            keys = filtered;
+            provider.clone()
+        }
+        _ => "auto".to_string(),
+    };
+    (provider, keys)
+}
+
+fn web_search_config(state: &AppState) -> WebSearchConfig {
+    let (provider, _) = load_search_keys(state);
+    WebSearchConfig {
+        provider,
+        configured: WebSearchConfigured {
+            tavily: has_search_secret(state, "tavily"),
+            brave: has_search_secret(state, "brave"),
+            exa: has_search_secret(state, "exa"),
+            serper: has_search_secret(state, "serper"),
+        },
+    }
+}
+
+#[tauri::command]
+pub async fn get_web_search_config(
+    state: State<'_, AppState>,
+) -> Result<WebSearchConfig, String> {
+    Ok(web_search_config(&state))
+}
+
+#[tauri::command]
+pub async fn set_web_search_provider(
+    state: State<'_, AppState>,
+    provider: String,
+    api_key: Option<String>,
+) -> Result<WebSearchConfig, String> {
+    let provider = provider.trim().to_ascii_lowercase();
+    if !matches!(
+        provider.as_str(),
+        "auto" | "builtin" | "built-in" | "tavily" | "brave" | "exa" | "serper"
+    ) {
+        return Err(format!(
+            "unknown web search provider: {provider} (expected auto, builtin, tavily, brave, exa or serper)"
+        ));
+    }
+    state
+        .db
+        .set_setting("web_search_provider", &provider)
+        .map_err(|e| e.to_string())?;
+    // A caller-supplied key updates the keyring for BYOK providers:
+    // non-empty saves it, empty deletes it (mirrors `save_secret` /
+    // `delete_secret` semantics in the frontend).
+    if let Some(key) = api_key {
+        if matches!(provider.as_str(), "tavily" | "brave" | "exa" | "serper") {
+            let secret_key = format!("search:{provider}");
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                state.secrets.delete_secret(&secret_key)?;
+            } else {
+                state.secrets.save_secret(&secret_key, trimmed)?;
+            }
+        }
+    }
+    Ok(web_search_config(&state))
+}
+
+#[tauri::command]
+pub async fn test_web_search(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<WebSearchTestResult, String> {
+    let query = query.trim().to_string();
+    if query.is_empty() {
+        return Err("query must not be empty".into());
+    }
+    let (_provider, keys) = load_search_keys(&state);
+    let cache = open_web_cache();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let options = SearchOptions {
+        query,
+        max_results: 0,
+        fresh: None,
+        site: None,
+    };
+    let output = crate::web::search::search(&client, &cache, &options, &keys)
+        .await
+        .map_err(|e| e.to_string())?;
+    let count = output.results.len();
+    let via = output.via.clone();
+    if count == 0 {
+        return Ok(WebSearchTestResult {
+            ok: false,
+            via,
+            count: 0,
+            sample: None,
+            error: Some(output.note.unwrap_or_else(|| "no results".to_string())),
+        });
+    }
+    let sample = output.results.first().map(|hit| {
+        if !hit.title.trim().is_empty() {
+            hit.title.clone()
+        } else {
+            hit.snippet.clone()
+        }
+    });
+    Ok(WebSearchTestResult {
+        ok: true,
+        via,
+        count,
+        sample,
+        error: output.note,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Local AI (one-click private GPU model lifecycle)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_local_ai_status(
+    state: State<'_, AppState>,
+) -> Result<crate::local_ai::LocalAiStatus, String> {
+    Ok(state.local_ai.status(&state.db))
+}
+
+#[tauri::command]
+pub async fn setup_local_ai(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::local_ai::LocalAiStatus, String> {
+    state
+        .local_ai
+        .setup_and_register(Some(&app), &state.db, &state.secrets)
+        .await
+}
+
+#[tauri::command]
+pub async fn cancel_local_ai_setup(state: State<'_, AppState>) -> Result<(), String> {
+    state.local_ai.cancel_setup();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn start_local_ai(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::local_ai::LocalAiStatus, String> {
+    let status = state.local_ai.status(&state.db);
+    let api_key = status
+        .provider_id
+        .as_deref()
+        .and_then(|id| state.load_api_key(id))
+        .unwrap_or_default();
+    state
+        .local_ai
+        .ensure_running(Some(&app), &state.db, &api_key)
+        .await?;
+    Ok(state.local_ai.status(&state.db))
+}
+
+#[tauri::command]
+pub async fn stop_local_ai(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::local_ai::LocalAiStatus, String> {
+    Ok(state.local_ai.stop(Some(&app), &state.db))
+}
+
+

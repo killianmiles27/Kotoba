@@ -1,0 +1,28 @@
+{
+  "name": "Apsis Orbital Void",
+  "mode": "operate",
+  "defaultColorMode": "dark",
+  "tokenFiles": ["src/index.css"],
+  "fonts": {
+    "ui": "Golos Text",
+    "serif": "Literata",
+    "mono": "JetBrains Mono"
+  },
+  "colors": {
+    "dark": {
+      "bg": "#07070e",
+      "railBg": "#080912",
+      "surfaceSolid": "#0d1020",
+      "border": "#1c2440",
+      "borderStrong": "#2f3e6b",
+      "ink": "#ecf2ff",
+      "inkSecondary": "#a8b9dc",
+      "muted": "#7688b0",
+      "accent": "#64b8ff",
+      "accentBtn": "#4f86f7",
+      "presence": "#b982f6",
+      "presenceCyan": "#67d5f7",
+      "presenceMint": "#5ce5a8"
+    }
+  }
+}

@@ -1,0 +1,49 @@
+/* Short subtle entry for the model picker panel.
+   Matches the previous 160ms motion; honors prefers-reduced-motion. */
+
+.panelFromBelow {
+  animation: modelPickerFromBelow 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.panelFromAbove {
+  animation: modelPickerFromAbove 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes modelPickerFromBelow {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes modelPickerFromAbove {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Static active indicator for the effort tabs (no layout animation). */
+.effortUnderline {
+  position: absolute;
+  bottom: 0;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  background-color: var(--accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .panelFromBelow,
+  .panelFromAbove {
+    animation: none;
+  }
+}
