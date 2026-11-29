@@ -2,7 +2,8 @@
   "name": "kotoba",
   "private": true,
   "type": "module",
-  "version": "0.1.1",
+  "version": "0.1.2",
+  "license": "AGPL-3.0-only",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

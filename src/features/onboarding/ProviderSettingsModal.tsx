@@ -1342,7 +1342,7 @@ const GeneralPanel: React.FC = () => {
               <button
                 type="button"
                 data-testid="update-check-btn"
-                onClick={() => void checkForUpdates()}
+                onClick={() => void checkForUpdates(true)}
                 disabled={checkingUpdate}
                 className="kt-btn-secondary flex h-[30px] shrink-0 items-center px-[11px] text-[12px] leading-[16px] font-medium disabled:opacity-50"
                 style={{ border: "1px solid var(--border-strong)" }}

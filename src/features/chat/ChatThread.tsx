@@ -172,6 +172,97 @@ const LiveStrataWave: React.FC = () => {
   );
 };
 
+function friendlyToolActivity(name: string): string {
+  const n = name.toLowerCase();
+  if (n === "web_search") return "Searching the web…";
+  if (n === "deep_research") return "Researching across multiple sources…";
+  if (n === "read_urls_batch" || n === "fetch_page_markdown") return "Reading web pages…";
+  if (n.startsWith("browser_")) return "Browsing a webpage…";
+  if (n === "create_doc" || n === "update_doc") return "Writing your document…";
+  if (n === "create_slides" || n === "update_slides") return "Building your presentation…";
+  if (n === "create_sheet" || n === "update_sheet") return "Building your spreadsheet…";
+  if (n === "create_design" || n === "update_design") return "Designing your layout…";
+  if (n === "execute_code") return "Running calculations…";
+  if (n === "export_artifact") return "Exporting your file…";
+  if (n === "search_knowledge" || n.startsWith("fs_")) return "Reading project files…";
+  if (n.startsWith("mcp__")) return "Using connected tool…";
+  return `Running ${name.replace(/_/g, " ")}…`;
+}
+
+function formatElapsedSeconds(secs: number): string {
+  if (secs < 60) return `${secs}s`;
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return `${m}m ${s.toString().padStart(2, "0")}s`;
+}
+
+/**
+ * Live activity pill shown while Kotoba is working (waking Local AI, thinking,
+ * searching, running tools, or drafting a document) with a ticking clock so
+ * slower local models never feel stalled.
+ */
+const LiveActivityPill: React.FC<{
+  thinking: string;
+  toolCalls: ToolCallRecord[];
+  hasText: boolean;
+}> = ({ thinking, toolCalls, hasText }) => {
+  const agentStatus = useKotobaStore((s) => s.agentStatus);
+  const [elapsed, setElapsed] = useState(0);
+
+  useEffect(() => {
+    const started = Date.now();
+    const id = window.setInterval(() => {
+      setElapsed(Math.max(0, Math.floor((Date.now() - started) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const runningTool = [...toolCalls].reverse().find((t) => t.result_summary === null);
+  const thinkingWords = thinking.trim() ? thinking.trim().split(/\s+/).length : 0;
+
+  let label = "Working on your response…";
+  if (agentStatus) {
+    label = agentStatus;
+  } else if (runningTool) {
+    label = friendlyToolActivity(runningTool.name);
+  } else if (thinkingWords > 0 && !hasText) {
+    label = `Thinking… (${thinkingWords} words)`;
+  } else if (toolCalls.length > 0 && !hasText) {
+    label = "Synthesizing findings & writing…";
+  } else if (!hasText && elapsed >= 5) {
+    label = "Still working — preparing your response…";
+  }
+
+  return (
+    <div
+      data-testid="live-activity-pill"
+      role="status"
+      aria-live="polite"
+      className="mt-[6px] inline-flex items-center gap-[8px] rounded-[8px] px-[10px] py-[6px] text-[12px] leading-[16px]"
+      style={{
+        backgroundColor: "var(--bg-elevated)",
+        border: "1px solid var(--border)",
+        color: "var(--ink-secondary)",
+      }}
+    >
+      <span
+        className="h-[7px] w-[7px] shrink-0 animate-pulse rounded-full"
+        style={{ backgroundColor: "var(--accent)" }}
+        aria-hidden="true"
+      />
+      <span className="font-medium">{label}</span>
+      {elapsed >= 1 && (
+        <span
+          className="font-mono-code tabular-nums text-[11px]"
+          style={{ color: "var(--muted)" }}
+        >
+          {formatElapsedSeconds(elapsed)}
+        </span>
+      )}
+    </div>
+  );
+};
+
 const ThinkingDisclosure: React.FC<{ thinking: string; live?: boolean }> = ({
   thinking,
   live,
@@ -998,15 +1089,23 @@ const AssistantMessageRow: React.FC<AssistantMessageRowProps> = memo(({
           />
         )}
         {displayContent ? (
-          <MarkdownBody content={displayContent} streaming={isLastAssistant} />
+          <>
+            <MarkdownBody content={displayContent} streaming={isLastAssistant} />
+            {isLastAssistant &&
+              displayTools.some((t) => t.result_summary === null) && (
+                <LiveActivityPill
+                  thinking={displayThinking}
+                  toolCalls={displayTools}
+                  hasText
+                />
+              )}
+          </>
         ) : isLastAssistant ? (
-          <span
-            className="font-mono-code text-[12px] leading-[20px]"
-            style={{ color: "var(--muted)" }}
-            role="status"
-          >
-            Drafting response…
-          </span>
+          <LiveActivityPill
+            thinking={displayThinking}
+            toolCalls={displayTools}
+            hasText={false}
+          />
         ) : null}
 
         {isLast && rowArtifacts.length > 0 && (

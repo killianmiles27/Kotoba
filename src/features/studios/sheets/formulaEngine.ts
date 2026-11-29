@@ -1,5 +1,5 @@
 /**
- * Pure TypeScript spreadsheet formula evaluator (MIT).
+ * Pure TypeScript spreadsheet formula evaluator.
  *
  * Supports:
  * - Cell references (`A1`, `B2`) and ranges (`B2:B6`)

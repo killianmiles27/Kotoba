@@ -72,6 +72,7 @@ import {
   readLocalPdf as ipcReadLocalPdf,
   checkForUpdate as ipcCheckForUpdate,
   installUpdate as ipcInstallUpdate,
+  onUpdateProgress as ipcOnUpdateProgress,
   onHumanHelpNeeded,
   resolveHumanHelp as ipcResolveHumanHelp,
   type Attachment,
@@ -200,6 +201,7 @@ interface KotobaState {
   // Stable in-app updater
   updateInfo: UpdateInfo | null;
   updateDismissed: boolean;
+  agentStatus: string | null;
   checkingUpdate: boolean;
   installingUpdate: boolean;
   updateStatus: string | null;
@@ -341,7 +343,7 @@ interface KotobaState {
   resolvePendingHumanHelp: (resumed: boolean, note?: string) => Promise<void>;
 
   // Stable updater
-  checkForUpdates: () => Promise<void>;
+  checkForUpdates: (manual?: boolean) => Promise<void>;
   installAvailableUpdate: () => Promise<void>;
   dismissUpdate: () => void;
 }
@@ -619,6 +621,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
   pendingHumanHelp: null,
   updateInfo: null,
   updateDismissed: false,
+  agentStatus: null,
   checkingUpdate: false,
   installingUpdate: false,
   updateStatus: null,
@@ -925,6 +928,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
     dropTpsTracker(conversationId);
     set((s) => ({
       liveTps: null,
+      agentStatus: null,
       streamingByConversation: {
         ...s.streamingByConversation,
         [conversationId]: { text: "", thinking: "", toolCalls: [], isStreaming: true, error: null },
@@ -940,6 +944,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
         effort: get().selectedEffort,
       });
       set((s) => ({
+        agentStatus: null,
         messagesByConversation: {
           ...s.messagesByConversation,
           [conversationId]: [
@@ -951,6 +956,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
       }));
     } catch (e) {
       set((s) => ({
+        agentStatus: null,
         streamingByConversation: {
           ...s.streamingByConversation,
           [conversationId]: {
@@ -1020,6 +1026,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
       const prev = s.streamingByConversation[conversationId];
       if (!prev || !prev.isStreaming) return {};
       return {
+        agentStatus: null,
         streamingByConversation: {
           ...s.streamingByConversation,
           [conversationId]: { ...prev, isStreaming: false },
@@ -1628,8 +1635,8 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
 
   // --- Stable updater ---
 
-  checkForUpdates: async () => {
-    set({ checkingUpdate: true, updateStatus: null });
+  checkForUpdates: async (manual = false) => {
+    set({ checkingUpdate: true, updateStatus: manual ? "Checking for updates…" : null });
     try {
       const info = await ipcCheckForUpdate();
       set({
@@ -1639,8 +1646,11 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
         updateStatus: info.update_available ? null : "You're up to date.",
       });
     } catch {
-      // Update checks are silent: no network / no backend is never an error.
-      set({ checkingUpdate: false, updateStatus: null });
+      // Automatic startup checks stay silent; manual clicks always show feedback.
+      set({
+        checkingUpdate: false,
+        updateStatus: manual ? "Couldn't check for updates right now." : null,
+      });
     }
   },
 
@@ -1648,18 +1658,24 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
     const info = get().updateInfo;
     if (!info) return;
     if (info.download_url && info.asset_name) {
-      set({ installingUpdate: true, updateStatus: null });
+      set({ installingUpdate: true, updateStatus: "Downloading update…" });
+      let unlisten: (() => void) | null = null;
       try {
+        unlisten = await ipcOnUpdateProgress((ev) => {
+          set({ updateStatus: ev.status });
+        });
         await ipcInstallUpdate(info.download_url, info.asset_name);
         set({
           installingUpdate: false,
-          updateStatus: "Update downloaded — restart Kotoba to finish updating.",
+          updateStatus: "Installing update & restarting…",
         });
       } catch (e) {
         set({
           installingUpdate: false,
           updateStatus: e instanceof Error ? e.message : String(e),
         });
+      } finally {
+        if (unlisten) unlisten();
       }
       return;
     }
@@ -2189,6 +2205,13 @@ function ensureAgentUiListener(): void {
       case "browser_status":
         useKotobaStore.getState().setBrowserAiStatus(event.status);
         break;
+      case "status": {
+        const msg = (event as { status?: string; message?: string }).status
+          || (event as { status?: string; message?: string }).message
+          || "";
+        useKotobaStore.setState({ agentStatus: msg.trim() || null });
+        break;
+      }
     }
   }).then((unsub) => {
     agentUiUnsub = unsub;

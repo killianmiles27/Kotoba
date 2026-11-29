@@ -155,10 +155,20 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
     })
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct UpdateProgressEvent {
+    pub percent: f64,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub status: String,
+}
+
 pub async fn download_and_launch_update(
+    app: &tauri::AppHandle,
     download_url: &str,
     asset_name: &str,
 ) -> Result<String, String> {
+    use tauri::Emitter;
     if !valid_download_url(download_url) {
         return Err("Invalid update download URL".into());
     }
@@ -179,6 +189,15 @@ pub async fn download_and_launch_update(
     if select_asset(&dummy, std::env::consts::OS).is_none() {
         return Err("Invalid installer type".into());
     }
+    let _ = app.emit(
+        "update://progress",
+        UpdateProgressEvent {
+            percent: 0.0,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            status: "Downloading update…".to_string(),
+        },
+    );
     let client = reqwest::Client::builder()
         .user_agent("Kotoba-Updater/1.0")
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -205,6 +224,7 @@ pub async fn download_and_launch_update(
         .map_err(|e| e.to_string())?
         .error_for_status()
         .map_err(|e| e.to_string())?;
+    let total_bytes = response.content_length().unwrap_or(0);
     let dir = std::env::temp_dir().join("kotoba-updates");
     tokio::fs::create_dir_all(&dir)
         .await
@@ -216,19 +236,72 @@ pub async fn download_and_launch_update(
     let mut stream = response.bytes_stream();
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
+    let mut downloaded_bytes: u64 = 0;
+    let mut last_emit = std::time::Instant::now();
     while let Some(chunk) = stream.next().await {
-        file.write_all(&chunk.map_err(|e| e.to_string())?)
+        let bytes = chunk.map_err(|e| e.to_string())?;
+        file.write_all(&bytes)
             .await
             .map_err(|e| e.to_string())?;
+        downloaded_bytes += bytes.len() as u64;
+        if last_emit.elapsed() >= std::time::Duration::from_millis(150) {
+            last_emit = std::time::Instant::now();
+            let percent = if total_bytes > 0 {
+                ((downloaded_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 99.0)
+            } else {
+                50.0
+            };
+            let _ = app.emit(
+                "update://progress",
+                UpdateProgressEvent {
+                    percent,
+                    downloaded_bytes,
+                    total_bytes,
+                    status: format!("Downloading update… {}%", percent.round() as u32),
+                },
+            );
+        }
     }
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
+    let _ = app.emit(
+        "update://progress",
+        UpdateProgressEvent {
+            percent: 100.0,
+            downloaded_bytes,
+            total_bytes,
+            status: "Installing update & restarting…".to_string(),
+        },
+    );
     #[cfg(target_os = "windows")]
     let result = {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd")
-            .arg("/C")
-            .raw_arg(format!("start \"\" \"{}\"", path.display()))
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let current_exe = std::env::current_exe().ok();
+        let installer_str = path.to_string_lossy().replace('\'', "''");
+        let is_msi = asset_name.to_ascii_lowercase().ends_with(".msi");
+        let relaunch = current_exe
+            .as_ref()
+            .map(|p| {
+                let s = p.to_string_lossy().replace('\'', "''");
+                format!("; if (Test-Path '{s}') {{ Start-Process -FilePath '{s}' }}")
+            })
+            .unwrap_or_default();
+        // Wait briefly for Kotoba to exit cleanly so the binary isn't locked,
+        // run the NSIS (.exe /S) or MSI (/passive) installer silently in-place,
+        // then relaunch Kotoba automatically.
+        let ps_cmd = if is_msi {
+            format!(
+                "Start-Sleep -Milliseconds 900; Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','{installer_str}','/passive','/norestart' -Wait{relaunch}"
+            )
+        } else {
+            format!(
+                "Start-Sleep -Milliseconds 900; Start-Process -FilePath '{installer_str}' -ArgumentList '/S' -Wait{relaunch}"
+            )
+        };
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
     };
     #[cfg(target_os = "macos")]

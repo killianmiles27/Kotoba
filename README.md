@@ -1,6 +1,6 @@
 ﻿# Kotoba
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
 
 Kotoba is a fast, local-first desktop AI workspace built with **Tauri v2, Rust, and React**. Use it with **Built-in Local AI** (100% private and offline on your GPU — no account or API key required) or bring your own AI provider (ChatGPT, Anthropic Claude, OpenRouter, Ollama, OpenCode Go, Mistral, or any OpenAI-compatible server).
 
@@ -44,4 +44,4 @@ For a production bundle, run `npm run tauri build`. Optional developer QA and pe
 
 ## License
 
-Kotoba is available under the [MIT License](LICENSE).
+Kotoba is free and open-source software licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE). You are free to use, study, share, and modify Kotoba; any redistributed or network-hosted derivative work must also be released under AGPL-3.0 with its full source code.

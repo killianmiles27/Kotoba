@@ -742,6 +742,23 @@ export async function checkForUpdate(): Promise<UpdateInfo> {
  * Download the selected installer asset and launch it. Browser fallback is a
  * no-op that returns a mock confirmation.
  */
+export interface UpdateProgressEvent {
+  percent: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  status: string;
+}
+
+export async function onUpdateProgress(
+  handler: (event: UpdateProgressEvent) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<UpdateProgressEvent>("update://progress", (e) => {
+    if (e.payload) handler(e.payload);
+  });
+}
+
 export async function installUpdate(downloadUrl: string, assetName: string): Promise<string> {
   if (!isTauri()) return "Browser preview — no installer available";
   return invoke<string>("install_update", { downloadUrl, assetName });
@@ -1282,7 +1299,8 @@ export type AgentUiEvent =
   | { type: "switch_browser_tab"; id: string; url?: string }
   | { type: "close_browser_tab"; id: string }
   | { type: "artifacts_updated" }
-  | { type: "browser_status"; status: string | null };
+  | { type: "browser_status"; status: string | null }
+  | { type: "status"; status?: string; message?: string };
 
 export async function onAgentUi(
   handler: (event: AgentUiEvent) => void,

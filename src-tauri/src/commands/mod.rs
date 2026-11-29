@@ -218,8 +218,24 @@ pub async fn check_for_update() -> Result<crate::updater::UpdateInfo, String> {
 
 /// Download the selected installer asset and launch it.
 #[tauri::command]
-pub async fn install_update(download_url: String, asset_name: String) -> Result<String, String> {
-    crate::updater::download_and_launch_update(&download_url, &asset_name).await
+pub async fn install_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    download_url: String,
+    asset_name: String,
+) -> Result<String, String> {
+    let path = crate::updater::download_and_launch_update(&app, &download_url, &asset_name).await?;
+    // Release any running Local AI process & VRAM before the installer replaces files.
+    state.local_ai.stop_sync();
+    #[cfg(target_os = "windows")]
+    {
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            app_handle.exit(0);
+        });
+    }
+    Ok(path)
 }
 
 /// Resolve a pending live-browser human-help handoff. Used by the
@@ -850,10 +866,19 @@ pub async fn send_chat_message(
     };
     let local_turn_guard = if provider.kind == crate::local_ai::LOCAL_AI_PROVIDER_KIND {
         let guard = state.local_ai.try_acquire_turn(&conv_id)?;
-        state
+        let _ = app.emit(
+            "agent://ui",
+            serde_json::json!({ "type": "status", "status": "Waking up Local AI…", "message": "Waking up Local AI…" }),
+        );
+        let res = state
             .local_ai
             .ensure_running(Some(&app), &state.db, api_key.as_deref().unwrap_or(""))
-            .await?;
+            .await;
+        let _ = app.emit(
+            "agent://ui",
+            serde_json::json!({ "type": "status", "status": "", "message": "" }),
+        );
+        res?;
         Some(guard)
     } else {
         None
