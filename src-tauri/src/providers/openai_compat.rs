@@ -844,8 +844,8 @@ impl LlmProvider for OpenAiCompatProvider {
         // (medium -> low, low -> low, high -> high, auto/none -> omit)
         // so Mistral never rejects code 3051.
         // Local AI / Strata (Inkling-2-Mini): ALWAYS send an explicit
-        // reasoning_effort (defaulting auto/none to "low" for snappy everyday
-        // replies) and a bounded max_tokens + tuned temperature/top_p so it
+        // reasoning_effort (defaulting Auto or unset to "high") and a
+        // bounded max_tokens + tuned temperature/top_p so it
         // never gets stuck in unbounded thinking loops.
         let is_strata = self.kind == Kind::Strata;
         let mapped_reasoning_effort: Option<String> = if is_vibe_deepseek {
@@ -861,8 +861,7 @@ impl LlmProvider for OpenAiCompatProvider {
                 Some("low") => Some("low".to_string()),
                 Some("medium") => Some("medium".to_string()),
                 Some("high") => Some("high".to_string()),
-                // Auto / unset -> fast "low" reasoning for responsive chat
-                _ => Some("low".to_string()),
+                _ => Some("high".to_string()),
             }
         } else {
             req.effort.clone().filter(|effort| {
