@@ -721,6 +721,26 @@ fn record_reviewable_artifact(
     touched_reviewable_artifacts.push((artifact_id, kind, title));
 }
 
+fn material_review_feedback(critique: &str) -> Option<&str> {
+    let critique = critique.trim();
+    critique
+        .lines()
+        .any(|line| {
+            let line = line.trim_start();
+            line.starts_with("- ") || line.starts_with("* ") || line.starts_with("• ")
+        })
+        .then_some(critique)
+}
+
+#[test]
+fn review_requests_an_edit_only_when_it_lists_a_defect() {
+    for clean in ["", "APPROVED", "**Approved.**", "Approved — no material defects"] {
+        assert_eq!(material_review_feedback(clean), None);
+    }
+    let defect = "- The totals in the first and last sections disagree.";
+    assert_eq!(material_review_feedback(defect), Some(defect));
+}
+
 /// Record source URLs visited by `web_search`, `read_urls_batch`, or
 /// `browser_open_and_read` for the Goldfish review prompt. URLs are
 /// collected from both the call arguments and the tool output and
@@ -1179,7 +1199,7 @@ pub async fn send_chat_message(
                         };
                         let content_capped: String = content_json.chars().take(24_000).collect();
                         let visited_list = if visited_urls.is_empty() { "(none recorded)".to_string() } else { visited_urls.join("\n") };
-                        let review_message = format!("Artifact title: {title}\nArtifact kind: {kind}\nArtifact content (content_json, capped to 24,000 chars):\n{content_capped}\n\nVisited URLs:\n{visited_list}");
+                        let review_message = format!("Artifact title: {title}\nArtifact kind: {kind}\nArtifact content (content_json, may be truncated at 24,000 chars):\n{content_capped}\n\nURLs recorded by research tools:\n{visited_list}");
                         let goldfish_request = UnifiedChatRequest {
                             messages: vec![UnifiedMessage::text("user", review_message)],
                             model_id: model.model_id.clone(),
@@ -1217,9 +1237,8 @@ pub async fn send_chat_message(
                             tracing::warn!(error = %error, "Goldfish review failed; finishing normally");
                             return Ok(());
                         }
-                        let trimmed = critique.trim().to_string();
-                        if !trimmed.is_empty() && !trimmed.to_ascii_lowercase().starts_with("approved") {
-                            request.messages.push(UnifiedMessage::text("user", format!("[Internal quality review — address these concrete issues with update_doc/update_slides, then give your final reply without mentioning this review]:\n{trimmed}")));
+                        if let Some(feedback) = material_review_feedback(&critique) {
+                            request.messages.push(UnifiedMessage::text("user", format!("[Internal quality review — check this feedback against the artifact and original request. Correct only confirmed material defects with update_doc or update_slides. Complete any remaining requested steps and give a brief handoff.]:\n{feedback}")));
                             full_content.clear();
                             continue;
                         }
@@ -2347,6 +2366,26 @@ fn doc_draft_streams_text_under_headings_split_across_deltas() {
     assert_eq!(draft.bodies[1], "Second sentence.");
 }
 
+fn doc_draft_system_prompt() -> String {
+    let headings = DOC_OUTLINE
+        .map(|(_, heading)| format!("## {heading}"))
+        .join("\n");
+    format!(
+        "Write a concise APA-style research report in plain text. Use these exact headings, in order, each on a separate line. Put the report text directly under each heading and omit any preamble.\n{headings}\n\nWithin that outline, apply this prose guidance: {}",
+        agent_tools::DOC_PROSE_GUIDANCE
+    )
+}
+
+#[test]
+fn direct_doc_draft_prompt_preserves_the_fixed_outline() {
+    let prompt = doc_draft_system_prompt();
+    assert!(prompt.contains(
+        "omit any preamble.\n## Abstract\n## Introduction\n## Key Findings\n## Conclusion\n\nWithin that outline"
+    ));
+    assert_eq!(prompt.matches(agent_tools::DOC_PROSE_GUIDANCE).count(), 1);
+    assert!(!prompt.contains("create_doc"));
+}
+
 async fn stream_provider_doc_draft(
     llm: Box<dyn LlmProvider>,
     model_id: String,
@@ -2354,16 +2393,11 @@ async fn stream_provider_doc_draft(
     prompt: &str,
     mut emit: impl FnMut(usize, bool, &str),
 ) -> Result<[String; DOC_OUTLINE.len()], String> {
-    let headings = DOC_OUTLINE
-        .map(|(_, heading)| format!("## {heading}"))
-        .join("\n");
     let req = UnifiedChatRequest {
         messages: vec![UnifiedMessage::text("user", prompt)],
         model_id,
         effort: None,
-        system_prompt: Some(format!(
-            "Write a concise APA-style research report in plain text. Use these exact headings, in order, each on a separate line. Put the report text directly under each heading and omit any preamble.\n{headings}"
-        )),
+        system_prompt: Some(doc_draft_system_prompt()),
         session_id: Some(artifact_id.to_string()),
         tools: Vec::new(),
     };
