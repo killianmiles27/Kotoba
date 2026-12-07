@@ -150,7 +150,7 @@ pub fn extract_file_from_path(path: &Path) -> Result<ExtractedFile, String> {
 }
 
 fn read_file_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let mut file = std::fs::File::open(path)
+    let file = std::fs::File::open(path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let mut bytes = Vec::new();
     let limit = max_bytes.saturating_add(1).min(usize::MAX as u64) as usize;

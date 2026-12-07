@@ -39,6 +39,55 @@ interface DesignPayload {
   html: string;
 }
 
+/**
+ * Artboard markup is untrusted (model-generated, imported, or hand-edited in
+ * the source editor) and the preview injects it with dangerouslySetInnerHTML.
+ * Sanitize before it reaches the DOM: drop script/iframe/object/embed/link/
+ * meta/base elements, every on* event attribute, and javascript:/vbscript:/
+ * data:text/html URLs. DOMParser never executes what it parses; the regex
+ * fallback only runs where there is no DOM (unit tests, SSR).
+ */
+const BLOCKED_ELEMENTS = "script,iframe,object,embed,link,meta,base";
+const URL_ATTRIBUTES = new Set(["href", "src", "xlink:href", "action", "formaction", "poster", "srcset"]);
+const DANGEROUS_URL = /^(javascript:|vbscript:|data:text\/html)/;
+const DANGEROUS_STYLE = /expression\(|javascript:|url\(\s*['"]?\s*(javascript|data:text\/html)/i;
+
+function isDangerousUrl(value: string): boolean {
+  return DANGEROUS_URL.test(value.replace(/[\u0000- ]+/g, "").toLowerCase());
+}
+
+function stripWithRegex(raw: string): string {
+  return raw
+    .replace(/<\s*(script|iframe|object|embed|link|meta|base)\b[\s\S]*?<\s*\/\s*\1\s*>/gi, "")
+    .replace(/<\s*(script|iframe|object|embed|link|meta|base)\b[^>]*\/?>/gi, "")
+    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(
+      /\s(href|src|xlink:href|action|formaction|poster|srcset)\s*=\s*("|')?\s*(javascript|vbscript|data:text\/html)[^"'\s>]*/gi,
+      "",
+    );
+}
+
+function sanitizeDesignHtml(raw: string): string {
+  if (!raw) return "";
+  if (typeof DOMParser === "undefined") return stripWithRegex(raw);
+  const doc = new DOMParser().parseFromString(`<div id="kotoba-design-root">${raw}</div>`, "text/html");
+  const root = doc.getElementById("kotoba-design-root") ?? doc.body;
+  for (const blocked of Array.from(root.querySelectorAll(BLOCKED_ELEMENTS))) blocked.remove();
+  for (const element of Array.from(root.querySelectorAll("*"))) {
+    for (const attr of Array.from(element.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith("on")) {
+        element.removeAttribute(attr.name);
+      } else if (URL_ATTRIBUTES.has(name) && isDangerousUrl(attr.value)) {
+        element.removeAttribute(attr.name);
+      } else if (name === "style" && DANGEROUS_STYLE.test(attr.value)) {
+        element.removeAttribute(attr.name);
+      }
+    }
+  }
+  return root.innerHTML;
+}
+
 function parseDesign(contentJson: string, fallbackTitle: string): DesignPayload {
   try {
     const parsed = JSON.parse(contentJson) as Partial<DesignPayload>;
@@ -136,6 +185,8 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
     [artifact.content_json, artifact.title],
   );
   const [html, setHtml] = useState(initial.html);
+  // The source editor keeps the raw markup; only the injected preview is sanitized.
+  const safeHtml = useMemo(() => sanitizeDesignHtml(html), [html]);
   const [zoom, setZoom] = useState(DEFAULT_ZOOM);
   const [editingCode, setEditingCode] = useState(false);
   const [toast, setToast] = useState<DesignToast | null>(null);
@@ -631,7 +682,6 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
           <AgentCursorOverlay
             active={agentOnDesign}
             label={agentLabel || "Designing visual…"}
-            variant="pointer"
           />
           <AnimatePresence mode="wait" initial={false}>
             {editingCode ? (
@@ -691,7 +741,7 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
                   style={{ border: "1px solid var(--border-strong)" }}
                 >
                   <DesignPreviewHtml
-                    html={html}
+                    html={safeHtml}
                     zoom={zoom}
                     width={initial.width}
                     height={initial.height}

@@ -22,6 +22,18 @@ export type SidebarSection = "home" | "projects" | "artifacts";
 const QUICK_ACTION_BTN =
   "flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[5px]";
 
+/** Wren section overline: sentence-case sans, never mono/uppercase. */
+const SECTION_LABEL_CLASS =
+  "shrink-0 text-[11px] leading-[16px] font-semibold tracking-[0.01em]";
+
+/**
+ * Coyote time for the inline delete confirm. If the pointer slips off the row
+ * for less than this, the armed confirm survives (no silent disarm under the
+ * user's hand); if it stays away longer, the row disarms instead of leaving a
+ * primed red trash button waiting for the next hover.
+ */
+const DELETE_CONFIRM_COYOTE_MS = 250;
+
 // --- Conversation-list windowing (large lists only) -----------------------
 // Small lists render exactly as before (no spacer, no absolute rows).
 // Above this threshold only a fixed-height window is mounted; rows are
@@ -116,8 +128,28 @@ const ConversationRow = React.memo(function ConversationRow({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(c.title);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [hovered, setHovered] = useState(false);
   const cancelRenameRef = useRef(false);
   const renameSettledRef = useRef(false);
+  const deleteGraceRef = useRef<number | null>(null);
+
+  // Coyote-time for the two-step delete: leaving the row starts a short
+  // grace timer instead of disarming instantly, and re-entering cancels it.
+  const cancelDeleteGrace = useCallback(() => {
+    if (deleteGraceRef.current !== null) {
+      window.clearTimeout(deleteGraceRef.current);
+      deleteGraceRef.current = null;
+    }
+  }, []);
+  const startDeleteGrace = useCallback(() => {
+    if (!confirmingDelete) return;
+    cancelDeleteGrace();
+    deleteGraceRef.current = window.setTimeout(() => {
+      deleteGraceRef.current = null;
+      setConfirmingDelete(false);
+    }, DELETE_CONFIRM_COYOTE_MS);
+  }, [confirmingDelete, cancelDeleteGrace]);
+  useEffect(() => cancelDeleteGrace, [cancelDeleteGrace]);
 
   const commitRename = () => {
     // Enter + blur can both fire for one rename — settle exactly once.
@@ -144,12 +176,31 @@ const ConversationRow = React.memo(function ConversationRow({
   };
 
   const isWindowed = windowOffset !== undefined;
+  // The row owns its rest / hover / selected paper, so the floating action
+  // pill can match it exactly instead of punching a --rail-bg cutout.
+  const pillBackground = hovered
+    ? "var(--rail-hover)"
+    : isSelected
+      ? "var(--rail-active)"
+      : "var(--rail-bg)";
   return (
     <li
       data-flat-index={flatIndex}
       aria-posinset={ariaPosInSet}
       aria-setsize={ariaSetSize}
-      className={isWindowed ? "group absolute left-0 right-0 top-0" : "group relative"}
+      onMouseEnter={() => {
+        setHovered(true);
+        cancelDeleteGrace();
+      }}
+      onMouseLeave={() => {
+        setHovered(false);
+        startDeleteGrace();
+      }}
+      className={`group rounded-[5px] transition-colors duration-100 ${
+        isSelected
+          ? "bg-[var(--rail-active)] hover:bg-[var(--rail-hover)]"
+          : "hover:bg-[var(--rail-hover)]"
+      } ${isWindowed ? "absolute left-0 right-0 top-0" : "relative"}`}
       style={isWindowed ? { transform: `translateY(${windowOffset}px)` } : undefined}
     >
       {editing ? (
@@ -172,7 +223,7 @@ const ConversationRow = React.memo(function ConversationRow({
               }
             }}
             onClick={(e) => e.stopPropagation()}
-            className="font-mono-code h-[24px] min-w-0 flex-1 rounded-[5px] px-[6px] text-[12.5px] leading-[18px] outline-none"
+            className="h-[24px] min-w-0 flex-1 rounded-[5px] px-[6px] text-[13px] leading-[18px] outline-none"
             style={{
               backgroundColor: "var(--rail-surface)",
               border: "1px solid var(--border-strong)",
@@ -185,7 +236,7 @@ const ConversationRow = React.memo(function ConversationRow({
             onClick={commitRename}
             aria-label="Save rename"
             title="Save (Enter)"
-            className={`${QUICK_ACTION_BTN} hover:text-[var(--presence-mint)]`}
+            className={`${QUICK_ACTION_BTN} transition-colors hover:text-[var(--presence-mint)]`}
             style={{ color: "var(--rail-muted)" }}
           >
             <Check className="h-[13px] w-[13px]" strokeWidth={2} aria-hidden="true" />
@@ -209,8 +260,10 @@ const ConversationRow = React.memo(function ConversationRow({
           aria-current={isSelected ? "true" : undefined}
           data-active={isSelected ? "true" : undefined}
           title={c.title}
-          className={`kt-rail-btn flex h-[31px] w-full items-center gap-[7px] px-[10px] text-left text-[13px] leading-[18px] ${
-            isSelected ? "font-medium" : "font-normal"
+          className={`flex h-[31px] w-full items-center gap-[7px] rounded-[5px] px-[10px] text-left text-[13px] leading-[18px] transition-colors duration-100 ${
+            isSelected
+              ? "font-medium text-[var(--rail-ink)]"
+              : "font-normal text-[var(--rail-ink-secondary)] hover:text-[var(--rail-ink)]"
           }`}
         >
           {showPinIndicator && (
@@ -229,8 +282,8 @@ const ConversationRow = React.memo(function ConversationRow({
 
       {!editing && (
         <div
-          className="absolute top-1/2 right-[6px] flex -translate-y-1/2 items-center gap-[2px] pl-[6px] opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
-          style={{ backgroundColor: "var(--rail-bg)" }}
+          className="pointer-events-none invisible absolute top-1/2 right-[6px] flex -translate-y-1/2 items-center gap-[2px] rounded-[5px] pl-[6px] transition-colors duration-100 group-hover:visible group-hover:pointer-events-auto group-focus-within:visible group-focus-within:pointer-events-auto"
+          style={{ backgroundColor: pillBackground }}
         >
           {confirmingDelete ? (
             <>
@@ -240,8 +293,8 @@ const ConversationRow = React.memo(function ConversationRow({
                 aria-label={`Confirm delete ${c.title}`}
                 title="Confirm delete"
                 data-testid="conversation-delete-confirm-btn"
-                className={`${QUICK_ACTION_BTN} hover:text-[#FF8A7A]`}
-                style={{ color: "var(--presence)", backgroundColor: "rgba(196, 43, 28, 0.18)" }}
+                className={`${QUICK_ACTION_BTN} transition-colors hover:text-[var(--danger)]`}
+                style={{ color: "var(--danger)", backgroundColor: "var(--danger-bg)" }}
               >
                 <Trash2 className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
               </button>
@@ -292,7 +345,7 @@ const ConversationRow = React.memo(function ConversationRow({
                 aria-label={`Delete ${c.title}`}
                 title="Delete"
                 data-testid="conversation-delete-btn"
-                className={`${QUICK_ACTION_BTN} hover:text-[#FF8A7A]`}
+                className={`${QUICK_ACTION_BTN} transition-colors hover:text-[var(--danger)]`}
                 style={{ color: "var(--rail-muted)" }}
               >
                 <Trash2 className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
@@ -549,10 +602,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
       }}
     >
       <style>{`@keyframes kt-sidebar-in{from{opacity:0;transform:translateX(-14px)}to{opacity:1;transform:none}}`}</style>
-      {/* Signature Mistral 5-band sunset stripe when active */}
-      {activeTheme.slots?.headerAccent === "mistral-stripe" && (
-        <div className="mistral-sunset-stripe shrink-0" aria-hidden="true" />
-      )}
 
       {/* Top Header Rail (38px matching titlebar) */}
       <div
@@ -562,28 +611,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       >
         <div className="flex items-center gap-[9px]" data-tauri-drag-region>
           <KotobaLogo size={20} onRail />
-          {activeTheme.id !== "apsis" ? (
-            <span
-              className="inline-flex items-center gap-[3px] text-[13px] leading-[18px] font-semibold"
-              style={{ color: "var(--rail-ink)" }}
-              data-tauri-drag-region
-            >
-              <span>{activeTheme.identity?.wordmark ?? "APSIS"}</span>
-            </span>
-          ) : (
-            <span
-              className="font-mono-code inline-flex items-center gap-[3px] text-[13px] leading-[18px] font-semibold tracking-[0.18em]"
-              style={{ color: "var(--rail-ink)" }}
-              data-tauri-drag-region
-            >
-              <span>{activeTheme.identity?.wordmark ?? "APSIS"}</span>
-              <span
-                className="inline-block h-[4px] w-[4px] rounded-full"
-                style={{ backgroundColor: "var(--presence-cyan)" }}
-                aria-hidden="true"
-              />
-            </span>
-          )}
+          {/* Wren wordmark: Literata 15px ink, no mono tracking, no dot. */}
+          <span
+            className="font-editorial inline-flex items-center text-[15px] leading-[20px] font-medium tracking-[0.01em]"
+            style={{ color: "var(--rail-ink)" }}
+            data-tauri-drag-region
+          >
+            <span>{activeTheme.identity?.wordmark ?? "Kotoba"}</span>
+          </span>
         </div>
 
         <div className="flex items-center gap-[2px]">
@@ -621,7 +656,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             border: isHomeNewChat
               ? "1px solid var(--border-strong)"
               : "1px solid var(--rail-border)",
-            backgroundColor: isHomeNewChat ? "rgba(100, 184, 255, 0.08)" : "transparent",
+            backgroundColor: isHomeNewChat ? "var(--accent-soft)" : "transparent",
           }}
         >
           <span className="flex items-center gap-[8px]">
@@ -633,19 +668,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
             />
             <span>New session</span>
           </span>
-          {activeTheme.id === "apsis" && (
-            <kbd
-              className="font-mono-code rounded-[4px] px-[5px] py-[1px] text-[10px] leading-[14px]"
-              style={{
-                backgroundColor: "var(--rail-surface)",
-                border: "1px solid var(--rail-border)",
-                color: "var(--rail-muted)",
-              }}
-            >
-              Ctrl N
-            </kbd>
-          )}
-        </button>
+          <kbd
+            className="font-mono-code rounded-[4px] px-[5px] py-[1px] text-[10px] leading-[14px]"
+            style={{
+              backgroundColor: "var(--rail-surface)",
+              border: "1px solid var(--rail-border)",
+              color: "var(--rail-muted)",
+            }}
+          >
+            Ctrl N
+          </kbd>        </button>
 
         <button
           type="button"
@@ -659,7 +691,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           style={
             isProjectsActive
               ? {
-                  backgroundColor: "rgba(100, 184, 255, 0.11)",
+                  backgroundColor: "var(--rail-active)",
                   color: "var(--rail-ink)",
                 }
               : undefined
@@ -668,7 +700,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <Folder
             className="h-[15px] w-[15px] shrink-0"
             strokeWidth={1.65}
-            style={{ color: isProjectsActive ? "var(--presence-cyan)" : "var(--rail-muted)" }}
+            style={{ color: isProjectsActive ? "var(--rail-accent)" : "var(--rail-muted)" }}
             aria-hidden="true"
           />
           <span>Projects</span>
@@ -686,7 +718,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           style={
             isArtifactsActive
               ? {
-                  backgroundColor: "rgba(100, 184, 255, 0.11)",
+                  backgroundColor: "var(--rail-active)",
                   color: "var(--rail-ink)",
                 }
               : undefined
@@ -695,7 +727,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <Layers
             className="h-[15px] w-[15px] shrink-0"
             strokeWidth={1.65}
-            style={{ color: isArtifactsActive ? "var(--presence-cyan)" : "var(--rail-muted)" }}
+            style={{ color: isArtifactsActive ? "var(--rail-accent)" : "var(--rail-muted)" }}
             aria-hidden="true"
           />
           <span>Files</span>
@@ -709,7 +741,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {pinned.length > 0 && (
               <section aria-label="Pinned conversations" className="shrink-0">
                 <div className="mb-[5px] flex items-center gap-[8px] px-[10px]">
-                  <h2 className={activeTheme.id !== "apsis" ? "shrink-0 text-[10.5px] leading-[16px] font-medium" : "font-mono-code shrink-0 text-[10.5px] leading-[16px] font-medium"} style={{ color: "var(--rail-muted)" }}>Pinned</h2>
+                  <h2 className={SECTION_LABEL_CLASS} style={{ color: "var(--rail-muted)" }}>Pinned</h2>
                   <span className="h-px flex-1" style={{ backgroundColor: "var(--rail-border)" }} aria-hidden="true" />
                 </div>
                 <ul aria-label="Pinned conversations" className="relative flex shrink-0 flex-col" style={{ height: sectionData.pinnedHeight }}>
@@ -721,7 +753,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             )}
             <section aria-label="Recent conversations" className="shrink-0">
               <div className="mb-[5px] flex items-center gap-[8px] px-[10px]">
-                <h2 className={activeTheme.id !== "apsis" ? "shrink-0 text-[10.5px] leading-[16px] font-medium" : "font-mono-code shrink-0 text-[10.5px] leading-[16px] font-medium"} style={{ color: "var(--rail-muted)" }}>Recent</h2>
+                <h2 className={SECTION_LABEL_CLASS} style={{ color: "var(--rail-muted)" }}>Recent</h2>
                 <span className="h-px flex-1" style={{ backgroundColor: "var(--rail-border)" }} aria-hidden="true" />
               </div>
               <ul aria-label="Recent conversations" className="relative flex shrink-0 flex-col" style={{ height: sectionData.recentHeight }}>
@@ -737,7 +769,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <section aria-label="Pinned conversations">
             <div className="mb-[5px] flex items-center gap-[8px] px-[10px]">
               <h2
-                className={activeTheme.id !== "apsis" ? "shrink-0 text-[10.5px] leading-[16px] font-medium" : "font-mono-code shrink-0 text-[10.5px] leading-[16px] font-medium"}
+                className={SECTION_LABEL_CLASS}
                 style={{ color: "var(--rail-muted)" }}
               >
                 Pinned
@@ -763,7 +795,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <section aria-label="Recent conversations">
           <div className="mb-[5px] flex items-center gap-[8px] px-[10px]">
             <h2
-              className={activeTheme.id !== "apsis" ? "shrink-0 text-[10.5px] leading-[16px] font-medium" : "font-mono-code shrink-0 text-[10.5px] leading-[16px] font-medium"}
+              className={SECTION_LABEL_CLASS}
               style={{ color: "var(--rail-muted)" }}
             >
               Recent
@@ -775,7 +807,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               Loading…
             </p>
           ) : recents.length === 0 && pinned.length === 0 ? (
-            <p className="font-mono-code px-[10px] py-[4px] text-[11px] leading-[16px]" style={{ color: "var(--rail-muted)" }}>
+            <p className="font-editorial px-[10px] py-[4px] text-[12.5px] leading-[18px] italic" style={{ color: "var(--rail-muted)" }}>
               No chats yet
             </p>
           ) : (
@@ -798,8 +830,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
       </div>
 
-      {/* Settings footer: one clean, unmistakable Settings row.
-          The ASCII backdrop cycle lives in Settings -> General. */}
+      {/* Settings footer: one clean, unmistakable Settings row. */}
       <footer
         className="flex shrink-0 px-[8px] py-[8px]"
         style={{ borderTop: "1px solid var(--rail-border)" }}

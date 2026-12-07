@@ -1,14 +1,12 @@
 import type { ColorMode } from "../lib/types";
-import { BUILTIN_THEMES, APSIS_DEFAULT_THEME } from "./builtinThemes";
+import { BUILTIN_THEMES, WREN_DEFAULT_THEME } from "./builtinThemes";
 import { validateThemeManifest, type ThemeExtensionManifest } from "./themeSchema";
 
-const DYNAMIC_STYLE_ID = "apsis-theme-extension-vars";
-const DYNAMIC_FONT_PREFIX = "apsis-theme-font-";
-const CUSTOM_FONT_ID = `${DYNAMIC_FONT_PREFIX}custom`;
+const DYNAMIC_STYLE_ID = "kotoba-theme-extension-vars";
 
 /**
  * Resolves the active theme manifest from built-in + user-installed themes.
- * Always falls back cleanly to `APSIS_DEFAULT_THEME` if an ID is missing.
+ * Always falls back cleanly to `WREN_DEFAULT_THEME` if an ID is missing.
  */
 export function resolveThemeManifest(
   themeId: string,
@@ -16,7 +14,7 @@ export function resolveThemeManifest(
 ): ThemeExtensionManifest {
   return BUILTIN_THEMES.find((theme) => theme.id === themeId)
     ?? customThemes.find((theme) => theme.id === themeId)
-    ?? APSIS_DEFAULT_THEME;
+    ?? WREN_DEFAULT_THEME;
 }
 
 /**
@@ -41,91 +39,17 @@ export function parseCustomThemesJson(raw: string | undefined): ThemeExtensionMa
   }
 }
 
-function whenIdle(cb: () => void, timeout: number) {
-  if (typeof window.requestIdleCallback === "function") window.requestIdleCallback(cb, { timeout });
-  else setTimeout(cb, Math.min(timeout, 200));
-}
-
-/** First family name of a CSS font-family list, e.g. `"Archivo", sans` -> `Archivo`. */
-function firstFamily(stack: string | undefined): string | null {
-  if (!stack) return null;
-  const first = stack.split(",")[0]?.trim().replace(/^["']|["']$/g, "");
-  return first || null;
-}
-
-/**
- * Injects a theme's Google Fonts stylesheet (once). Returns the `<link>`.
- * Stylesheets only declare `@font-face`; font files download on first use
- * or when `warmFontFiles` asks for them.
- */
-function injectFontLink(manifest: ThemeExtensionManifest): HTMLLinkElement | null {
-  const url = manifest.fonts?.googleFontsUrl;
-  if (!url) return null;
-  const linkId = manifest.builtin ? `${DYNAMIC_FONT_PREFIX}${manifest.id}` : CUSTOM_FONT_ID;
-  const existing = document.getElementById(linkId) as HTMLLinkElement | null;
-  if (existing?.getAttribute("href") === url) return existing;
-  const link = document.createElement("link");
-  link.id = linkId;
-  link.rel = "stylesheet";
-  link.href = url;
-  if (existing) existing.replaceWith(link);
-  else document.head.appendChild(link);
-  return link;
-}
-
-/**
- * Downloads a theme's UI/serif font files without using them, so a later
- * theme switch lays out once with the real fonts instead of laying out with
- * fallbacks and then doing a second full-tree recalc + relayout on swap.
- */
-const warmedFonts = new Set<string>();
-function warmFontFiles(manifest: ThemeExtensionManifest, link: HTMLLinkElement) {
-  if (warmedFonts.has(manifest.id) || !document.fonts?.load) return;
-  warmedFonts.add(manifest.id);
-  const run = () => {
-    const ui = firstFamily(manifest.fonts?.ui);
-    const serif = firstFamily(manifest.fonts?.serif);
-    const specs: string[] = [];
-    if (ui) specs.push(`400 16px "${ui}"`, `600 16px "${ui}"`);
-    if (serif) specs.push(`400 16px "${serif}"`);
-    for (const spec of specs) document.fonts.load(spec).catch(() => {});
-  };
-  if (link.sheet) run();
-  else link.addEventListener("load", run, { once: true });
-}
-
-/** Keep only the active custom stylesheet alongside reusable built-in fonts. */
-function ensureThemeFontLoaded(manifest: ThemeExtensionManifest) {
-  if (manifest.builtin || !manifest.fonts?.googleFontsUrl) {
-    document.getElementById(CUSTOM_FONT_ID)?.remove();
-  }
-  injectFontLink(manifest);
-}
-
 export function getThemePalette(manifest: ThemeExtensionManifest, mode: ColorMode) {
   const palette = manifest.tokens[mode];
   return Object.keys(palette).length > 0 ? palette : manifest.tokens[mode === "light" ? "dark" : "light"];
 }
 
-/**
- * Once per session, at idle, pre-warms the fonts of every built-in theme so
- * switching to Mistral / Muse / Corporate never pays a font-swap relayout.
- */
-let prewarmScheduled = false;
-function schedulePrewarmBuiltinFonts() {
-  if (prewarmScheduled || typeof document === "undefined") return;
-  prewarmScheduled = true;
-  whenIdle(() => {
-    for (const m of BUILTIN_THEMES) {
-      if (!m.fonts?.googleFontsUrl) continue;
-      const link = injectFontLink(m);
-      if (link) warmFontFiles(m, link);
-    }
-  }, 4000);
-}
-
 /** Builds the scoped override stylesheet text for a manifest + mode. */
 function buildThemeCss(manifest: ThemeExtensionManifest, colorMode: ColorMode): string {
+  if (manifest.id === WREN_DEFAULT_THEME.id) {
+    // Wren tokens live directly in src/index.css :root / [data-color-mode] for zero FOUC.
+    return "";
+  }
   const lines: string[] = [];
   for (const [key, value] of Object.entries(getThemePalette(manifest, colorMode))) {
     if (value) lines.push(`  --${key}: ${value};`);
@@ -140,7 +64,6 @@ function buildThemeCss(manifest: ThemeExtensionManifest, colorMode: ColorMode): 
   if (g?.radiusCard) lines.push(`  --radius-card: ${g.radiusCard};`);
   if (g?.radiusModal) lines.push(`  --radius-modal: ${g.radiusModal};`);
   if (g?.radiusPill) lines.push(`  --radius-pill: ${g.radiusPill};`);
-  if (g?.glassBlur) lines.push(`  --glass-blur: ${g.glassBlur};`);
 
   if (lines.length === 0) return "";
   return `:root[data-theme="${manifest.id}"][data-color-mode="${colorMode}"] {\n${lines.join("\n")}\n}`;
@@ -149,21 +72,15 @@ function buildThemeCss(manifest: ThemeExtensionManifest, colorMode: ColorMode): 
 let lastAppliedManifest: ThemeExtensionManifest | null = null;
 let lastAppliedMode: ColorMode | null = null;
 let lastAppliedCss: string | null = null;
-/** Built override CSS keyed by manifest object (custom drafts get fresh objects). */
 const cssCache = new WeakMap<ThemeExtensionManifest, Map<string, string>>();
 
-/** Sets a dataset attribute only when it changes (avoids needless style invalidation). */
 function setData(root: HTMLElement, key: string, value: string) {
   if (root.dataset[key] !== value) root.dataset[key] = value;
 }
 
 /**
- * Applies a theme extension + color mode to `document.documentElement` by:
- * 1. Setting `data-theme`, `data-color-mode`, `data-composer-rim`, `data-header-accent`
- * 2. Injecting a scoped `<style id="apsis-theme-extension-vars">` overriding only
- *    the tokens, fonts, and geometry defined by the active manifest.
- *    Switching back to `apsis` removes overrides cleanly.
- * No-op when the same manifest + mode is already applied.
+ * Applies a theme extension + color mode to `document.documentElement`.
+ * Zero remote network requests (airgap-safe).
  */
 export function applyThemeExtension(
   manifest: ThemeExtensionManifest,
@@ -173,8 +90,6 @@ export function applyThemeExtension(
   if (manifest === lastAppliedManifest && colorMode === lastAppliedMode) return;
   lastAppliedManifest = manifest;
   lastAppliedMode = colorMode;
-
-  ensureThemeFontLoaded(manifest);
 
   const cacheKey = `${manifest.id}|${colorMode}`;
   let css = cssCache.get(manifest)?.get(cacheKey);
@@ -187,32 +102,25 @@ export function applyThemeExtension(
     }
     perManifest.set(cacheKey, css);
   }
+
   let styleEl = document.getElementById(DYNAMIC_STYLE_ID) as HTMLStyleElement | null;
-  if (!styleEl) {
+  if (!styleEl && css) {
     styleEl = document.createElement("style");
     styleEl.id = DYNAMIC_STYLE_ID;
     document.head.appendChild(styleEl);
   }
-  // Write the stylesheet before flipping attributes so the browser does a
-  // single style recalc with the final tokens in place.
-  if (css !== lastAppliedCss || styleEl.textContent !== css) {
+  if (styleEl && (css !== lastAppliedCss || styleEl.textContent !== css)) {
     styleEl.textContent = css;
     lastAppliedCss = css;
   }
 
   const root = document.documentElement;
-  // colorScheme drives the native I-beam / caret color in WebView2 & browsers:
-  // without it the OS cursor stays inverted (white on white / black on black).
   root.style.colorScheme = colorMode;
   setData(root, "theme", manifest.id);
   setData(root, "colorMode", colorMode);
-  setData(root, "composerRim", manifest.slots?.composerRim ?? "prismatic");
-  setData(root, "headerAccent", manifest.slots?.headerAccent ?? "none");
-
-  schedulePrewarmBuiltinFonts();
 }
 
-/** Triggers a browser download of a portable `.apsis-theme.json` file. */
+/** Triggers a browser download of a portable `.kotoba-theme.json` file. */
 export function downloadThemeManifest(manifest: ThemeExtensionManifest): void {
   const exportable: ThemeExtensionManifest = {
     ...manifest,
@@ -223,7 +131,7 @@ export function downloadThemeManifest(manifest: ThemeExtensionManifest): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `${manifest.id}.apsis-theme.json`;
+  a.download = `${manifest.id}.kotoba-theme.json`;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);

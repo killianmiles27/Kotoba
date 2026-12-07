@@ -31,7 +31,6 @@ import type { Artifact, Message } from "../../lib/types";
 import { useKotobaStore, type StreamingState, type ToolCallRecord } from "../../lib/store";
 import { openPathInDefaultApp } from "../../lib/ipc";
 import { KotobaLogo } from "../../theme/KotobaLogo";
-import { strataWave } from "../../theme/strata";
 import { WidgetRenderer, MermaidBlock } from "../openui/WidgetRenderer";
 
 interface ChatThreadProps {
@@ -155,22 +154,53 @@ function needsProviderSetup(raw: string): boolean {
   return text.includes("provider") || text.includes("model");
 }
 
-const LiveStrataWave: React.FC = () => {
-  const [step, setStep] = useState(0);
-  useEffect(() => {
-    const id = window.setInterval(() => setStep((s) => (s + 1) % 9), 105);
-    return () => window.clearInterval(id);
-  }, []);
-  return (
-    <span
-      className="font-mono-code text-[11px] leading-[16px] tracking-[0.08em]"
-      style={{ color: "var(--presence)" }}
-      aria-hidden="true"
-    >
-      {strataWave(step)}
-    </span>
-  );
-};
+/**
+ * Calm Wren "ink pulse": a 2px hairline rule with one slow cobalt sweep.
+ * Replaces the ASCII strata wave — no glyph flicker, no neon, no per-frame
+ * React state (the animation is pure CSS, so streaming costs zero renders
+ * here).
+ */
+const StreamPulse: React.FC<{ width?: number; label?: string }> = ({
+  width = 34,
+  label = "Generating",
+}) => (
+  <span
+    className="kt-stream-rule inline-block shrink-0 rounded-full align-middle"
+    style={{ width }}
+    role="separator"
+    aria-label={label}
+  />
+);
+
+/**
+ * Internal prompt tags that Kotoba prepends to a user turn. They are transport
+ * detail, never something a person typed, so the bubble renders them as clean
+ * chips instead of raw `[PLAN_MODE]` text.
+ */
+const MODE_TAG_PATTERNS: { pattern: RegExp; label: string }[] = [
+  { pattern: /^\[PLAN_MODE\]\s*\n?/, label: "Plan" },
+  {
+    pattern: /^\[Deep Research Mode:[^\]]*\]\s*/,
+    label: "Deep research",
+  },
+];
+
+export function splitModeTags(content: string): { tags: string[]; body: string } {
+  let body = content ?? "";
+  const tags: string[] = [];
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const { pattern, label } of MODE_TAG_PATTERNS) {
+      if (pattern.test(body)) {
+        body = body.replace(pattern, "");
+        if (!tags.includes(label)) tags.push(label);
+        changed = true;
+      }
+    }
+  }
+  return { tags, body: body.trim() };
+}
 
 function friendlyToolActivity(name: string): string {
   const n = name.toLowerCase();
@@ -295,7 +325,7 @@ const ThinkingDisclosure: React.FC<{ thinking: string; live?: boolean }> = ({
           {live ? "reasoning" : "thought process"}
         </span>
         {live ? (
-          <LiveStrataWave />
+          <StreamPulse width={26} />
         ) : wordCount > 0 ? (
           <span className="font-mono-code tabular-nums text-[11px]" style={{ color: "var(--muted)" }}>
             · {wordCount}w
@@ -357,7 +387,7 @@ const ToolCallsDisclosure: React.FC<{ toolCalls: ToolCallRecord[]; live?: boolea
             ? `running ${activeTool.name}`
             : `used ${toolCalls.length} tool${toolCalls.length === 1 ? "" : "s"}`}
         </span>
-        {live && <LiveStrataWave />}
+        {live && <StreamPulse />}
       </button>
       <AnimatePresence initial={false}>
         {open && (
@@ -457,7 +487,7 @@ const CodeBlock: React.FC<{ language: string; code: string; children: React.Reac
         <span className="flex min-w-0 items-center gap-[7px]">
           <span
             className="h-[2px] w-[12px] shrink-0 rounded-full"
-            style={{ backgroundColor: "var(--presence-cyan)" }}
+            style={{ backgroundColor: "var(--accent)" }}
             aria-hidden="true"
           />
           <span
@@ -757,13 +787,10 @@ const RichMarkdown: React.FC<{ text: string; streaming: boolean }> = memo(({
         {text}
       </ReactMarkdown>
       {streaming && (
-        <motion.span
-          aria-hidden="true"
-          animate={{ opacity: [1, 0.2, 1] }}
-          transition={{ duration: 0.9, repeat: Infinity, ease: "easeInOut" }}
-          className="ml-[3px] inline-block h-[15px] w-[2px] align-middle"
-          style={{ backgroundColor: "var(--presence-cyan)" }}
-        />
+        // Calm Wren ink rule instead of a neon pulsing caret.
+        <span className="ml-[6px] inline-block align-middle">
+          <StreamPulse width={22} label="Writing" />
+        </span>
       )}
     </>
   );
@@ -876,6 +903,9 @@ const UserMessageRow: React.FC<UserMessageRowProps> = memo(({
   onEditSave,
   onFork,
 }) => {
+  // Internal tags ([PLAN_MODE], [Deep Research Mode: …]) are transport detail:
+  // render them as small Wren chips above the bubble, never as raw prompt text.
+  const { tags, body } = useMemo(() => splitModeTags(msg.content), [msg.content]);
   return (
     <motion.div
       data-message-id={msg.id}
@@ -911,9 +941,9 @@ const UserMessageRow: React.FC<UserMessageRowProps> = memo(({
             aria-label="Edit message"
             autoFocus
             rows={3}
-            className="ap-bubble w-full resize-y rounded-[12px] px-[12px] py-[10px] text-[14px] leading-[21px] focus:outline-none"
+            className="ap-bubble w-full resize-y rounded-[6px] px-[12px] py-[10px] text-[14px] leading-[21px] focus:outline-none"
             style={{
-              backgroundColor: "var(--surface-2)",
+              backgroundColor: "var(--surface)",
               border: "1px solid var(--border-strong)",
               color: "var(--ink)",
             }}
@@ -932,7 +962,7 @@ const UserMessageRow: React.FC<UserMessageRowProps> = memo(({
               onClick={() => void onEditSave(msg.id, editTextValue)}
               disabled={!editTextValue.trim() || isStreaming}
               data-testid={`edit-save-${msg.id}`}
-              className="kt-btn-primary flex h-[28px] items-center px-[10px] text-[12px] leading-[16px] font-medium disabled:opacity-50"
+              className="kt-btn-primary kt-press flex h-[28px] items-center px-[10px] text-[12px] leading-[16px] font-medium disabled:opacity-50"
             >
               Save & Send
             </button>
@@ -940,10 +970,28 @@ const UserMessageRow: React.FC<UserMessageRowProps> = memo(({
         </div>
       ) : (
         <>
+          {tags.length > 0 && (
+            <div className="mb-[4px] flex flex-wrap items-center justify-end gap-[4px]">
+              {tags.map((tag) => (
+                <span
+                  key={tag}
+                  data-testid={`user-mode-chip-${tag.toLowerCase().replace(/\s+/g, "-")}`}
+                  className="inline-flex items-center gap-[4px] rounded-[4px] px-[6px] py-[1px] text-[10.5px] leading-[16px] font-medium"
+                  style={{
+                    backgroundColor: "var(--accent-soft)",
+                    color: "var(--ink)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  {tag}
+                </span>
+              ))}
+            </div>
+          )}
           <div
             data-selectable="true"
-            className={`ap-bubble rounded-[18px] rounded-br-[6px] px-[16px] py-[10px] text-[14.5px] leading-[1.6] whitespace-pre-wrap break-words ${
-              compact ? "max-w-[92%]" : "max-w-[min(78%,520px)]"
+            className={`ap-bubble rounded-[6px] px-[14px] py-[9px] text-[14px] leading-[1.55] whitespace-pre-wrap break-words ${
+              compact ? "max-w-[92%]" : "max-w-[min(78%,560px)]"
             }`}
             style={{
               backgroundColor: "var(--surface-2)",
@@ -951,7 +999,7 @@ const UserMessageRow: React.FC<UserMessageRowProps> = memo(({
               color: "var(--ink)",
             }}
           >
-            {msg.content}
+            {body}
           </div>
           {/* Quiet hover action row: Edit & Resend + Fork */}
           <div className="mt-[4px] flex h-[24px] items-center gap-[2px] opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
@@ -961,7 +1009,7 @@ const UserMessageRow: React.FC<UserMessageRowProps> = memo(({
               aria-label="Edit and resend message"
               title="Edit and resend"
               data-testid={`edit-${msg.id}`}
-              className="kt-btn-secondary flex h-[24px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium"
+              className="kt-btn-secondary kt-press flex h-[24px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium"
             >
               <Pencil className="h-[12px] w-[12px]" strokeWidth={1.8} />
               <span>Edit</span>
@@ -1071,7 +1119,7 @@ const AssistantMessageRow: React.FC<AssistantMessageRowProps> = memo(({
         >
           {activeModelName}
         </span>
-        {isLastAssistant && <LiveStrataWave />}
+        {isLastAssistant && <StreamPulse width={28} />}
       </div>
 
       {/* Full-width breathable prose column (no left vertical line) */}
@@ -1242,6 +1290,9 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [hasOffscreenUpdate, setHasOffscreenUpdate] = useState(false);
+  // Edit/Fork failures stay inline and keep the user's text; a silent no-op
+  // used to leave them staring at an unchanged thread.
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const convArtifacts = useMemo(() => {
     if (!activeConversationId) return EMPTY_ARTIFACTS;
@@ -1300,13 +1351,28 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
     }
   }, [findOpen]);
 
-  // Ctrl/Cmd+F opens Find-in-Chat while the thread is mounted.
+  // Ctrl/Cmd+F opens Find-in-Chat only when the thread owns the keystroke:
+  // never over an open dialog, and never while the caret is in a studio /
+  // editor surface (TipTap doc, sheet cell, whiteboard, Excalidraw). Those
+  // surfaces have their own find behaviour and stealing the key here made them
+  // silently unusable.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
-        e.preventDefault();
-        setFindOpen(true);
-      }
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "f") return;
+      if (e.altKey) return;
+      if (typeof document === "undefined") return;
+      const dialog = document.querySelector(
+        '[role="dialog"][aria-modal="true"], [data-modal-open="true"], [aria-modal="true"]',
+      );
+      if (dialog) return;
+      const active = document.activeElement as HTMLElement | null;
+      const editable = active?.closest(
+        'input, textarea, select, [contenteditable="true"], [role="textbox"], .ProseMirror, .excalidraw',
+      ) as HTMLElement | null;
+      // The chat's own find field is the one editable that keeps the shortcut.
+      if (editable && editable.getAttribute("data-chat-find-input") !== "true") return;
+      e.preventDefault();
+      setFindOpen(true);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -1482,16 +1548,30 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
   const handleEditSave = useCallback(async (messageId: string, rawText: string) => {
     const text = rawText.trim();
     if (!text || !activeConversationId || streaming?.isStreaming) return;
-    setEditingId(null);
-    setEditText("");
+    setActionError(null);
     pinnedRef.current = true;
     setIsAtBottom(true);
-    await editAndResendMessage(activeConversationId, messageId, text);
+    try {
+      await editAndResendMessage(activeConversationId, messageId, text);
+      // Only collapse the editor once the edit actually landed; on failure the
+      // user keeps their text and an inline error explains what happened.
+      setEditingId(null);
+      setEditText("");
+    } catch (err) {
+      setActionError(
+        err instanceof Error && err.message.trim()
+          ? `Could not send your edit: ${err.message}`
+          : "Could not send your edit. Your text is still here — try again.",
+      );
+    }
   }, [activeConversationId, streaming?.isStreaming, editAndResendMessage]);
 
   const handleStartEdit = useCallback((msg: Message) => {
+    setActionError(null);
     setEditingId(msg.id);
-    setEditText(msg.content);
+    // Edit the prose the person wrote, not the internal [PLAN_MODE] tag we
+    // prepended to it.
+    setEditText(splitModeTags(msg.content).body || msg.content);
   }, []);
 
   const handleCancelEdit = useCallback(() => {
@@ -1502,13 +1582,19 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
   // new conversation (store.forkAtMessage) and switches to it. ---
   const handleFork = useCallback(async (msg: Message) => {
     if (!activeConversationId || streaming?.isStreaming || forkingId) return;
+    setActionError(null);
     setForkingId(msg.id);
     try {
       await forkAtMessage(activeConversationId, msg.id);
       setForkedId(msg.id);
       setTimeout(() => setForkedId(null), 2000);
-    } catch {
-      // Fork failures are silent — the chat stays on the original thread.
+    } catch (err) {
+      // Say it inline instead of pretending the fork happened.
+      setActionError(
+        err instanceof Error && err.message.trim()
+          ? `Could not fork this conversation: ${err.message}`
+          : "Could not fork this conversation. You are still in the original chat.",
+      );
     } finally {
       setForkingId(null);
     }
@@ -1547,7 +1633,7 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
     if (!last || last.role !== "assistant") return false;
     const prompt = messages[messages.length - 2];
     if (!prompt || prompt.role !== "user") return false;
-    return prompt.content.trimStart().startsWith("[PLAN_MODE]");
+    return splitModeTags(prompt.content).tags.includes("Plan");
   }, [messages, streaming?.isStreaming]);
 
   const handleApprovePlan = useCallback(() => {
@@ -1613,6 +1699,7 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
             <input
               ref={findInputRef}
               data-testid="chat-find-input"
+              data-chat-find-input="true"
               type="text"
               value={findQuery}
               onChange={(e) => setFindQuery(e.target.value)}
@@ -1766,7 +1853,7 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
                   type="button"
                   onClick={handleApprovePlan}
                   data-testid="plan-approve-run"
-                  className="kt-btn-primary flex h-[32px] items-center gap-[6px] px-[12px] text-[12.5px] leading-[18px] font-semibold"
+                  className="kt-btn-primary kt-press flex h-[32px] items-center gap-[6px] px-[12px] text-[12.5px] leading-[18px] font-semibold"
                 >
                   <Check className="h-[14px] w-[14px]" strokeWidth={2.2} aria-hidden="true" />
                   <span>Approve &amp; run</span>
@@ -1775,6 +1862,29 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
                   Sends your approval and runs the plan.
                 </span>
               </motion.div>
+            )}
+
+            {actionError && (
+              <div
+                role="alert"
+                data-testid="chat-action-error"
+                className="mt-[14px] flex items-center justify-between gap-[8px] rounded-[6px] px-[10px] py-[6px] text-[12px] leading-[17px]"
+                style={{
+                  backgroundColor: "var(--danger-bg)",
+                  color: "var(--danger)",
+                  border: "1px solid var(--danger)",
+                }}
+              >
+                <span className="min-w-0">{actionError}</span>
+                <button
+                  type="button"
+                  onClick={() => setActionError(null)}
+                  aria-label="Dismiss action error"
+                  className="kt-btn-secondary flex h-[22px] shrink-0 items-center px-[6px] text-[11px] leading-[16px] font-medium"
+                >
+                  Dismiss
+                </button>
+              </div>
             )}
 
             {streaming?.error && (
@@ -1813,7 +1923,7 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
         </div>
 
         <AnimatePresence>
-          {hasOffscreenUpdate && !isAtBottom && (
+          {!isAtBottom && (
             <motion.div
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
@@ -1824,15 +1934,24 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
               <button
                 type="button"
                 onClick={jumpToLatest}
-                className="ap-glass kt-transition pointer-events-auto flex h-[32px] items-center gap-[6px] rounded-full px-[14px] text-[12px] leading-[16px] font-medium hover:bg-[var(--surface-hover)]"
+                data-testid="jump-to-bottom"
+                className="ap-glass kt-transition kt-press pointer-events-auto flex h-[32px] items-center gap-[6px] rounded-full px-[14px] text-[12px] leading-[16px] font-medium hover:bg-[var(--surface-hover)]"
                 style={{
                   border: "1px solid var(--border-strong)",
                   color: "var(--ink)",
                   boxShadow: "var(--shadow-floating)",
+                  backgroundColor: "var(--surface-solid)",
                 }}
               >
+                {hasOffscreenUpdate && (
+                  <span
+                    aria-hidden="true"
+                    className="inline-block h-[5px] w-[5px] shrink-0 rounded-full"
+                    style={{ backgroundColor: "var(--accent)" }}
+                  />
+                )}
                 <ArrowDown className="h-[13px] w-[13px]" strokeWidth={1.8} aria-hidden="true" />
-                <span>Jump to latest</span>
+                <span>{hasOffscreenUpdate ? "New message below" : "Jump to bottom"}</span>
               </button>
             </motion.div>
           )}

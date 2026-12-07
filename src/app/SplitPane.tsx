@@ -13,6 +13,35 @@ const MIN_LEFT_PX = 290;
 const MIN_RIGHT_PX = 380;
 const MIN_SPLIT_CONTENT_W = MIN_LEFT_PX + MIN_RIGHT_PX; // 670px
 
+type NarrowView = "chat" | "pane";
+
+/** One target of the compact (< 670px) Chat / Right Pane switcher. */
+const NarrowSwitchButton: React.FC<{
+  label: string;
+  testId: string;
+  selected: boolean;
+  onSelect: () => void;
+}> = ({ label, testId, selected, onSelect }) => (
+  <button
+    type="button"
+    onClick={onSelect}
+    aria-pressed={selected}
+    data-testid={testId}
+    className={`kt-transition kt-press relative flex h-[22px] items-center rounded-[4px] px-[9px] text-[11.5px] leading-[16px] font-medium ${
+      selected ? "text-[var(--ink)]" : "text-[var(--muted)] hover:text-[var(--ink)]"
+    }`}
+  >
+    {label}
+    {selected && (
+      <span
+        aria-hidden="true"
+        className="absolute inset-x-[9px] bottom-0 h-[2px]"
+        style={{ backgroundColor: "var(--accent)" }}
+      />
+    )}
+  </button>
+);
+
 export const SplitPane: React.FC<SplitPaneProps> = ({
   left,
   right,
@@ -30,6 +59,10 @@ export const SplitPane: React.FC<SplitPaneProps> = ({
   const [dragRatio, setDragRatio] = useState<number | null>(null);
   const dragRafRef = useRef<number | null>(null);
   const pendingClientXRef = useRef<number | null>(null);
+  // Narrow windows (< 670px of content) cannot show two panes side by side.
+  // Instead of stranding the user in the right pane with no way back to
+  // Chat, the pane becomes one column behind a two-target switcher.
+  const [narrowView, setNarrowView] = useState<NarrowView>("pane");
 
   useEffect(() => {
     const el = containerRef.current;
@@ -141,10 +174,63 @@ export const SplitPane: React.FC<SplitPaneProps> = ({
     }
   };
 
-  if (rightFullscreen || !canSplit) {
+  if (rightFullscreen) {
     return (
       <div ref={containerRef} className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {right}
+        </div>
+      </div>
+    );
+  }
+
+  // Compact (narrow window): no room for two columns, so expose both panes
+  // through a 30px switcher. Chat is always one click away.
+  if (!canSplit) {
+    return (
+      <div
+        ref={containerRef}
+        data-testid="split-pane"
+        data-narrow="true"
+        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      >
+        <div
+          role="group"
+          aria-label="Switch workspace pane"
+          data-testid="split-pane-compact-switcher"
+          className="flex h-[30px] shrink-0 items-center gap-[2px] px-[8px]"
+          style={{
+            backgroundColor: "var(--bg-rail)",
+            borderBottom: "1px solid var(--border)",
+          }}
+        >
+          <NarrowSwitchButton
+            label="Chat"
+            testId="split-pane-compact-chat-btn"
+            selected={narrowView === "chat"}
+            onSelect={() => setNarrowView("chat")}
+          />
+          <NarrowSwitchButton
+            label="Right Pane"
+            testId="split-pane-compact-pane-btn"
+            selected={narrowView === "pane"}
+            onSelect={() => setNarrowView("pane")}
+          />
+        </div>
+        {/* Both sides stay mounted and only hide, so folding to one column
+            never unmounts a studio mid-edit or drops its local state. */}
+        <div
+          className={`min-h-0 min-w-0 flex-col overflow-hidden ${
+            narrowView === "chat" ? "flex flex-1" : "hidden"
+          }`}
+        >
+          {left}
+        </div>
+        <div
+          className={`min-h-0 min-w-0 flex-col overflow-hidden ${
+            narrowView === "pane" ? "flex flex-1" : "hidden"
+          }`}
+        >
           {right}
         </div>
       </div>
@@ -189,26 +275,13 @@ export const SplitPane: React.FC<SplitPaneProps> = ({
         className="kt-split-divider relative flex w-[8px] shrink-0 cursor-col-resize touch-none items-center justify-center focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--focus-ring)] focus-visible:outline-offset-[-2px]"
         style={{ backgroundColor: "var(--bg)" }}
       >
-        {/* Soft cobalt aura while hovered / focused / dragged */}
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-y-0 left-1/2 w-[11px] -translate-x-1/2"
-          style={{
-            background:
-              "linear-gradient(to right, transparent, color-mix(in srgb, var(--accent) 18%, transparent), transparent)",
-            opacity: dragging ? 1 : highlighted ? 0.7 : 0,
-            transition: "opacity 150ms ease-out",
-          }}
-        />
         <span
           className="kt-split-rule"
           aria-hidden="true"
           style={{
             width: cobalt ? 2 : 1,
             backgroundColor: cobalt ? "var(--accent)" : undefined,
-            boxShadow: cobalt ? "0 0 10px rgba(100,184,255,0.55)" : undefined,
-            transition:
-              "width 140ms ease-out, background-color 140ms ease-out, box-shadow 140ms ease-out",
+            transition: "width 140ms ease-out, background-color 140ms ease-out",
           }}
         />
         <span

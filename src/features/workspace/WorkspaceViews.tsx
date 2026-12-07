@@ -212,9 +212,15 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
     setBusy("connect");
     setFolderStatus(null);
     try {
-      const { ok } = await invokeProjectCommand('mount_project_folder', { projectId: project.id, path });
+      const { ok, error } = await invokeProjectCommand('mount_project_folder', { projectId: project.id, path });
+      if (!ok) {
+        // Never report success — or mark the folder mounted — when the backend
+        // refused (missing folder, permission error, or no desktop backend).
+        setFolderStatus(`Could not connect folder: ${error ?? "unknown error"}`);
+        return;
+      }
       setMountedPath(path);
-      setFolderStatus(ok ? "Folder connected and indexed." : "Folder connected (browser mock \u2014 stored locally).");
+      setFolderStatus("Folder connected and indexed.");
     } finally {
       setBusy(null);
     }
@@ -230,9 +236,13 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
     setBusy("reindex");
     setFolderStatus(null);
     try {
-      const { ok } = await invokeProjectCommand('mount_project_folder', { projectId: project.id, path });
+      const { ok, error } = await invokeProjectCommand('mount_project_folder', { projectId: project.id, path });
+      if (!ok) {
+        setFolderStatus(`Could not re-index folder: ${error ?? "unknown error"}`);
+        return;
+      }
       setMountedPath(path);
-      setFolderStatus(ok ? "Folder re-indexed." : "Folder re-indexed (browser mock \u2014 stored locally).");
+      setFolderStatus("Folder re-indexed.");
     } finally {
       setBusy(null);
     }
@@ -513,7 +523,11 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
           )}
         </div>
         {folderStatus && (
-          <p role="status" className="mt-[6px] text-[12px] leading-[16px]" style={{ color: "var(--ink-secondary)" }}>
+          <p
+            role={folderStatus.startsWith("Could not") ? "alert" : "status"}
+            className="mt-[6px] text-[12px] leading-[16px]"
+            style={{ color: folderStatus.startsWith("Could not") ? "var(--danger)" : "var(--ink-secondary)" }}
+          >
             {folderStatus}
           </p>
         )}

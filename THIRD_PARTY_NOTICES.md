@@ -1,16 +1,20 @@
 # Third-Party Notices — Kotoba
 
-Kotoba is a permissive (MIT / Apache-2.0) application built on open-source
-libraries. This file is the complete attribution ledger required by
-`OPEN_SOURCE_BLUEPRINT.md` §3 and is up to date through the M5/M6
-milestones (MCP plugin hub, editable memory, scheduler, voice
+Kotoba `v0.1.4` is an `AGPL-3.0-only` application built on permissively
+licensed open-source libraries; the recorded v2 target is `Apache-2.0` (see
+**License Strategy Note** below). This file is the complete attribution
+ledger required by `OPEN_SOURCE_BLUEPRINT.md` §3 and is up to date through
+the M1/M2/M6 security additions (signed audit chain, air-gap guard, OS
+sandbox, headless CLI, MCP plugin hub, editable memory, scheduler, voice
 transcription IPC). It must be kept current as dependencies are added.
 
 Copies of full license texts are distributed with each respective package.
 Copyright notices below are summarized; authoritative texts live in the
 packages themselves (`node_modules/<pkg>/LICENSE*`, `~/.cargo/registry/…`).
-All dependencies are permissively licensed (MIT / Apache-2.0 / ISC / BSD);
-no copyleft (GPL/AGPL) or commercial-only code is bundled.
+All bundled third-party dependencies are permissively licensed
+(MIT / Apache-2.0 / ISC / BSD); no copyleft (GPL/AGPL) or commercial-only
+third-party code is bundled. This describes third-party code only — it does
+not change Kotoba's own application license.
 
 ## Applications & Platforms
 
@@ -47,6 +51,23 @@ no copyleft (GPL/AGPL) or commercial-only code is bundled.
 - **SHA-2** (MIT / Apache-2.0) — hashing helpers.
 - **Rand** (MIT / Apache-2.0) — random helpers.
 - **URL** (MIT / Apache-2.0) — URL parsing.
+- **ed25519-dalek 2** (MIT / Apache-2.0) — Ed25519 signatures for audit
+  checkpoints, signed skill manifests/packs, and offline admin policy or
+  plugin bundles (v2 M1/M4). Copyright the dalek contributors.
+- **aes-gcm 0.10** (MIT / Apache-2.0) — AES-256-GCM authenticated encryption
+  for matter-scoped workspace/database and file encryption (v2 M5).
+  Copyright the RustCrypto authors.
+- **regex 1** (MIT / Apache-2.0) — deterministic DLP/PII/PHI pattern scanning
+  and Office/PDF safety checks (v2 M1/M3). Copyright the rust-lang contributors.
+- **serde_yaml 0.9** (MIT / Apache-2.0) — signed admin policy and skill
+  manifest deserialization alongside `serde_json` (v2 M1/M4).
+- **clap 4** (MIT / Apache-2.0) — argument parsing for `kotoba-cli run`,
+  `replay`, and `audit verify` (v2 M6).
+- **hex 0.4** (MIT / Apache-2.0) — hex encoding/decoding of Ed25519 public
+  keys, signatures, and SHA-256 digests in audit/trace output (v2 M1/M6).
+- **windows-sys 0.59** (MIT / Apache-2.0) — Windows Job Objects, Restricted
+  Tokens, and process/thread security APIs backing the OS sandbox
+  (v2 M2, Windows target only). Copyright Microsoft Corporation.
 
 ## Frontend (`src/`)
 
@@ -135,10 +156,27 @@ license above governs.
 - **Univer XLSX import/export bridge** (commercial) — excluded; **FortuneSheet
   (MIT) + OfficeCLI (Apache-2.0)** cover `.xlsx` round-trip instead.
 
+## License Strategy Note (v2)
+
+Kotoba `v0.1.4` is licensed `AGPL-3.0-only`. Strong copyleft protects the
+commons but can trigger legal review or block distribution in hospital,
+enterprise, and defense procurement. The recorded **v2 decision** is to
+relicense the Kotoba codebase to **Apache-2.0** to maximize enterprise and
+defense adoption. Full rationale and deployer-facing wording are in
+`SECURITY.md` §9.
+
+The decision is not self-executing: until copyright holders approve and
+`LICENSE`, `package.json`, and `src-tauri/Cargo.toml` are updated, the
+repository legally remains `AGPL-3.0-only`. Every bundled third-party
+dependency listed above is permissive; the AGPL-licensed **Cherry Studio**
+and the commercial `tldraw` / `Univer` bridge remain explicitly excluded.
+
 ## License Compliance
 
 CI must fail on copyleft / commercial-only additions:
 `cargo deny check licenses` and an npm `license-checker` equivalent
 (see `OPEN_SOURCE_BLUEPRINT.md` §3). New Rust or npm dependencies must
 be reviewed against the permissive allow-list (MIT / Apache-2.0 / ISC /
-BSD) before merging, and this file updated in the same change.
+BSD) before merging, and this file updated in the same change. Such a
+dependency is a release blocker for both the `AGPL-3.0-only` v0.1.4 line
+and the planned `Apache-2.0` v2 line.

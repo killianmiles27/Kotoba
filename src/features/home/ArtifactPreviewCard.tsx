@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useMemo } from "react";
 import {
   FileText,
   Presentation,
@@ -50,15 +50,35 @@ interface ParsedPreview {
   tableRows?: string[][];
 }
 
+/**
+ * Preview parsing is capped: a large doc/sheet can be hundreds of KB of JSON,
+ * and Home renders up to three folios on the critical path of the first paint.
+ * A folio shows at most two lines / two table rows, so only the head of the
+ * payload can ever be visible.
+ */
+const PREVIEW_CHAR_LIMIT = 4096;
+
+/**
+ * Parse the head of an artifact's JSON. When the payload is longer than the
+ * cap we still try the capped slice first, and fall back to the raw slice as
+ * plain text — a folio must never stall the desk, and must never throw.
+ */
 function extractPreview(artifact: Artifact): ParsedPreview {
   const raw = artifact.content_json?.trim();
   if (!raw) {
     return { summary: "Blank canvas — click to open and start editing." };
   }
+  // Cap the payload: a large doc/sheet is mostly invisible to a two-line folio,
+  // and parsing all of it on the Home paint path is the stall we are removing.
+  const capped = raw.length > PREVIEW_CHAR_LIMIT ? raw.slice(0, PREVIEW_CHAR_LIMIT) : raw;
+  return parsePreviewJson(capped, artifact.kind);
+}
+
+function parsePreviewJson(raw: string, kind: string): ParsedPreview {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
 
-    if (artifact.kind === "doc") {
+    if (kind === "doc") {
       const html =
         typeof parsed.html === "string"
           ? parsed.html
@@ -73,7 +93,7 @@ function extractPreview(artifact: Artifact): ParsedPreview {
       };
     }
 
-    if (artifact.kind === "slides") {
+    if (kind === "slides") {
       const slides = Array.isArray(parsed.slides) ? parsed.slides : [];
       const first = slides[0] as Record<string, unknown> | undefined;
       const firstTitle =
@@ -96,7 +116,7 @@ function extractPreview(artifact: Artifact): ParsedPreview {
       };
     }
 
-    if (artifact.kind === "sheet") {
+    if (kind === "sheet") {
       const sheets = Array.isArray(parsed.sheets) ? parsed.sheets : [];
       const firstSheet = sheets[0] as Record<string, unknown> | undefined;
       const cells = (firstSheet?.cells ?? parsed.cells) as Record<string, unknown> | undefined;
@@ -126,7 +146,7 @@ function extractPreview(artifact: Artifact): ParsedPreview {
       return { summary: "Spreadsheet grid with live formulas.", meta: "Sheet" };
     }
 
-    if (artifact.kind === "design") {
+    if (kind === "design") {
       const elements = Array.isArray(parsed.elements) ? parsed.elements : [];
       const subtitle =
         typeof parsed.subtitle === "string" && parsed.subtitle.trim()
@@ -137,7 +157,7 @@ function extractPreview(artifact: Artifact): ParsedPreview {
       return { summary: subtitle, meta: "Artboard" };
     }
 
-    if (artifact.kind === "whiteboard") {
+    if (kind === "whiteboard") {
       const elements = Array.isArray(parsed.elements) ? parsed.elements : [];
       return {
         summary:
@@ -223,7 +243,12 @@ export const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
 }) => {
   const { tintBg, accent, label, icon } = kindMeta(artifact.kind);
   const absDate = absoluteDate(artifact.updated_at);
-  const preview = extractPreview(artifact);
+  // Keyed on the three fields that can change the preview: the folio for an
+  // untouched artifact never re-parses while the desk re-renders.
+  const preview = useMemo(
+    () => extractPreview(artifact),
+    [artifact.id, artifact.updated_at, artifact.content_json],
+  );
 
   return (
     <button

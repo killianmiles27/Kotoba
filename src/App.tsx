@@ -39,6 +39,8 @@ class StudioErrorBoundary extends React.Component<
   }
 }
 import { AutonomyApprovalModal } from "./components/AutonomyApprovalModal";
+import { getDeploymentProfile } from "./lib/harnessIpc";
+import type { DeploymentProfile, DeploymentProfileView } from "./lib/harnessTypes";
 import { useKotobaStore } from "./lib/store";
 import { hasOpenDialog, isTopDialog } from "./lib/useDialogFocus";
 import { ThemeRuntime } from "./theme/ThemeRuntime";
@@ -59,6 +61,9 @@ const loadCommandPalette = () =>
 const CommandPalette = lazy(loadCommandPalette);
 const OnboardingModal = lazy(() =>
   import("./features/onboarding/OnboardingModal").then((m) => ({ default: m.OnboardingModal })),
+);
+const WorkHarnessDrawer = lazy(() =>
+  import("./features/harness/WorkHarnessDrawer").then((m) => ({ default: m.WorkHarnessDrawer })),
 );
 const loadProviderSettingsModal = () =>
   import("./features/onboarding/ProviderSettingsModal").then((m) => ({
@@ -94,6 +99,41 @@ const loadPdfStudio = () => import("./features/studios/pdf/PdfStudio");
 const PdfStudio = lazy(() =>
   import("./features/studios/pdf/PdfStudio").then((m) => ({ default: m.PdfStudio })),
 );
+
+type HarnessTab = "inspector" | "stepper" | "diff" | "claims";
+
+/** Which surface owns the right pane. Precedence: artifact > pdf > browser. */
+type RightPaneKind = "artifact" | "pdf" | "browser" | null;
+
+const DEPLOYMENT_PROFILES: readonly DeploymentProfile[] = [
+  "standard",
+  "enterprise",
+  "healthcare_hipaa",
+  "defense_airgap",
+];
+
+function normalizeDeploymentProfile(value: string): DeploymentProfile {
+  return DEPLOYMENT_PROFILES.includes(value as DeploymentProfile)
+    ? (value as DeploymentProfile)
+    : "standard";
+}
+
+/**
+ * QA can deep-link straight into a harness surface:
+ * `?harness=1` (or `inspector`) and `?harness=stepper|diff|claims`.
+ */
+function readHarnessQuery(): { open: boolean; tab: HarnessTab } {
+  if (typeof window === "undefined") return { open: false, tab: "inspector" };
+  const value = new URLSearchParams(window.location.search).get("harness");
+  if (value === null) return { open: false, tab: "inspector" };
+  if (value === "1" || value === "true" || value === "inspector") {
+    return { open: true, tab: "inspector" };
+  }
+  if (value === "stepper" || value === "diff" || value === "claims") {
+    return { open: true, tab: value };
+  }
+  return { open: false, tab: "inspector" };
+}
 
 /** Sleek Kotoba mono loading fallback while a studio chunk resolves. */
 function StudioLoadingFallback() {
@@ -162,6 +202,10 @@ export default function App() {
   const [approvalOpen, setApprovalOpen] = useState(false);
   const [studioFullscreen, setStudioFullscreen] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
+  const [harnessQuery] = useState(readHarnessQuery);
+  const [harnessOpen, setHarnessOpen] = useState(harnessQuery.open);
+  const [harnessTab] = useState<HarnessTab>(harnessQuery.tab);
+  const [deploymentProfile, setDeploymentProfile] = useState<DeploymentProfile>("standard");
   const autoOpenedRef = useRef(false);
   // Shell-dialog invoker for focus restore. Captured synchronously in
   // the open handlers below (before any dialog focuses itself), kept
@@ -192,13 +236,34 @@ export default function App() {
     captureShellInvoker();
     setOnboardingOpen(true);
   }, [captureShellInvoker]);
+  const openHarness = useCallback(() => {
+    captureShellInvoker();
+    setHarnessOpen(true);
+  }, [captureShellInvoker]);
+  const closeHarness = useCallback(() => setHarnessOpen(false), []);
+  const handleProfileChange = useCallback((profile: DeploymentProfile) => {
+    setDeploymentProfile(profile);
+  }, []);
   const toggleFocusMode = useCallback(() => setFocusMode((active) => !active), []);
   const anyModalOpen = paletteOpen || onboardingOpen || settingsOpen;
-  const workspaceObscured = anyModalOpen || approvalOpen;
+  const workspaceObscured = anyModalOpen || approvalOpen || harnessOpen;
 
   const openArtifact = openArtifactId
     ? artifacts.find((a) => a.id === openArtifactId) ?? null
     : null;
+
+  // One right-pane precedence for the whole shell (App / Titlebar /
+  // RightPaneSwitcher): artifact > PDF > browser. The store opens at most
+  // one surface at a time, but every consumer must agree on which one wins
+  // if they ever overlap, otherwise the pane and its toggle disagree.
+  const activeRightPane: RightPaneKind = openArtifact
+    ? "artifact"
+    : pdfOpen
+      ? "pdf"
+      : browserOpen
+        ? "browser"
+        : null;
+  const hasRightPane = activeRightPane !== null;
 
   const handleNewChat = useCallback(() => {
     setActiveSection("home");
@@ -227,6 +292,20 @@ export default function App() {
   useEffect(() => {
     void loadBootstrap();
   }, [loadBootstrap]);
+
+  // The titlebar pill reflects the live harness profile. Browser/Vite QA
+  // uses the in-memory harness fallback; backend errors keep Standard.
+  useEffect(() => {
+    let cancelled = false;
+    void getDeploymentProfile()
+      .then((view: DeploymentProfileView) => {
+        if (!cancelled) setDeploymentProfile(normalizeDeploymentProfile(view.profile));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Quiet startup update check (stable builds only). Silent and
   // non-blocking: network errors never surface and never block boot.
@@ -306,20 +385,38 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.repeat) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        if ((hasOpenDialog() && !isTopDialog("command-palette")) || (anyModalOpen && !paletteOpen)) return;
+        if (
+          (hasOpenDialog() && !isTopDialog("command-palette")) ||
+          (anyModalOpen && !paletteOpen) ||
+          harnessOpen
+        ) {
+          return;
+        }
         e.preventDefault();
         if (paletteOpen) setPaletteOpen(false);
         else openPalette();
         return;
       }
-      if (anyModalOpen || hasOpenDialog()) return;
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
+      // Command-palette-style shortcut: Work Harness stays reachable even
+      // when the consumer profile pill is intentionally hidden.
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "h") {
+        if (harnessOpen || (hasOpenDialog() && !isTopDialog("command-palette"))) return;
+        e.preventDefault();
+        setPaletteOpen(false);
+        openHarness();
+        return;
+      }
+      if (anyModalOpen || harnessOpen || hasOpenDialog()) return;
+      const editable = isEditableTarget(e.target);
+      // Ctrl/Cmd+N only outside text fields: in an editor it is the browser
+      // "new window" gesture and must not discard the user's place.
+      if (!editable && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
         handleNewChat();
       }
       // Ctrl+B / Ctrl+. toggle chrome — leave text-editing surfaces alone
       // (Ctrl+B there is conventionally bold, not a rail toggle).
-      if (isEditableTarget(e.target)) return;
+      if (editable) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
         e.preventDefault();
         toggleSidebar();
@@ -331,9 +428,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleNewChat, toggleSidebar, toggleFocusMode, anyModalOpen, paletteOpen, openPalette]);
-
-  const hasRightPane = Boolean(openArtifact || browserOpen || pdfOpen);
+  }, [handleNewChat, toggleSidebar, toggleFocusMode, anyModalOpen, harnessOpen, paletteOpen, openPalette, openHarness]);
 
   // "Ask about this PDF" from the PDF Studio companion. If Home has no
   // active conversation yet (fresh launch, onboarding finished, PDF opened
@@ -360,11 +455,6 @@ export default function App() {
     },
     [activeConversationId, newConversation, openPdf, sendMessage],
   );
-
-  // Lets the Saturn ASCII backdrop freeze at 0% CPU while any modal is open.
-  useEffect(() => {
-    document.documentElement.dataset.modalOpen = workspaceObscured ? "true" : "";
-  }, [workspaceObscured]);
 
   // Restore focus to the shell invoker when the last shell dialog
   // closes. Skips Settings -> Add provider swaps (anyModalOpen stays
@@ -396,7 +486,10 @@ export default function App() {
       style={{ background: "var(--bg)", color: "var(--ink)" }}
     >
       <ThemeRuntime />
-      <div className="flex min-h-0 min-w-0 flex-1 flex-row overflow-hidden" inert={anyModalOpen}>
+      <div
+        className="flex min-h-0 min-w-0 flex-1 flex-row overflow-hidden"
+        inert={anyModalOpen || harnessOpen || approvalOpen}
+      >
       {/* Full-height left sidebar rail (flush to top edge) */}
       {sidebarOpen && !studioFullscreen && !focusMode && (
         <MemoSidebar
@@ -417,6 +510,8 @@ export default function App() {
           studioFullscreen={studioFullscreen}
           focusMode={focusMode}
           onToggleFocusMode={toggleFocusMode}
+          deploymentProfile={deploymentProfile}
+          onOpenHarness={openHarness}
         />
 
         <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -431,16 +526,9 @@ export default function App() {
                     </Suspense>
                   )}
                   <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-                    <StudioErrorBoundary resetKey={`${browserOpen ? "browser" : pdfOpen ? "pdf" : openArtifact?.id ?? "none"}`}>
+                    <StudioErrorBoundary resetKey={`${activeRightPane ?? "none"}:${openArtifact?.id ?? ""}`}>
                     <Suspense fallback={<StudioLoadingFallback />}>
-                    {browserOpen ? (
-                      <BrowserPane
-                        fullscreen={studioFullscreen}
-                        onToggleFullscreen={() => setStudioFullscreen((f) => !f)}
-                        onClose={closeBrowserPane}
-                        obscuredByModal={workspaceObscured}
-                      />
-                    ) : openArtifact?.kind === "slides" ? (
+                    {openArtifact?.kind === "slides" ? (
                       <SlidesStudio
                         key={openArtifact.id}
                         artifact={openArtifact}
@@ -480,12 +568,19 @@ export default function App() {
                         onToggleFullscreen={() => setStudioFullscreen((f) => !f)}
                         onClose={closeArtifact}
                       />
-                    ) : pdfOpen ? (
+                    ) : activeRightPane === "pdf" ? (
                       <PdfStudio
                         doc={openPdf}
                         onOpenFile={() => void openPdfFile()}
                         onAskAboutPdf={handleAskAboutPdf}
                         onClose={closePdfPane}
+                      />
+                    ) : activeRightPane === "browser" ? (
+                      <BrowserPane
+                        fullscreen={studioFullscreen}
+                        onToggleFullscreen={() => setStudioFullscreen((f) => !f)}
+                        onClose={closeBrowserPane}
+                        obscuredByModal={workspaceObscured}
                       />
                     ) : null}
                     </Suspense>
@@ -557,6 +652,17 @@ export default function App() {
       )}
 
       <AutonomyApprovalModal onVisibilityChange={setApprovalOpen} />
+
+      {harnessOpen && (
+        <Suspense fallback={null}>
+          <WorkHarnessDrawer
+            open={harnessOpen}
+            onClose={closeHarness}
+            initialTab={harnessTab}
+            onProfileChange={handleProfileChange}
+          />
+        </Suspense>
+      )}
 
       {paletteOpen && (
         <Suspense fallback={null}>

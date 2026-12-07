@@ -346,6 +346,18 @@ pub fn parse_callback_query(target: &str) -> OAuthCallbackParams {
     parse_oauth_callback_query(target)
 }
 
+/// OpenAI's OAuth token endpoint (the only egress of the PKCE flow).
+const OAUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+
+/// Gate the OAuth token endpoint through the deployment egress guard.
+///
+/// The token exchange/refresh happens outside `build_provider`, so without this
+/// a `defense_airgap` (or allowlisted `enterprise`) install would still post
+/// the authorization code / refresh token to a remote endpoint.
+fn guard_token_endpoint() -> Result<(), crate::providers::airgap::AirGapError> {
+    crate::providers::airgap::check_egress_allowed(OAUTH_TOKEN_URL)
+}
+
 /// Exchange an authorization code for tokens (PKCE verification).
 pub async fn exchange_code(
     client_id: &str,
@@ -353,9 +365,14 @@ pub async fn exchange_code(
     code_verifier: &str,
     redirect_uri: &str,
 ) -> Result<TokenResponse, ProviderError> {
+    guard_token_endpoint().map_err(|error| {
+        ProviderError::Config(format!(
+            "ChatGPT sign-in blocked by deployment egress policy: {error}. No token request was sent (fail-closed)."
+        ))
+    })?;
     let client = reqwest::Client::new();
     let resp = client
-        .post("https://auth.openai.com/oauth/token")
+        .post(OAUTH_TOKEN_URL)
         .form(&[
             ("grant_type", "authorization_code"),
             ("client_id", client_id),
@@ -385,9 +402,14 @@ pub async fn refresh_access_token(
     refresh_token: &str,
     client_id: &str,
 ) -> Result<TokenResponse, String> {
+    guard_token_endpoint().map_err(|error| {
+        format!(
+            "Token refresh blocked by deployment egress policy: {error}. No request was sent (fail-closed)."
+        )
+    })?;
     let client = reqwest::Client::new();
     let resp = client
-        .post("https://auth.openai.com/oauth/token")
+        .post(OAUTH_TOKEN_URL)
         .form(&[
             ("grant_type", "refresh_token"),
             ("client_id", client_id),

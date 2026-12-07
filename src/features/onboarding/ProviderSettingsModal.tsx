@@ -1,5 +1,5 @@
 import React, { useMemo, useState, useEffect, useRef } from "react";
-import { X, Plus, RefreshCw, Check, Search, Orbit, Brain, Plug, CalendarClock, Sparkles, Trash2, Pencil, Play, Activity, Star, Lock, Download, Moon } from "lucide-react";
+import { X, Plus, RefreshCw, Check, Search, Brain, Plug, CalendarClock, Sparkles, Trash2, Pencil, Play, Activity, Star, Lock, Download, Moon } from "lucide-react";
 import { useKotobaStore } from "../../lib/store";
 import {
   getSettings,
@@ -16,7 +16,6 @@ import {
 import type { LocalAiProgressEvent, LocalAiStatus } from "../../lib/types";
 import { KotobaLogo } from "../../theme/KotobaLogo";
 import { useActiveTheme } from "../../theme/useActiveTheme";
-import { strataWave } from "../../theme/strata";
 import { ThemesPanel } from "./ThemesPanel";
 import { WebSearchPanel } from "./WebSearchPanel";
 import { useDialogFocus } from "../../lib/useDialogFocus";
@@ -31,19 +30,19 @@ interface ProviderSettingsModalProps {
   initialTab?: SettingsTab;
 }
 
-/** Crisp streaming strata indicator used while provider models sync. */
-const SyncWave: React.FC = () => {
-  const [step, setStep] = useState(0);
-  useEffect(() => {
-    const id = window.setInterval(() => setStep((s) => (s + 1) % 9), 110);
-    return () => window.clearInterval(id);
-  }, []);
-  return (
-    <span aria-hidden="true" className="font-mono-code text-[11px] leading-[14px] tracking-[0.12em]">
-      {strataWave(step, 7)}
-    </span>
-  );
-};
+/** Crisp CSS-only sync indicator used while provider models sync. */
+const SyncWave: React.FC = () => (
+  <span
+    aria-hidden="true"
+    className="font-mono-code flex items-center gap-[5px] text-[10.5px] leading-[14px] tracking-[0.1em] uppercase"
+  >
+    <span
+      className="h-[5px] w-[5px] shrink-0 animate-pulse rounded-full"
+      style={{ backgroundColor: "var(--presence)" }}
+    />
+    syncing
+  </span>
+);
 
 interface SegmentedOption<T extends string> {
   value: T;
@@ -1266,8 +1265,6 @@ const GeneralPanel: React.FC = () => {
   const setPreviewMode = useKotobaStore((s) => s.setPreviewMode);
   const colorMode = useKotobaStore((s) => s.colorMode);
   const setColorMode = useKotobaStore((s) => s.setColorMode);
-  const asciiMode = useKotobaStore((s) => s.asciiMode);
-  const setAsciiMode = useKotobaStore((s) => s.setAsciiMode);
   const showTps = useKotobaStore((s) => s.showTps);
   const setShowTps = useKotobaStore((s) => s.setShowTps);
   const updateInfo = useKotobaStore((s) => s.updateInfo);
@@ -1277,9 +1274,6 @@ const GeneralPanel: React.FC = () => {
   const checkForUpdates = useKotobaStore((s) => s.checkForUpdates);
   const installAvailableUpdate = useKotobaStore((s) => s.installAvailableUpdate);
   const activeTheme = useActiveTheme();
-  const backdropKind = activeTheme.slots?.backdrop;
-  const showBackdropToggle = backdropKind !== "none";
-  const backdropLabel = backdropKind === "saturn-ascii" ? "Background texture" : "Backdrop";
 
   const rowTitle: React.CSSProperties = { fontSize: "13px", lineHeight: "18px", fontWeight: 600, color: "var(--ink)" };
   const rowSub: React.CSSProperties = { fontSize: "12px", lineHeight: "17px", color: "var(--muted)" };
@@ -1311,35 +1305,6 @@ const GeneralPanel: React.FC = () => {
             onChange={(mode) => void setColorMode(mode)}
           />
         </div>
-
-        {showBackdropToggle && (
-          <div className="flex flex-wrap items-start justify-between gap-x-[16px] gap-y-[10px] py-[18px]" style={{ borderTop: "1px solid var(--border)" }}>
-            <div className="min-w-[220px] flex-1">
-              <div className="flex items-center gap-[7px]" style={rowTitle}>
-                <span>{backdropLabel}</span>
-                {backdropKind === "saturn-ascii" && (
-                  <span aria-hidden="true" className="flex items-center gap-[5px]">
-                    <Orbit className="h-[12px] w-[12px]" strokeWidth={1.65} style={{ color: asciiMode === "off" ? "var(--muted)" : "var(--presence-cyan)" }} />
-                  </span>
-                )}
-              </div>
-              <div className="mt-[2px]" style={rowSub}>A subtle texture behind windows. Turn it off if you prefer a plain background.</div>
-            </div>
-            <Segmented
-              label={backdropLabel}
-              caption="Texture"
-              layoutId="apsis-appearance-saturn"
-              value={asciiMode}
-              testId="backdrop-toggle"
-              options={[
-                { value: "on", label: "Vivid" },
-                { value: "subtle", label: "Subtle" },
-                { value: "off", label: "Off" },
-              ]}
-              onChange={(mode) => void setAsciiMode(mode)}
-            />
-          </div>
-        )}
 
         <div className="flex flex-wrap items-start justify-between gap-x-[16px] gap-y-[10px] py-[18px]" style={{ borderTop: "1px solid var(--border)" }}>
           <div className="min-w-[220px] flex-1">
@@ -1473,6 +1438,9 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
   const syncedTimer = useRef<number | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  // Where the last press started. A scrim click only dismisses when the press
+  // AND the click both land on the scrim itself.
+  const scrimMouseDownTargetRef = useRef<EventTarget | null>(null);
 
   // APG tabs keyboard grammar: arrows move focus + activate (automatic
   // activation), Home/End jump to the ends. Tabs use roving tabindex
@@ -1657,7 +1625,15 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
             className="fixed inset-0 z-[60] flex items-center justify-center p-[24px]"
             style={{ backgroundColor: "var(--modal-scrim)" }}
             onMouseDown={(e) => {
-              if (e.target === e.currentTarget) onClose();
+              // Record where the press started; dismissing on mousedown would
+              // kill an unsaved form when a drag starts in an input and ends
+              // on the scrim (or a text selection runs out of the panel).
+              scrimMouseDownTargetRef.current = e.target;
+            }}
+            onClick={(e) => {
+              const startedOnScrim = scrimMouseDownTargetRef.current === e.currentTarget;
+              scrimMouseDownTargetRef.current = null;
+              if (startedOnScrim && e.target === e.currentTarget) onClose();
             }}
           >
             <div
@@ -2397,8 +2373,15 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                                   />
                                 </button>
                               )}
-                              <span
-                                className="flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-[3px]"
+                              <button
+                                type="button"
+                                role="checkbox"
+                                aria-checked={m.enabled}
+                                aria-label={`${m.enabled ? "Disable" : "Enable"} ${m.display_name}`}
+                                title={m.enabled ? "Disable model" : "Enable model"}
+                                data-testid={`model-enable-${m.id}`}
+                                onClick={() => void toggleModel(m.id, !m.enabled)}
+                                className="kt-transition flex h-[20px] w-[20px] shrink-0 items-center justify-center rounded-[3px]"
                                 style={{
                                   backgroundColor: m.enabled ? "var(--accent-btn)" : "transparent",
                                   color: m.enabled ? "var(--accent-btn-ink)" : "transparent",
@@ -2406,12 +2389,11 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                                     ? "1px solid var(--accent-btn)"
                                     : "1px solid var(--border-strong)",
                                 }}
-                                aria-hidden="true"
                               >
                                 {m.enabled && (
-                                  <Check className="h-[11px] w-[11px]" strokeWidth={2.6} />
+                                  <Check className="h-[11px] w-[11px]" strokeWidth={2.6} aria-hidden="true" />
                                 )}
-                              </span>
+                              </button>
                             </div>
                             </div>
                             );

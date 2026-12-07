@@ -15,6 +15,7 @@ import {
   ExternalLink,
   Orbit,
   Lock,
+  Zap,
 } from "lucide-react";
 import { useKotobaStore } from "../../lib/store";
 import {
@@ -47,6 +48,24 @@ const CLEAR_PRESENCE_SCRIPT =
   "document.getElementById('__apsis_ai_cursor__')?.remove();" +
   "document.getElementById('__apsis_reticle__')?.remove();" +
   "document.getElementById('__kotoba_ai_cursor__')?.remove();";
+
+/** Mirror the KOTOBA_FAST_CURSOR / BrowserPane option into the child WebView. */
+function fastCursorScript(enabled: boolean): string {
+  return `(() => { window.__kotobaFastCursor = ${enabled}; try { window.localStorage?.setItem('kotoba-fast-cursor', '${enabled ? "1" : "0"}'); } catch {} window.dispatchEvent(new CustomEvent('kotoba-fast-cursor', { detail: ${enabled} })); return true; })()`;
+}
+
+/** A manual takeover invalidates every numbered @e ref in the live page. */
+const INVALIDATE_REFS_SCRIPT =
+  "(() => { window.__invalidateKotobaRefs?.('takeover'); " +
+  "window.__kotobaAgent?.invalidateRefs?.('takeover'); return true; })()";
+
+function readFastCursorPreference(): boolean {
+  try {
+    return window.localStorage?.getItem("kotoba-fast-cursor") === "1";
+  } catch {
+    return false;
+  }
+}
 
 interface CaptureInfo {
   capture_id?: string;
@@ -128,6 +147,8 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
 
   const [urlDraft, setUrlDraft] = useState(activeTab?.url || DEMO_URL);
   const [aiPaused, setAiPaused] = useState(false);
+  const [fastCursor, setFastCursor] = useState(readFastCursorPreference);
+  const [liveBrowserActive, setLiveBrowserActive] = useState(false);
   const [snapshot, setSnapshot] = useState<PageSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [capture, setCapture] = useState<CaptureFeedback>({ status: "idle" });
@@ -182,6 +203,7 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
   useEffect(() => {
     if (isDemoPage || obscuredByModal) {
       openedRef.current = false;
+      setLiveBrowserActive(false);
       void browserHide().catch(() => {});
       return;
     }
@@ -202,6 +224,7 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
           .then(() => {
             if (cancelled) return;
             openedRef.current = true;
+            setLiveBrowserActive(true);
             // Re-sync once layout settles in case SplitPane/sidebar shifted during open
             requestAnimationFrame(() => measureAndSync(false));
           })
@@ -220,6 +243,7 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
     return () => {
       cancelled = true;
       openedRef.current = false;
+      setLiveBrowserActive(false);
       cancelAnimationFrame(rafId);
       ro.disconnect();
       window.removeEventListener("resize", onResize);
@@ -244,6 +268,13 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
     });
     return () => cancelAnimationFrame(rafId);
   }, [splitRatio, sidebarOpen, fullscreen, isDemoPage, obscuredByModal]);
+
+  // Push the instant-cursor flag into the native page whenever a live view
+  // opens or the pill changes; the runtime reads it before every action.
+  useEffect(() => {
+    if (!liveBrowserActive || isDemoPage || obscuredByModal) return;
+    void browserEval(fastCursorScript(fastCursor)).catch(() => {});
+  }, [fastCursor, liveBrowserActive, isDemoPage, obscuredByModal]);
 
   const agentBrowserLabel = agentActive && agentTargetKind === "browser" ? agentLabel : null;
   const activeBrowserLabel = aiPaused ? null : browserAiStatus || agentBrowserLabel;
@@ -328,9 +359,23 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
     if (!nextPaused) return;
     setBrowserAiStatus(null);
     void browserEval(CLEAR_PRESENCE_SCRIPT).catch(() => {});
+    // Takeover invalidates all @e refs so the agent cannot act on a stale
+    // snapshot once the user resumes control.
+    void browserEval(INVALIDATE_REFS_SCRIPT).catch(() => {});
     if (activeConversationId) {
       void cancelStream(activeConversationId).catch(() => {});
     }
+  };
+
+  const handleToggleFastCursor = () => {
+    const next = !fastCursor;
+    setFastCursor(next);
+    try {
+      window.localStorage?.setItem("kotoba-fast-cursor", next ? "1" : "0");
+    } catch {
+      // Storage can be unavailable in embedded contexts; the live flag still applies.
+    }
+    void browserEval(fastCursorScript(next)).catch(() => {});
   };
 
   const scheduleCaptureReset = () => {
@@ -754,20 +799,43 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
           aria-hidden="true"
         />
 
+        {liveBrowserActive && !isDemoPage && (
+          <button
+            type="button"
+            onClick={handleToggleFastCursor}
+            aria-pressed={fastCursor}
+            data-testid="browser-fast-cursor-toggle"
+            aria-label={fastCursor ? "Disable instant cursor" : "Enable instant cursor"}
+            title="Instant cursor (KOTOBA_FAST_CURSOR) — zero cosmetic wait"
+            className="font-mono-code flex h-[24px] shrink-0 items-center gap-[5px] rounded-full px-[8px] text-[10px] leading-[13px] font-bold tracking-[0.1em] transition-colors duration-150"
+            style={{
+              border: fastCursor
+                ? "1px solid color-mix(in srgb, var(--presence-cyan) 65%, transparent)"
+                : "1px solid var(--border-strong)",
+              backgroundColor: fastCursor
+                ? "color-mix(in srgb, var(--presence-cyan) 16%, transparent)"
+                : "transparent",
+              color: fastCursor ? "var(--presence-cyan)" : "var(--muted)",
+            }}
+          >
+            <Zap className="h-[12px] w-[12px]" strokeWidth={2} aria-hidden="true" />
+            <span className="hidden lg:inline">INSTANT</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={handleToggleAiControl}
           aria-pressed={aiPaused}
           data-testid="browser-pause-btn"
+          data-testid-alt="browser-take-control-pill"
           aria-label={aiPaused ? "Resume AI browsing" : "Pause AI browsing"}
           title={
             aiPaused
               ? "Resume AI browsing"
-              : aiActive
-                ? "Pause AI and take control"
-                : "Take manual control of this pane"
+              : "Pause AI / Take Control — let the user finish login, 2FA or CAPTCHA"
           }
-          className="kt-btn-secondary flex h-[28px] shrink-0 items-center gap-[6px] px-[8px] text-[12px] leading-[16px] font-medium transition-colors duration-150"
+          className="font-mono-code flex h-[24px] shrink-0 items-center gap-[6px] rounded-full px-[9px] text-[10px] leading-[14px] font-bold tracking-[0.1em] transition-colors duration-150"
           style={{
             border: aiPaused
               ? "1px solid var(--border-strong)"
@@ -779,11 +847,11 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
           }}
         >
           {aiPaused ? (
-            <Hand className="h-[14px] w-[14px]" strokeWidth={1.75} aria-hidden="true" />
+            <Hand className="h-[12px] w-[12px]" strokeWidth={1.75} aria-hidden="true" />
           ) : (
-            <Pause className="h-[14px] w-[14px]" strokeWidth={1.75} aria-hidden="true" />
+            <Pause className="h-[12px] w-[12px]" strokeWidth={1.75} aria-hidden="true" />
           )}
-          <span className="hidden md:inline">{aiPaused ? "Resume AI" : "Take control"}</span>
+          <span className="hidden md:inline">{aiPaused ? "RESUME AI" : "TAKE CONTROL"}</span>
           <span
             className={`h-[5px] w-[5px] shrink-0 rounded-full ${aiPaused ? "" : "animate-pulse"}`}
             style={{

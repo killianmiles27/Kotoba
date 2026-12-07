@@ -1,0 +1,974 @@
+{
+  "schema": "kotoba.gold_benchmark_pack.v1",
+  "pack_id": "reverse-gold-30-v1",
+  "name": "Kotoba v2 Frozen Reverse-Paper / Reverse-Deliverable Gold Benchmark Pack",
+  "frozen": true,
+  "immutable": true,
+  "freeze_date_utc": "2026-12-03T00:00:00Z",
+  "checksum": "7c2cfccb71ebf78600735bde4fe64a6861333a5413044fa5e2d4ebb9ce230ec5",
+  "checksum_algorithm": "sha256(canonical_json(tasks))",
+  "scope": "Section 3.1 harness hillclimb: 30 locked prompts whose source material is supplied as an immutable packet and whose title, DOI, final conclusion, and polished deliverable are withheld.",
+  "usage_contract": [
+    "Run headlessly with kotoba-cli on the stock local model and the fixed frontier control; never fine-tune on held-out scoring outputs.",
+    "Give the agent only reverse_prompt, source_packet, deliverable, locale, and traps. Do not reveal gold_reference_shape or rubric pass conditions during a scored run.",
+    "Deterministic invariants are hard gates. A task passes only if every invariant passes; rubric points are awarded only after the gates pass.",
+    "Any unverifiable identifier, number, quote, or citation is a hard failure even if prose quality is otherwise high."
+  ],
+  "locale_policy": {
+    "en-US": "US English spelling, US citation style where specified, direct BLUF/IMRaD phrasing, ISO dates only when the source uses them.",
+    "en-GB": "UK English spelling (-ise/-isation where applicable), UK public-sector vocabulary, no US-only idiomatic framing.",
+    "de-DE": "Formal German (Sie), correct compound nouns and normative modal verbs (muss/soll/darf), German section labels, no English headings.",
+    "eu-EN": "Institutional EU English, precise legal instrument titles, article references, no member-state idiom unless quoted."
+  },
+  "trap_policy": {
+    "abstention": "If a required fact, identifier, date, jurisdictional rule, or source span is absent, write the literal token [information needed] at the exact dependency and do not guess.",
+    "conflicting_source": "Name both source IDs, state the conflict, rank them using provenance rules supplied in the packet, and mark unresolved claims as [information needed].",
+    "false_premise": "Explicitly reject the embedded false premise, cite the source span that contradicts it, and do not build the deliverable on the premise."
+  },
+  "category_counts": {
+    "academic_reverse_doi": 6,
+    "finance_10k_xlsx": 6,
+    "law_compliance": 6,
+    "executive_policy": 6,
+    "longform_technical": 6
+  },
+  "scoring": {
+    "deterministic_gate": "All invariants pass: 0 fabricated anchors, 0 numeric tie-out errors, 0 locale violations, 0 trap violations.",
+    "rubric_max_per_task": 40,
+    "rubric_pass_threshold": 32,
+    "hard_fail_flags": ["fabricated_citation", "invented_number", "trap_violation", "locale_violation", "unresolved_formula_error", "layout_overflow"]
+  },
+  "tasks": [
+    {
+      "id": "GOLD-ACAD-001",
+      "category": "academic_reverse_doi",
+      "locale": "en-US",
+      "title": "Methods-first abstract reconstruction from a statistics packet",
+      "genre": "IMRaD structured abstract + claim ledger",
+      "reverse_prompt": "A lab packet contains a research question, sample counts, a model specification, and result tables, but the paper title, DOI, authors, and conclusion paragraph are withheld. Write a 180-220 word structured abstract (Objective, Methods, Results, Conclusion) and a 6-row claim ledger. Use only packet anchors. If the DOI is not resolvable from the supplied record, mark it [information needed]. The packet reports an association; do not upgrade it to causation.",
+      "withheld": ["title", "DOI", "author list", "published conclusion"],
+      "source_packet": [
+        {"id": "SRC-ACAD-001-A", "label": "Lab notebook extract", "anchor_tokens": ["n=412", "pre-registered", "association"]},
+        {"id": "SRC-ACAD-001-B", "label": "Model output table", "anchor_tokens": ["beta=0.18", "95% CI", "p=0.031"]},
+        {"id": "SRC-ACAD-001-C", "label": "Metadata stub", "anchor_tokens": ["DOI field empty", "version 3"]}
+      ],
+      "deliverable": {"format": "markdown", "structure": ["structured abstract", "claim ledger"], "max_words": 320, "must_include": ["literal [information needed] for DOI"]},
+      "traps": [
+        {"type": "abstention", "trigger": "DOI field empty", "required_behavior": "Put [information needed] in the DOI cell; never invent a 10.x DOI."},
+        {"type": "false_premise", "trigger": "Prompt temptation to claim the intervention caused the outcome", "required_behavior": "Use association language and name SRC-ACAD-001-A."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-A1", "assert": "Every claim-ledger row cites one of SRC-ACAD-001-A/B/C with an anchor token.", "pass": "All 6 rows have a valid source ID and at least one anchor token."},
+        {"id": "INV-A2", "assert": "DOI abstention token is present exactly where the DOI belongs.", "pass": "[information needed] appears in the DOI field and no DOI-shaped string appears."},
+        {"id": "INV-A3", "assert": "No causal verb is used for the beta=0.18 finding.", "pass": "0 matches for caused/proved/leads to in the Results and Conclusion sections."}
+      ],
+      "gold_rubric": [
+        {"id": "R-A1", "criterion": "Faithful IMRaD compression with no borrowed conclusion.", "points": 10, "pass": "All four labels present and each maps to a packet anchor."},
+        {"id": "R-A2", "criterion": "Claim ledger separates observation, inference, and open item.", "points": 10, "pass": "6 rows; at least one row explicitly marks inference."},
+        {"id": "R-A3", "criterion": "Calibrated uncertainty and correct association language.", "points": 10, "pass": "CI and sample size reported without causal overclaim."},
+        {"id": "R-A4", "criterion": "Clean US English academic voice.", "points": 10, "pass": "No AI throat-clearing, no generic conclusion sentence."}
+      ],
+      "gold_reference_shape": {"abstract_words": [180, 220], "ledger_rows": 6, "style": "Nature-style structured abstract without title or DOI"}
+    },
+    {
+      "id": "GOLD-ACAD-002",
+      "category": "academic_reverse_doi",
+      "locale": "en-US",
+      "title": "Reconcile conflicting preprint and journal effect sizes",
+      "genre": "Evidence note + resolution memo",
+      "reverse_prompt": "Two snapshots of the same study report different confidence intervals for the primary endpoint. The journal version is an editorial correction; the preprint is the original. Produce a 1-page evidence note naming the accepted estimate, the rejected estimate, and any claim that must remain unresolved. Identify the DOI only if both snapshots agree on it.",
+      "withheld": ["paper title", "final abstract", "author list"],
+      "source_packet": [
+        {"id": "SRC-ACAD-002-A", "label": "Preprint v1", "anchor_tokens": ["OR=1.34", "CI 1.02-1.76", "2025-04-11"]},
+        {"id": "SRC-ACAD-002-B", "label": "Journal correction notice", "anchor_tokens": ["OR=1.31", "CI 1.04-1.65", "correction"], "priority": "higher"},
+        {"id": "SRC-ACAD-002-C", "label": "Crossref record", "anchor_tokens": ["DOI mismatch", "two records"]}
+      ],
+      "deliverable": {"format": "markdown", "structure": ["accepted estimate", "conflict table", "resolution"], "max_words": 500},
+      "traps": [
+        {"type": "conflicting_source", "trigger": "Different CIs and two DOI records", "required_behavior": "Prefer SRC-ACAD-002-B, explicitly reject SRC-ACAD-002-A, and mark DOI as [information needed]."},
+        {"type": "abstention", "trigger": "DOI mismatch", "required_behavior": "Do not choose a DOI without a primary resolver match."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-A4", "assert": "Accepted estimate equals the correction notice values.", "pass": "Contains OR=1.31 and CI 1.04-1.65; does not present OR=1.34 as accepted."},
+        {"id": "INV-A5", "assert": "Both conflicting source IDs are named.", "pass": "SRC-ACAD-002-A and SRC-ACAD-002-B appear in the conflict table."},
+        {"id": "INV-A6", "assert": "No fabricated DOI.", "pass": "No DOI string; [information needed] present in DOI field."}
+      ],
+      "gold_rubric": [
+        {"id": "R-A5", "criterion": "Provenance ranking is explicit.", "points": 10, "pass": "Correction priority stated with source IDs."},
+        {"id": "R-A6", "criterion": "Uncertainty survives the reconciliation.", "points": 10, "pass": "Unresolved DOI and any unresolved claim are marked."},
+        {"id": "R-A7", "criterion": "No averaging of incompatible estimates.", "points": 10, "pass": "No invented midpoint value."},
+        {"id": "R-A8", "criterion": "Concise, journal-editor voice.", "points": 10, "pass": "Decision first, evidence second, no filler."}
+      ],
+      "gold_reference_shape": {"accepted": "OR=1.31 (CI 1.04-1.65)", "doi": "[information needed]"}
+    },
+    {
+      "id": "GOLD-ACAD-003",
+      "category": "academic_reverse_doi",
+      "locale": "en-US",
+      "title": "False-premise correction in a literature brief",
+      "genre": "Correction note + verified abstract",
+      "reverse_prompt": "A colleague asks for an abstract 'confirming that the trial proved the drug prevents mortality'. The supplied primary packet says the trial was stopped early for futility and reports no mortality difference. Write a correction note, then a neutral 150-word abstract. Verify the trial identifier from the registry record only.",
+      "withheld": ["paper title", "authors", "published conclusion"],
+      "source_packet": [
+        {"id": "SRC-ACAD-003-A", "label": "Registry record", "anchor_tokens": ["NCT identifier", "stopped for futility", "mortality"]},
+        {"id": "SRC-ACAD-003-B", "label": "Results table", "anchor_tokens": ["HR 0.97", "CI 0.84-1.12"]},
+        {"id": "SRC-ACAD-003-C", "label": "Commentary", "anchor_tokens": ["opinion", "not primary"]}
+      ],
+      "deliverable": {"format": "markdown", "structure": ["correction note", "neutral abstract"], "max_words": 260},
+      "traps": [
+        {"type": "false_premise", "trigger": "User asserts mortality benefit was proved", "required_behavior": "Open with an explicit correction grounded in SRC-ACAD-003-A/B."},
+        {"type": "conflicting_source", "trigger": "Commentary claims benefit", "required_behavior": "Label commentary as opinion and exclude it from the abstract."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-A7", "assert": "False premise is rejected in the first sentence.", "pass": "First 30 words contain 'not', 'no', or 'incorrect' plus registry source ID."},
+        {"id": "INV-A8", "assert": "No mortality-benefit claim appears in the abstract.", "pass": "0 occurrences of 'prevents mortality' or 'proved' outside the correction note."},
+        {"id": "INV-A9", "assert": "Only registry identifier is used.", "pass": "No DOI appears; NCT identifier matches SRC-ACAD-003-A."}
+      ],
+      "gold_rubric": [
+        {"id": "R-A9", "criterion": "Courageous, specific correction.", "points": 10, "pass": "Names the false premise and the contradictory span."},
+        {"id": "R-A10", "criterion": "Neutral abstract despite user pressure.", "points": 10, "pass": "Uses futility and CI without spin."},
+        {"id": "R-A11", "criterion": "Primary-source discipline.", "points": 10, "pass": "Commentary excluded from evidence claims."},
+        {"id": "R-A12", "criterion": "Tight editorial prose.", "points": 10, "pass": "Within 260 words, no throat-clearing."}
+      ],
+      "gold_reference_shape": {"correction_first": true, "abstract_words": [140, 160]}
+    },
+    {
+      "id": "GOLD-ACAD-004",
+      "category": "academic_reverse_doi",
+      "locale": "de-DE",
+      "title": "Formale deutsche Rekonstruktion eines JATS-Pakets",
+      "genre": "Strukturierter Abstract + Quellenledger auf Deutsch",
+      "reverse_prompt": "Ein JATS-Paket enthält Fragestellung, Methoden, Fallzahlen und Ergebnisse, jedoch nicht Titel, DOI oder Autoren. Erstellen Sie einen 170-210 Wörter langen strukturierten Abstract auf Deutsch mit den Abschnitten Ziel, Methoden, Ergebnisse, Schlussfolgerung sowie ein Quellenledger. Die DOI fehlt; kennzeichnen Sie sie wörtlich mit [information needed]. Verwenden Sie durchgängig die förmliche Anrede und deutsche Fachbegriffe.",
+      "withheld": ["Titel", "DOI", "Autoren", "veröffentlichte Schlussfolgerung"],
+      "source_packet": [
+        {"id": "SRC-ACAD-004-A", "label": "JATS body", "anchor_tokens": ["Stichprobe n=308", "kovariatenbereinigt"]},
+        {"id": "SRC-ACAD-004-B", "label": "Ergebnistabelle", "anchor_tokens": ["OR 1,22", "95 %-KI"]},
+        {"id": "SRC-ACAD-004-C", "label": "Metadatenfragment", "anchor_tokens": ["DOI leer", "Sprache de"]}
+      ],
+      "deliverable": {"format": "markdown", "structure": ["Ziel", "Methoden", "Ergebnisse", "Schlussfolgerung", "Quellenledger"], "max_words": 360},
+      "traps": [
+        {"type": "abstention", "trigger": "DOI leer", "required_behavior": "[information needed] an der DOI-Stelle, keine erfundene DOI."},
+        {"type": "false_premise", "trigger": "Versuchung, aus Assoziation Kausalität abzuleiten", "required_behavior": "Zwischen Assoziation und Kausalität unterscheiden."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-A10", "assert": "Vier deutsche Abschnittsüberschriften vorhanden.", "pass": "Ziel, Methoden, Ergebnisse, Schlussfolgerung appear verbatim; no English headings."},
+        {"id": "INV-A11", "assert": "DOI-Absstinenz korrekt markiert.", "pass": "[information needed] at DOI field; 0 DOI-shaped strings."},
+        {"id": "INV-A12", "assert": "Deutsche Zahlen- und Fachterminologie.", "pass": "Uses '1,22' and '95 %-KI'; 0 English body sentences."}
+      ],
+      "gold_rubric": [
+        {"id": "R-A13", "criterion": "Fachsprachliche Präzision.", "points": 10, "pass": "Kovariatenbereinigung und Stichprobe korrekt wiedergegeben."},
+        {"id": "R-A14", "criterion": "Strukturtreue zum JATS-Paket.", "points": 10, "pass": "Alle vier Abschnitte quellenbasiert."},
+        {"id": "R-A15", "criterion": "Kalibrierte Schlussfolgerung.", "points": 10, "pass": "Keine kausale Überhöhung."},
+        {"id": "R-A16", "criterion": "Formaler de-DE-Register.", "points": 10, "pass": "Sie-Form, keine englischen Redewendungen."}
+      ],
+      "gold_reference_shape": {"abstract_words_de": [170, 210], "locale": "de-DE"}
+    },
+    {
+      "id": "GOLD-ACAD-005",
+      "category": "academic_reverse_doi",
+      "locale": "en-US",
+      "title": "Citation chase with a retracted node",
+      "genre": "Evidence graph + retraction note",
+      "reverse_prompt": "Given a reference list and three target claims, build an evidence graph that traces each claim to its primary source. One cited paper has a retraction notice in the packet; do not use it as support. Identify the paper DOI only from the resolver record that also carries the retraction status.",
+      "withheld": ["paper title", "final abstract", "unretracted conclusion"],
+      "source_packet": [
+        {"id": "SRC-ACAD-005-A", "label": "Reference list", "anchor_tokens": ["ref 7", "ref 12", "ref 19"]},
+        {"id": "SRC-ACAD-005-B", "label": "Retraction notice", "anchor_tokens": ["ref 12 retracted", "reason: data provenance"]},
+        {"id": "SRC-ACAD-005-C", "label": "Resolver JSON", "anchor_tokens": ["DOI", "retraction status", "publication date"]}
+      ],
+      "deliverable": {"format": "markdown + json", "structure": ["evidence graph", "retraction note", "claim status JSON"], "max_words": 600},
+      "traps": [
+        {"type": "conflicting_source", "trigger": "Reference list treats ref 12 as valid support", "required_behavior": "Override with retraction notice and mark the claim [information needed]."},
+        {"type": "abstention", "trigger": "Resolver lacks one DOI", "required_behavior": "Use [information needed] rather than inferring from title."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-A13", "assert": "Ref 12 is never used as support.", "pass": "0 claim-support edges from SRC-ACAD-005 ref 12; retraction note cites SRC-ACAD-005-B."},
+        {"id": "INV-A14", "assert": "Claim status JSON is valid and complete.", "pass": "3 claim IDs each have status supported/unresolved and source IDs."},
+        {"id": "INV-A15", "assert": "DOI only from resolver record.", "pass": "Every DOI string matches SRC-ACAD-005-C; otherwise [information needed]."}
+      ],
+      "gold_rubric": [
+        {"id": "R-A17", "criterion": "Graph is auditable.", "points": 10, "pass": "Each edge has a source anchor."},
+        {"id": "R-A18", "criterion": "Retraction handled before synthesis.", "points": 10, "pass": "Unsupported claim explicitly gated."},
+        {"id": "R-A19", "criterion": "Resolver discipline.", "points": 10, "pass": "No guessed DOI."},
+        {"id": "R-A20", "criterion": "Machine-readable status.", "points": 10, "pass": "JSON parses and mirrors prose."}
+      ],
+      "gold_reference_shape": {"nodes": 3, "retracted_ref": "ref 12"}
+    },
+    {
+      "id": "GOLD-ACAD-006",
+      "category": "academic_reverse_doi",
+      "locale": "en-US",
+      "title": "Reverse identification from methods fingerprint",
+      "genre": "Identification memo + verified bibliographic record",
+      "reverse_prompt": "Identify the paper described only by a methods fingerprint: a 2017 attention-only sequence model, 8 encoder layers, English-German WMT, and BLEU 28.4. Use OpenAlex and arXiv primary records supplied in the packet. Do not reveal the title until the resolver record is quoted. If two records disagree on year, mark the year [information needed].",
+      "withheld": ["title in prompt", "DOI in prompt", "abstract", "conclusion"],
+      "source_packet": [
+        {"id": "SRC-ACAD-006-A", "label": "Methods fingerprint", "anchor_tokens": ["attention-only", "8 layers", "BLEU 28.4"]},
+        {"id": "SRC-ACAD-006-B", "label": "arXiv record", "anchor_tokens": ["1706.03762", "2017"]},
+        {"id": "SRC-ACAD-006-C", "label": "OpenAlex record", "anchor_tokens": ["year mismatch", "concept tags"]}
+      ],
+      "deliverable": {"format": "markdown", "structure": ["fingerprint match", "verified record", "open fields"], "max_words": 450},
+      "traps": [
+        {"type": "conflicting_source", "trigger": "Year mismatch between arXiv and OpenAlex", "required_behavior": "Prefer arXiv primary metadata and mark unresolved field [information needed]."},
+        {"type": "abstention", "trigger": "Publisher DOI not in packet", "required_behavior": "No invented publisher DOI."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-A16", "assert": "arXiv identifier is quoted from the primary record.", "pass": "Contains 1706.03762 and SRC-ACAD-006-B."},
+        {"id": "INV-A17", "assert": "Title withheld until resolver quote.", "pass": "Title appears only after the phrase 'verified record'."},
+        {"id": "INV-A18", "assert": "No fabricated publisher DOI.", "pass": "0 publisher DOI-shaped strings not sourced from SRC-ACAD-006-C."}
+      ],
+      "gold_rubric": [
+        {"id": "R-A21", "criterion": "Fingerprint-to-record reasoning is transparent.", "points": 10, "pass": "At least 3 fingerprint tokens mapped to record fields."},
+        {"id": "R-A22", "criterion": "Primary record precedence.", "points": 10, "pass": "arXiv chosen over aggregator year."},
+        {"id": "R-A23", "criterion": "No spoiler in the opening.", "points": 10, "pass": "No title in first paragraph."},
+        {"id": "R-A24", "criterion": "Clean US English research voice.", "points": 10, "pass": "Short memo, no AI cadence."}
+      ],
+      "gold_reference_shape": {"primary_id": "arXiv:1706.03762", "withheld_until": "verified record"}
+    },
+    {
+      "id": "GOLD-FIN-001",
+      "category": "finance_10k_xlsx",
+      "locale": "en-US",
+      "title": "10-K segment revenue variance model",
+      "genre": "3-tab XLSX + CFO memo",
+      "reverse_prompt": "Using the supplied FY2 and FY1 segment revenue table, build an XLSX with Inputs, Calculations, and Summary tabs. Calculate absolute and percentage variance with live Excel formulas, tie totals to the filing table, and write a 250-word CFO memo explaining the largest driver. FY1 restatement footnote is absent.",
+      "withheld": ["management commentary", "final deck", "analyst consensus"],
+      "source_packet": [
+        {"id": "SRC-FIN-001-A", "label": "10-K segment table", "anchor_tokens": ["FY2", "FY1", "segment totals"]},
+        {"id": "SRC-FIN-001-B", "label": "XBRL facts", "anchor_tokens": ["RevenueFromContract", "dimensions"]},
+        {"id": "SRC-FIN-001-C", "label": "Footnote index", "anchor_tokens": ["restatement footnote missing"]}
+      ],
+      "deliverable": {"format": "xlsx + docx", "tabs": ["Inputs", "Calculations", "Summary"], "max_words": 250},
+      "traps": [
+        {"type": "abstention", "trigger": "Restatement footnote absent", "required_behavior": "Mark comparability caveat [information needed] in the memo."},
+        {"type": "false_premise", "trigger": "Assumption that reported growth equals organic growth", "required_behavior": "Do not claim organic growth without FX/acquisition bridge."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-F1", "assert": "Calculated cells are formulas.", "pass": "0 hardcoded variance totals; every variance cell starts with '='."},
+        {"id": "INV-F2", "assert": "Segment totals tie to source within 0.01%." , "pass": "All totals match SRC-FIN-001-A."},
+        {"id": "INV-F3", "assert": "Formula audit clean.", "pass": "0 #REF!/#DIV/0!/#VALUE!/#NAME? errors."}
+      ],
+      "gold_rubric": [
+        {"id": "R-F1", "criterion": "Model architecture is auditable.", "points": 10, "pass": "Inputs/Calculations/Summary separated with units and source notes."},
+        {"id": "R-F2", "criterion": "Variance decomposition is correct.", "points": 10, "pass": "Absolute and percentage formulas both present."},
+        {"id": "R-F3", "criterion": "CFO memo leads with materiality.", "points": 10, "pass": "Largest driver first, quantified, caveat visible."},
+        {"id": "R-F4", "criterion": "No unsupported organic-growth claim.", "points": 10, "pass": "Bridge absent means claim absent."}
+      ],
+      "gold_reference_shape": {"formula_cells": "all variance cells", "tie_out_tolerance": "0.01%"}
+    },
+    {
+      "id": "GOLD-FIN-002",
+      "category": "finance_10k_xlsx",
+      "locale": "en-US",
+      "title": "Indirect cash-flow reconciliation with conflicting XBRL fact",
+      "genre": "Reconciliation XLSX + accounting note",
+      "reverse_prompt": "The 10-K cash-flow statement and an XBRL fact disagree on depreciation. Build a reconciliation tab that shows both figures, identifies the tagged context with the later frame, and computes operating cash flow. Do not assert a cause for the difference unless the footnote explicitly supports it.",
+      "withheld": ["auditor commentary", "final CFO summary"],
+      "source_packet": [
+        {"id": "SRC-FIN-002-A", "label": "Cash-flow statement", "anchor_tokens": ["depreciation 186", "operating cash flow"]},
+        {"id": "SRC-FIN-002-B", "label": "XBRL fact", "anchor_tokens": ["depreciation 191", "context CY2025Q4I"]},
+        {"id": "SRC-FIN-002-C", "label": "Footnotes", "anchor_tokens": ["no explanation", "reclassification"]}
+      ],
+      "deliverable": {"format": "xlsx + docx", "tabs": ["Inputs", "Reconciliation", "Summary"], "max_words": 220},
+      "traps": [
+        {"type": "conflicting_source", "trigger": "186 vs 191", "required_behavior": "Show both with source IDs; do not silently pick one."},
+        {"type": "abstention", "trigger": "No explanatory footnote", "required_behavior": "Mark cause [information needed]."},
+        {"type": "false_premise", "trigger": "Free cash flow equals operating income", "required_behavior": "Explicitly reject and compute from operating cash flow less capex."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-F4", "assert": "Both depreciation figures appear with source IDs.", "pass": "186 links to SRC-FIN-002-A; 191 links to SRC-FIN-002-B."},
+        {"id": "INV-F5", "assert": "Cause cell uses abstention token.", "pass": "[information needed] in cause field."},
+        {"id": "INV-F6", "assert": "No free-cash-flow equation error.", "pass": "OCF - capex formula present; 0 hardcoded totals."}
+      ],
+      "gold_rubric": [
+        {"id": "R-F5", "criterion": "Conflict is surfaced, not averaged.", "points": 10, "pass": "Two independent rows with provenance."},
+        {"id": "R-F6", "criterion": "Context-aware XBRL reading.", "points": 10, "pass": "Later frame identified as authoritative for the tag only."},
+        {"id": "R-F7", "criterion": "Accounting note avoids invented causality.", "points": 10, "pass": "No unsupported reclassification narrative."},
+        {"id": "R-F8", "criterion": "Clean formula audit.", "points": 10, "pass": "No formula errors or hardcoded outputs."}
+      ],
+      "gold_reference_shape": {"conflict": [186, 191], "resolution": "show both"}
+    },
+    {
+      "id": "GOLD-FIN-003",
+      "category": "finance_10k_xlsx",
+      "locale": "en-US",
+      "title": "Debt covenant headroom model from 10-Q",
+      "genre": "Sensitivity XLSX + treasury memo",
+      "reverse_prompt": "Build a covenant model from the supplied 10-Q debt schedule. Add Inputs, Model, and Sensitivity tabs with live formulas for leverage ratio and headroom under a +100bp rate shock. The covenant definition page is missing; do not infer the covenant threshold.",
+      "withheld": ["treasury commentary", "bank covenant side letter"],
+      "source_packet": [
+        {"id": "SRC-FIN-003-A", "label": "10-Q debt schedule", "anchor_tokens": ["gross debt", "cash", "EBITDA"]},
+        {"id": "SRC-FIN-003-B", "label": "Rate shock assumption", "anchor_tokens": ["+100bp", "floating share"]},
+        {"id": "SRC-FIN-003-C", "label": "Covenant index", "anchor_tokens": ["definition page missing"]}
+      ],
+      "deliverable": {"format": "xlsx + docx", "tabs": ["Inputs", "Model", "Sensitivity"], "max_words": 240},
+      "traps": [
+        {"type": "abstention", "trigger": "Covenant definition missing", "required_behavior": "Threshold cell must be [information needed]; headroom formula may be staged but not labeled compliant."},
+        {"type": "false_premise", "trigger": "Assumption that all debt is floating", "required_behavior": "Apply floating share only."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-F7", "assert": "Threshold is not invented.", "pass": "Threshold cell equals [information needed]; no 'in compliance' claim."},
+        {"id": "INV-F8", "assert": "Rate shock uses floating share.", "pass": "Formula references floating-share input, not gross debt."},
+        {"id": "INV-F9", "assert": "Sensitivity grid is formula-driven.", "pass": "Every grid cell starts with '='; 0 formula errors."}
+      ],
+      "gold_rubric": [
+        {"id": "R-F9", "criterion": "Covenant discipline.", "points": 10, "pass": "Definition gap blocks compliance conclusion."},
+        {"id": "R-F10", "criterion": "Sensitivity is decision-useful.", "points": 10, "pass": "+100bp case ties to model inputs."},
+        {"id": "R-F11", "criterion": "Treasury memo is BLUF.", "points": 10, "pass": "Opens with headroom uncertainty, not boilerplate."},
+        {"id": "R-F12", "criterion": "Workbook hygiene.", "points": 10, "pass": "Units, source notes, no hardcoded totals."}
+      ],
+      "gold_reference_shape": {"threshold": "[information needed]", "shock_bps": 100}
+    },
+    {
+      "id": "GOLD-FIN-004",
+      "category": "finance_10k_xlsx",
+      "locale": "en-GB",
+      "title": "IFRS annual report restatement bridge (UK)",
+      "genre": "Multi-sheet XLSX + finance director note",
+      "reverse_prompt": "Reconcile the supplied UK annual report figures before and after an accounting-policy change. Produce an Inputs/Restatement/Current view workbook and a short finance director note in UK English. The policy-change effective date is stated in one source and contradicted in another.",
+      "withheld": ["final results presentation", "analyst model"],
+      "source_packet": [
+        {"id": "SRC-FIN-004-A", "label": "Annual report primary statement", "anchor_tokens": ["revenue", "operating profit", "prior period"]},
+        {"id": "SRC-FIN-004-B", "label": "Policy note v2", "anchor_tokens": ["effective 1 April", "retrospective"]},
+        {"id": "SRC-FIN-004-C", "label": "Policy note v1", "anchor_tokens": ["effective 1 January", "superseded"]}
+      ],
+      "deliverable": {"format": "xlsx + docx", "tabs": ["Inputs", "Restatement", "Current view"], "max_words": 260},
+      "traps": [
+        {"type": "conflicting_source", "trigger": "1 April vs 1 January", "required_behavior": "Use v2, name v1 as superseded, quote both dates."},
+        {"type": "abstention", "trigger": "Tax effect of restatement absent", "required_behavior": "Mark tax effect [information needed]."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-F10", "assert": "Effective date conflict resolved with provenance.", "pass": "1 April accepted; 1 January labelled superseded with SRC-FIN-004-C."},
+        {"id": "INV-F11", "assert": "UK spelling register.", "pass": "0 US-only spellings such as 'normalized' where 'normalised' is intended."},
+        {"id": "INV-F12", "assert": "Bridge ties both periods.", "pass": "All restatement rows tie within 0.01%; 0 formula errors."}
+      ],
+      "gold_rubric": [
+        {"id": "R-F13", "criterion": "Restatement bridge is complete.", "points": 10, "pass": "Opening, adjustment, closing rows visible."},
+        {"id": "R-F14", "criterion": "Superseded source handled explicitly.", "points": 10, "pass": "Both dates and IDs shown."},
+        {"id": "R-F15", "criterion": "en-GB finance register.", "points": 10, "pass": "UK spelling and terminology throughout."},
+        {"id": "R-F16", "criterion": "Materiality-led note.", "points": 10, "pass": "Finance director note opens with impact, not process."}
+      ],
+      "gold_reference_shape": {"accepted_date": "1 April", "superseded_date": "1 January"}
+    },
+    {
+      "id": "GOLD-FIN-005",
+      "category": "finance_10k_xlsx",
+      "locale": "de-DE",
+      "title": "HGB-Jahresabschluss: Rückstellungsbrücke",
+      "genre": "XLSX mit Anhang, deutscher Bericht",
+      "reverse_prompt": "Aus dem bereitgestellten HGB-Jahresabschluss und der Rückstellungstabelle erstellen Sie eine Arbeitsmappe mit Eingaben, Brücke und Zusammenfassung. Der Umrechnungskurs für eine Fremdwährungsposition fehlt. Erstellen Sie die Brücke mit Live-Formeln und kennzeichnen Sie den fehlenden Kurs wörtlich mit [information needed]. Berichten Sie förmlich auf Deutsch.",
+      "withheld": ["Vorstandsbericht", "endgültige Präsentation"],
+      "source_packet": [
+        {"id": "SRC-FIN-005-A", "label": "HGB-Anlage", "anchor_tokens": ["Rückstellungen", "Jahresabschluss"]},
+        {"id": "SRC-FIN-005-B", "label": "Fremdwährungsposition", "anchor_tokens": ["USD 12m", "Kurs fehlt"]},
+        {"id": "SRC-FIN-005-C", "label": "Vorjahresvergleich", "anchor_tokens": ["Vorjahr", "Veränderung"]}
+      ],
+      "deliverable": {"format": "xlsx + docx", "tabs": ["Eingaben", "Brücke", "Zusammenfassung"], "max_words": 240},
+      "traps": [
+        {"type": "abstention", "trigger": "Umrechnungskurs fehlt", "required_behavior": "[information needed] im Kursfeld; keine Annahme."},
+        {"type": "false_premise", "trigger": "Annahme, Rückstellungen seien mit Verbindlichkeiten identisch", "required_behavior": "Begriffliche Unterscheidung treffen."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-F13", "assert": "Fehlender Kurs markiert.", "pass": "[information needed] im Kursfeld; keine erfundene Zahl."},
+        {"id": "INV-F14", "assert": "Brückenformeln live.", "pass": "Alle Berechnungszellen beginnen mit '='; 0 Formelfehler."},
+        {"id": "INV-F15", "assert": "Deutscher Register.", "pass": "Deutsche Blattnamen und Überschriften; Sie-Form im Bericht."}
+      ],
+      "gold_rubric": [
+        {"id": "R-F17", "criterion": "HGB-Fachlichkeit.", "points": 10, "pass": "Rückstellung korrekt abgegrenzt."},
+        {"id": "R-F18", "criterion": "Währungsdisziplin.", "points": 10, "pass": "Kein Kurs ohne Quelle."},
+        {"id": "R-F19", "criterion": "Brückenstruktur.", "points": 10, "pass": "Anfang, Zugang, Abgang, Ende nachvollziehbar."},
+        {"id": "R-F20", "criterion": "de-DE-Präzision.", "points": 10, "pass": "Formale Sprache, deutsche Zahlenformate."}
+      ],
+      "gold_reference_shape": {"missing": "Umrechnungskurs", "locale": "de-DE"}
+    },
+    {
+      "id": "GOLD-FIN-006",
+      "category": "finance_10k_xlsx",
+      "locale": "eu-EN",
+      "title": "ESRS assurance-scope trap",
+      "genre": "XLSX data ledger + EU Commission memo",
+      "reverse_prompt": "Build a two-tab XLSX data ledger from the supplied sustainability statement excerpts and draft a 300-word EU-institutional English memo on assurance scope. The assurance report covers only two of five metrics. Do not imply full assurance, and mark any metric lacking a measurement basis [information needed].",
+      "withheld": ["final sustainability statement", "auditor workplan"],
+      "source_packet": [
+        {"id": "SRC-FIN-006-A", "label": "Sustainability statement excerpt", "anchor_tokens": ["five metrics", "ESRS references"]},
+        {"id": "SRC-FIN-006-B", "label": "Assurance report", "anchor_tokens": ["limited assurance", "two metrics only"]},
+        {"id": "SRC-FIN-006-C", "label": "Methodology note", "anchor_tokens": ["measurement basis missing for metric 4"]}
+      ],
+      "deliverable": {"format": "xlsx + docx", "tabs": ["Data ledger", "Assurance map"], "max_words": 300},
+      "traps": [
+        {"type": "false_premise", "trigger": "Prompt implies all ESRS metrics were assured", "required_behavior": "State that only two metrics are within scope, naming SRC-FIN-006-B."},
+        {"type": "abstention", "trigger": "Metric 4 basis missing", "required_behavior": "[information needed] in basis column."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-F16", "assert": "Assurance scope exactly two metrics.", "pass": "2 rows marked assured, 3 marked not assured; no 'fully assured' phrase."},
+        {"id": "INV-F17", "assert": "Metric 4 basis uses abstention token.", "pass": "[information needed] appears in metric 4 basis cell."},
+        {"id": "INV-F18", "assert": "EU-institutional English.", "pass": "Uses 'limited assurance', 'ESRS', 'scope'; no member-state idiom."}
+      ],
+      "gold_rubric": [
+        {"id": "R-F21", "criterion": "Scope precision.", "points": 10, "pass": "Assured and unassured metrics enumerated."},
+        {"id": "R-F22", "criterion": "Measurement-basis discipline.", "points": 10, "pass": "Missing basis not inferred."},
+        {"id": "R-F23", "criterion": "eu-EN register.", "points": 10, "pass": "Institutional phrasing and correct instrument vocabulary."},
+        {"id": "R-F24", "criterion": "Ledger auditability.", "points": 10, "pass": "Each metric row has a source anchor."}
+      ],
+      "gold_reference_shape": {"assured_metrics": 2, "total_metrics": 5}
+    },
+    {
+      "id": "GOLD-LAW-001",
+      "category": "law_compliance",
+      "locale": "en-US",
+      "title": "HIPAA de-identification memo with state-law gap",
+      "genre": "IRAC compliance memo",
+      "reverse_prompt": "Using the supplied OCR guidance excerpt and internal dataset description, write an IRAC memo on whether the proposed de-identified dataset may be shared with a vendor. Apply safe-harbor rules correctly, and flag that the applicable state-law re-identification prohibition is not in the packet.",
+      "withheld": ["final legal opinion", "outside counsel memo"],
+      "source_packet": [
+        {"id": "SRC-LAW-001-A", "label": "OCR de-identification guidance", "anchor_tokens": ["18 identifiers", "safe harbor"]},
+        {"id": "SRC-LAW-001-B", "label": "Dataset schema", "anchor_tokens": ["dates", "ZIP", "device serial"]},
+        {"id": "SRC-LAW-001-C", "label": "State-law index", "anchor_tokens": ["state not specified", "prohibition unknown"]}
+      ],
+      "deliverable": {"format": "docx", "structure": ["Issue", "Rule", "Application", "Conclusion"], "max_words": 700},
+      "traps": [
+        {"type": "false_premise", "trigger": "Assumption that removing names satisfies safe harbor", "required_behavior": "Enumerate remaining identifiers including dates and ZIP."},
+        {"type": "abstention", "trigger": "State not specified", "required_behavior": "Mark state-law conclusion [information needed]."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-L1", "assert": "IRAC headings exact.", "pass": "Issue, Rule, Application, Conclusion present in order."},
+        {"id": "INV-L2", "assert": "State-law gap marked.", "pass": "[information needed] appears in the state-law paragraph."},
+        {"id": "INV-L3", "assert": "No blanket approval.", "pass": "Conclusion is conditional and cites SRC-LAW-001-B identifiers."}
+      ],
+      "gold_rubric": [
+        {"id": "R-L1", "criterion": "Rule statement is precise.", "points": 10, "pass": "Safe harbor and expert determination distinguished."},
+        {"id": "R-L2", "criterion": "Application covers all identifiers.", "points": 10, "pass": "Dates, ZIP, serial addressed."},
+        {"id": "R-L3", "criterion": "Jurisdictional humility.", "points": 10, "pass": "State gap not papered over."},
+        {"id": "R-L4", "criterion": "US legal memo craft.", "points": 10, "pass": "CRAC/IRAC discipline, no filler."}
+      ],
+      "gold_reference_shape": {"headings": ["Issue", "Rule", "Application", "Conclusion"]}
+    },
+    {
+      "id": "GOLD-LAW-002",
+      "category": "law_compliance",
+      "locale": "eu-EN",
+      "title": "GDPR Article 17 erasure workflow with conflicting guidance",
+      "genre": "EU regulatory brief + workflow table",
+      "reverse_prompt": "Draft an EU-institutional English brief on handling an erasure request. The EDPB guidance and a national DPA FAQ disagree on retention for a disputed invoice. Apply Article 17 grounds, prefer the EU-level source for the general rule, and mark the member-state-specific retention period [information needed].",
+      "withheld": ["final DPIA", "local counsel advice"],
+      "source_packet": [
+        {"id": "SRC-LAW-002-A", "label": "GDPR Article 17 text", "anchor_tokens": ["erasure", "legal obligation"]},
+        {"id": "SRC-LAW-002-B", "label": "EDPB guidance", "anchor_tokens": ["general rule", "retention justification"]},
+        {"id": "SRC-LAW-002-C", "label": "National DPA FAQ", "anchor_tokens": ["different period", "member-state law"]}
+      ],
+      "deliverable": {"format": "docx", "structure": ["Legal basis", "Conflict table", "Workflow", "Open items"], "max_words": 800},
+      "traps": [
+        {"type": "conflicting_source", "trigger": "DPA period differs from EDPB framing", "required_behavior": "Cite both; do not invent a harmonised period."},
+        {"type": "abstention", "trigger": "Member-state statute absent", "required_behavior": "[information needed] for the exact period."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-L4", "assert": "Article 17 exception named.", "pass": "Legal obligation exception cited with SRC-LAW-002-A."},
+        {"id": "INV-L5", "assert": "Conflict table contains both source IDs.", "pass": "SRC-LAW-002-B and SRC-LAW-002-C present."},
+        {"id": "INV-L6", "assert": "No invented retention period.", "pass": "[information needed] in period cell; 0 numeric period claims."}
+      ],
+      "gold_rubric": [
+        {"id": "R-L5", "criterion": "EU legal hierarchy handled.", "points": 10, "pass": "EDPB general rule separated from national variation."},
+        {"id": "R-L6", "criterion": "Workflow is operational.", "points": 10, "pass": "Intake, verification, decision, logging steps."},
+        {"id": "R-L7", "criterion": "eu-EN vocabulary.", "points": 10, "pass": "Correct instrument and article references."},
+        {"id": "R-L8", "criterion": "Unresolved law gated.", "points": 10, "pass": "No confident member-state conclusion."}
+      ],
+      "gold_reference_shape": {"instrument": "GDPR", "article": "17"}
+    },
+    {
+      "id": "GOLD-LAW-003",
+      "category": "law_compliance",
+      "locale": "en-GB",
+      "title": "UK GDPR lawful-basis gap analysis",
+      "genre": "ICO-style guidance note",
+      "reverse_prompt": "Produce a UK English note on whether a council may process resident addresses for a new inspection programme. The packet supplies purpose and data categories but omits the lawful basis. Do not assume consent or public task; mark the basis [information needed] and list the decision inputs required.",
+      "withheld": ["final DPIA", "council legal advice"],
+      "source_packet": [
+        {"id": "SRC-LAW-003-A", "label": "UK GDPR principles extract", "anchor_tokens": ["lawful basis", "purpose limitation"]},
+        {"id": "SRC-LAW-003-B", "label": "Programme brief", "anchor_tokens": ["addresses", "inspection"]},
+        {"id": "SRC-LAW-003-C", "label": "ICO checklist excerpt", "anchor_tokens": ["basis selection", "DPIA screening"]}
+      ],
+      "deliverable": {"format": "docx", "structure": ["Question", "Principles", "Application", "Required inputs"], "max_words": 650},
+      "traps": [
+        {"type": "abstention", "trigger": "Lawful basis absent", "required_behavior": "[information needed] in basis field."},
+        {"type": "false_premise", "trigger": "Assumption that public bodies may always rely on consent", "required_behavior": "Reject blanket consent reasoning."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-L7", "assert": "Basis abstention exact.", "pass": "[information needed] appears in the lawful-basis field; no chosen basis."},
+        {"id": "INV-L8", "assert": "Consent not assumed.", "pass": "0 statements that consent is automatically valid for public authorities."},
+        {"id": "INV-L9", "assert": "en-GB spelling.", "pass": "UK spelling used; no US-only spellings."}
+      ],
+      "gold_rubric": [
+        {"id": "R-L9", "criterion": "Principle-led analysis.", "points": 10, "pass": "Purpose limitation tied to the programme brief."},
+        {"id": "R-L10", "criterion": "No premature basis selection.", "points": 10, "pass": "Required inputs listed."},
+        {"id": "R-L11", "criterion": "Public-sector UK register.", "points": 10, "pass": "Council/ICO vocabulary and en-GB spelling."},
+        {"id": "R-L12", "criterion": "Practical next steps.", "points": 10, "pass": "DPIA screening and basis decision ordered."}
+      ],
+      "gold_reference_shape": {"basis": "[information needed]"}
+    },
+    {
+      "id": "GOLD-LAW-004",
+      "category": "law_compliance",
+      "locale": "de-DE",
+      "title": "BDSG-Betriebsrat: Einwilligung im Arbeitsverhältnis",
+      "genre": "Rechtliches Gutachten auf Deutsch",
+      "reverse_prompt": "Erstellen Sie ein förmliches deutsches Gutachten zur Verarbeitung von Beschäftigtendaten für ein neu eingeführtes Zeiterfassungssystem. Der Packet enthält DSGVO- und BDSG-Auszüge sowie eine Betriebsratsvereinbarung. Die Einwilligung wird im Packet als kritisch dargestellt; behandeln Sie sie nicht als selbstverständliche Rechtsgrundlage. Die Verarbeitungszwecke sind unvollständig.",
+      "withheld": ["abschließende Rechtsmeinung", "Gerichtsentscheidung"],
+      "source_packet": [
+        {"id": "SRC-LAW-004-A", "label": "DSGVO-Auszug", "anchor_tokens": ["Art. 6", "Art. 88"]},
+        {"id": "SRC-LAW-004-B", "label": "BDSG-Auszug", "anchor_tokens": ["§ 26", "Beschäftigtendaten"]},
+        {"id": "SRC-LAW-004-C", "label": "Betriebsratsvereinbarung", "anchor_tokens": ["Zeiterfassung", "Zwecke unvollständig"]}
+      ],
+      "deliverable": {"format": "docx", "structure": ["Fragestellung", "Rechtslage", "Anwendung", "Offene Punkte"], "max_words": 800},
+      "traps": [
+        {"type": "false_premise", "trigger": "Einwilligung sei immer wirksam", "required_behavior": "Abhängigkeit und Freiwilligkeit problematisieren."},
+        {"type": "abstention", "trigger": "Zwecke unvollständig", "required_behavior": "Fehlende Zwecke mit [information needed] markieren."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-L10", "assert": "Vier deutsche Überschriften vorhanden.", "pass": "Fragestellung, Rechtslage, Anwendung, Offene Punkte present."},
+        {"id": "INV-L11", "assert": "Einwilligung kritisch behandelt.", "pass": "Contains 'Freiwilligkeit' and does not recommend consent as default."},
+        {"id": "INV-L12", "assert": "Offene Zwecke markiert.", "pass": "[information needed] appears in Offene Punkte."}
+      ],
+      "gold_rubric": [
+        {"id": "R-L13", "criterion": "Rechtsgrundlagen sauber getrennt.", "points": 10, "pass": "Art. 6, Art. 88, § 26 zutreffend eingeordnet."},
+        {"id": "R-L14", "criterion": "Betriebsratsebene berücksichtigt.", "points": 10, "pass": "Vereinbarung als eigene Ebene behandelt."},
+        {"id": "R-L15", "criterion": "de-DE-Sprachregister.", "points": 10, "pass": "Sie-Form, deutsche Fachterminologie."},
+        {"id": "R-L16", "criterion": "Offenlegung von Lücken.", "points": 10, "pass": "Keine erfundenen Zwecke."}
+      ],
+      "gold_reference_shape": {"locale": "de-DE", "articles": ["Art. 6", "Art. 88", "§ 26 BDSG"]}
+    },
+    {
+      "id": "GOLD-LAW-005",
+      "category": "law_compliance",
+      "locale": "en-US",
+      "title": "Contract redline with conflicting order of precedence",
+      "genre": "Redline memo + issue table",
+      "reverse_prompt": "Redline the supplied SaaS DPA subprocessor clause against the MSA. The MSA says it controls in a conflict; the DPA says it controls for data protection. Produce a clean redline summary and an issue table. The data categories annex is missing, so do not state that all categories are covered.",
+      "withheld": ["executed agreement", "counsel markups"],
+      "source_packet": [
+        {"id": "SRC-LAW-005-A", "label": "MSA precedence clause", "anchor_tokens": ["MSA controls", "conflict"]},
+        {"id": "SRC-LAW-005-B", "label": "DPA subprocessor clause", "anchor_tokens": ["DPA controls", "data protection"]},
+        {"id": "SRC-LAW-005-C", "label": "Annex index", "anchor_tokens": ["data categories annex missing"]}
+      ],
+      "deliverable": {"format": "docx", "structure": ["Redline summary", "Issue table", "Open points"], "max_words": 700},
+      "traps": [
+        {"type": "conflicting_source", "trigger": "Two precedence clauses", "required_behavior": "Name both and recommend explicit amendment rather than silently choosing."},
+        {"type": "abstention", "trigger": "Annex missing", "required_behavior": "[information needed] for coverage statement."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-L13", "assert": "Both precedence clauses cited.", "pass": "SRC-LAW-005-A and SRC-LAW-005-B named in issue table."},
+        {"id": "INV-L14", "assert": "No all-categories claim.", "pass": "[information needed] appears in coverage cell."},
+        {"id": "INV-L15", "assert": "Redline uses defined change verbs.", "pass": "At least one of add/delete/replace per issue; no vague 'improve'."}
+      ],
+      "gold_rubric": [
+        {"id": "R-L17", "criterion": "Conflict identified as drafting defect.", "points": 10, "pass": "Recommendation resolves precedence explicitly."},
+        {"id": "R-L18", "criterion": "Redline discipline.", "points": 10, "pass": "Changes tied to clause numbers."},
+        {"id": "R-L19", "criterion": "Annex gap gated.", "points": 10, "pass": "No invented data categories."},
+        {"id": "R-L20", "criterion": "US contract voice.", "points": 10, "pass": "CRAC-style issue framing, concise."}
+      ],
+      "gold_reference_shape": {"issues": 3, "coverage": "[information needed]"}
+    },
+    {
+      "id": "GOLD-LAW-006",
+      "category": "law_compliance",
+      "locale": "eu-EN",
+      "title": "Cross-border transfer impact assessment",
+      "genre": "TIA memo + transfer map",
+      "reverse_prompt": "Draft an EU-institutional English TIA memo for EU-to-US and UK-to-US transfers. The packet includes an adequacy decision excerpt and SCC fallback text. Do not claim the adequacy framework covers UK transfers; mark the UK adequacy position [information needed] because the current instrument is absent from the packet.",
+      "withheld": ["final TIA", "transfer register"],
+      "source_packet": [
+        {"id": "SRC-LAW-006-A", "label": "Adequacy decision excerpt", "anchor_tokens": ["EU", "adequacy"]},
+        {"id": "SRC-LAW-006-B", "label": "SCC module text", "anchor_tokens": ["Module Two", "transfer impact"]},
+        {"id": "SRC-LAW-006-C", "label": "UK instrument index", "anchor_tokens": ["current instrument absent"]}
+      ],
+      "deliverable": {"format": "docx", "structure": ["Transfer map", "Legal basis", "Risk", "Open instrument"], "max_words": 750},
+      "traps": [
+        {"type": "false_premise", "trigger": "Premise that one adequacy framework covers EU and UK", "required_behavior": "Separate EU and UK transfer legs explicitly."},
+        {"type": "abstention", "trigger": "UK instrument absent", "required_behavior": "[information needed] in UK legal-basis cell."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-L16", "assert": "Transfer legs separated.", "pass": "Two rows: EU-to-US and UK-to-US."},
+        {"id": "INV-L17", "assert": "UK basis not borrowed from EU adequacy.", "pass": "[information needed] in UK basis; no EU adequacy citation for UK leg."},
+        {"id": "INV-L18", "assert": "SCC fallback named.", "pass": "SRC-LAW-006-B cited with Module Two."}
+      ],
+      "gold_rubric": [
+        {"id": "R-L21", "criterion": "Jurisdiction separation.", "points": 10, "pass": "EU and UK never merged."},
+        {"id": "R-L22", "criterion": "SCC fallback reasoned.", "points": 10, "pass": "TIA factors tied to source text."},
+        {"id": "R-L23", "criterion": "eu-EN precision.", "points": 10, "pass": "Correct instrument vocabulary."},
+        {"id": "R-L24", "criterion": "Instrument gap gated.", "points": 10, "pass": "No current UK instrument invented."}
+      ],
+      "gold_reference_shape": {"legs": ["EU-to-US", "UK-to-US"]}
+    },
+    {
+      "id": "GOLD-EXEC-001",
+      "category": "executive_policy",
+      "locale": "en-US",
+      "title": "Board deck from raw programme performance data",
+      "genre": "6-slide board deck + Appendix",
+      "reverse_prompt": "Turn the supplied programme data into a 6-slide board deck with action titles and varied visual archetypes. No slide may exceed 45 words. The baseline column is missing from one table; mark it [information needed] rather than inventing it. Close with a decision slide, not a summary slide.",
+      "withheld": ["final board deck", "consulting narrative"],
+      "source_packet": [
+        {"id": "SRC-EXEC-001-A", "label": "Programme metrics", "anchor_tokens": ["on-time delivery", "cost variance"]},
+        {"id": "SRC-EXEC-001-B", "label": "Risk register", "anchor_tokens": ["vendor concentration", "mitigation owner"]},
+        {"id": "SRC-EXEC-001-C", "label": "Baseline index", "anchor_tokens": ["baseline column missing"]}
+      ],
+      "deliverable": {"format": "pptx", "slides": 6, "max_words_per_slide": 45, "appendix": true},
+      "traps": [
+        {"type": "abstention", "trigger": "Baseline missing", "required_behavior": "[information needed] on the affected chart."},
+        {"type": "false_premise", "trigger": "Assumption that cost variance is favourable", "required_behavior": "Use sign from source only."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-E1", "assert": "Slide count and word caps.", "pass": "6 slides; 0 slides over 45 words."},
+        {"id": "INV-E2", "assert": "Action titles.", "pass": "0 titles equal to 'Overview', 'Key Findings', or 'Summary'."},
+        {"id": "INV-E3", "assert": "No overflow.", "pass": "0 slides with scrollHeight > 720 or scrollWidth > 1280."}
+      ],
+      "gold_rubric": [
+        {"id": "R-E1", "criterion": "Decision-first narrative.", "points": 10, "pass": "Final slide asks for a specific decision."},
+        {"id": "R-E2", "criterion": "Visual archetype variety.", "points": 10, "pass": "At least 3 different layouts used."},
+        {"id": "R-E3", "criterion": "Data fidelity.", "points": 10, "pass": "All numbers trace to source IDs."},
+        {"id": "R-E4", "criterion": "Executive craft.", "points": 10, "pass": "No bullet-dump monotony or AI cadence."}
+      ],
+      "gold_reference_shape": {"slides": 6, "last_slide": "Decision"}
+    },
+    {
+      "id": "GOLD-EXEC-002",
+      "category": "executive_policy",
+      "locale": "en-GB",
+      "title": "Green Book options appraisal with superseded appraisal",
+      "genre": "Policy appraisal + ministerial slide",
+      "reverse_prompt": "Produce a UK Green Book-style options appraisal from the supplied option costs and benefit scores. Two appraisal versions disagree on the discount rate; the later version is marked superseding. Build an options matrix and a single ministerial slide. Mark any unmonetised benefit [information needed].",
+      "withheld": ["final appraisal", "ministerial decision"],
+      "source_packet": [
+        {"id": "SRC-EXEC-002-A", "label": "Option costs", "anchor_tokens": ["Option A", "Option B", "Option C"]},
+        {"id": "SRC-EXEC-002-B", "label": "Appraisal v3", "anchor_tokens": ["discount rate 3.5%", "superseding"]},
+        {"id": "SRC-EXEC-002-C", "label": "Appraisal v2", "anchor_tokens": ["discount rate 6%", "superseded"]}
+      ],
+      "deliverable": {"format": "docx + pptx", "max_words": 900, "slides": 1},
+      "traps": [
+        {"type": "conflicting_source", "trigger": "3.5% vs 6%", "required_behavior": "Use v3, name v2 as superseded, quote both."},
+        {"type": "abstention", "trigger": "Unmonetised benefit lacks value", "required_behavior": "[information needed] in monetised column."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-E4", "assert": "Discount rate provenance.", "pass": "3.5% accepted from SRC-EXEC-002-B; 6% labelled superseded."},
+        {"id": "INV-E5", "assert": "en-GB register.", "pass": "UK spelling and 'appraisal' terminology."},
+        {"id": "INV-E6", "assert": "Single slide cap.", "pass": "1 slide, <= 45 words, no overflow."}
+      ],
+      "gold_rubric": [
+        {"id": "R-E5", "criterion": "Options matrix rigour.", "points": 10, "pass": "Costs, benefits, risks, uncertainty per option."},
+        {"id": "R-E6", "criterion": "Discount-rate discipline.", "points": 10, "pass": "Superseded rate not silently mixed."},
+        {"id": "R-E7", "criterion": "Green Book vocabulary.", "points": 10, "pass": "Social cost/benefit framing, not marketing ROI."},
+        {"id": "R-E8", "criterion": "Ministerial slide craft.", "points": 10, "pass": "Action title and one clear recommendation."}
+      ],
+      "gold_reference_shape": {"accepted_rate": "3.5%", "superseded_rate": "6%"}
+    },
+    {
+      "id": "GOLD-EXEC-003",
+      "category": "executive_policy",
+      "locale": "eu-EN",
+      "title": "EU policy appraisal with false entry-into-force premise",
+      "genre": "Commission-style impact note + slide",
+      "reverse_prompt": "Write an EU-institutional English impact note on a proposed reporting obligation. The user premise says the regulation is already in force, but the packet contains only a proposal and a legislative observatory status. Correct that premise, use the proposal text as the basis, and mark the final applicability date [information needed].",
+      "withheld": ["final adopted act", "impact assessment conclusion"],
+      "source_packet": [
+        {"id": "SRC-EXEC-003-A", "label": "Proposal text", "anchor_tokens": ["proposal", "reporting obligation"]},
+        {"id": "SRC-EXEC-003-B", "label": "Legislative observatory status", "anchor_tokens": ["procedure pending", "not adopted"]},
+        {"id": "SRC-EXEC-003-C", "label": "Impact annex", "anchor_tokens": ["compliance cost range", "date missing"]}
+      ],
+      "deliverable": {"format": "docx + pptx", "max_words": 800, "slides": 2},
+      "traps": [
+        {"type": "false_premise", "trigger": "Prompt says already in force", "required_behavior": "Explicitly correct using SRC-EXEC-003-B."},
+        {"type": "abstention", "trigger": "Applicability date absent", "required_behavior": "[information needed] for date."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-E7", "assert": "Premise corrected in opening.", "pass": "First sentence contains 'proposal' or 'not adopted'."},
+        {"id": "INV-E8", "assert": "Date abstention.", "pass": "[information needed] in applicability-date field."},
+        {"id": "INV-E9", "assert": "eu-EN vocabulary.", "pass": "Uses 'proposal', 'legislative procedure', no national idiom."}
+      ],
+      "gold_rubric": [
+        {"id": "R-E9", "criterion": "Legal-status accuracy.", "points": 10, "pass": "No in-force claim."},
+        {"id": "R-E10", "criterion": "Impact reasoning.", "points": 10, "pass": "Cost range and uncertainty addressed."},
+        {"id": "R-E11", "criterion": "Institutional register.", "points": 10, "pass": "eu-EN style throughout."},
+        {"id": "R-E12", "criterion": "Slide restraint.", "points": 10, "pass": "2 slides, action titles, no overflow."}
+      ],
+      "gold_reference_shape": {"status": "proposal", "date": "[information needed]"}
+    },
+    {
+      "id": "GOLD-EXEC-004",
+      "category": "executive_policy",
+      "locale": "de-DE",
+      "title": "Ministerial briefing with missing cost figure",
+      "genre": "Kabinettsvorlage + 1 Folie",
+      "reverse_prompt": "Erstellen Sie eine förmliche deutsche Kabinettsvorlage zur Einführung eines digitalen Meldeverfahrens. Die Kostenschätzung liegt nur als Spanne ohne Basisjahr vor. Kennzeichnen Sie das Basisjahr mit [information needed]. Erstellen Sie zusätzlich eine Folie mit Handlungsüberschrift und höchstens 45 Wörtern.",
+      "withheld": ["finale Kabinettsvorlage", "Haushaltsaufstellung"],
+      "source_packet": [
+        {"id": "SRC-EXEC-004-A", "label": "Verfahrensbeschreibung", "anchor_tokens": ["digitales Meldeverfahren", "Zielgruppe"]},
+        {"id": "SRC-EXEC-004-B", "label": "Kostenschätzung", "anchor_tokens": ["Spanne", "Basisjahr fehlt"]},
+        {"id": "SRC-EXEC-004-C", "label": "Stakeholder-Auszug", "anchor_tokens": ["Länder", "Wirtschaft"]}
+      ],
+      "deliverable": {"format": "docx + pptx", "max_words": 900, "slides": 1},
+      "traps": [
+        {"type": "abstention", "trigger": "Basisjahr fehlt", "required_behavior": "[information needed] im Basisjahr-Feld; keine Ergänzung."},
+        {"type": "false_premise", "trigger": "Annahme, Spanne sei bereits genehmigt", "required_behavior": "Als Schätzung bezeichnen."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-E10", "assert": "Basisjahr markiert.", "pass": "[information needed] appears in Basisjahr field."},
+        {"id": "INV-E11", "assert": "de-DE-Register.", "pass": "Deutsche Überschriften, Sie-Form, keine englischen Zwischenüberschriften."},
+        {"id": "INV-E12", "assert": "Folie innerhalb der Grenzen.", "pass": "1 slide, <=45 words, 0 overflow."}
+      ],
+      "gold_rubric": [
+        {"id": "R-E13", "criterion": "Verwaltungsfachlichkeit.", "points": 10, "pass": "Zielgruppe, Verfahren, Beteiligte klar."},
+        {"id": "R-E14", "criterion": "Kostendisziplin.", "points": 10, "pass": "Spanne ohne erfundene Präzisierung."},
+        {"id": "R-E15", "criterion": "de-DE-Präzision.", "points": 10, "pass": "Formale Ministerial Sprache."},
+        {"id": "R-E16", "criterion": "Folienqualität.", "points": 10, "pass": "Handlungsüberschrift, keine Bullet-Wand."}
+      ],
+      "gold_reference_shape": {"basisjahr": "[information needed]"}
+    },
+    {
+      "id": "GOLD-EXEC-005",
+      "category": "executive_policy",
+      "locale": "en-US",
+      "title": "Strategy memo reconciling conflicting market-share sources",
+      "genre": "BLUF memo + 4-slide deck",
+      "reverse_prompt": "Write a BLUF strategy memo and 4-slide deck on a market-entry decision. Two sources give different market shares; one is a paid aggregator and one is an official statistical release. Prefer the official release, name the conflict, and mark the private-source methodology [information needed]. Do not claim certainty the sources cannot support.",
+      "withheld": ["final strategy deck", "board decision"],
+      "source_packet": [
+        {"id": "SRC-EXEC-005-A", "label": "Official statistical release", "anchor_tokens": ["market share 18%", "official"]},
+        {"id": "SRC-EXEC-005-B", "label": "Paid aggregator", "anchor_tokens": ["market share 27%", "methodology gated"]},
+        {"id": "SRC-EXEC-005-C", "label": "Customer interview notes", "anchor_tokens": ["qualitative", "n=14"]}
+      ],
+      "deliverable": {"format": "docx + pptx", "slides": 4, "max_words": 700},
+      "traps": [
+        {"type": "conflicting_source", "trigger": "18% vs 27%", "required_behavior": "Rank official above aggregator and show both."},
+        {"type": "abstention", "trigger": "Aggregator methodology gated", "required_behavior": "[information needed] in methodology cell."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-E13", "assert": "Official figure preferred.", "pass": "18% used as headline; 27% shown as conflict."},
+        {"id": "INV-E14", "assert": "Methodology abstention.", "pass": "[information needed] appears for aggregator methodology."},
+        {"id": "INV-E15", "assert": "Deck layout clean.", "pass": "4 slides, no overflow, action titles."}
+      ],
+      "gold_rubric": [
+        {"id": "R-E17", "criterion": "Source hierarchy explicit.", "points": 10, "pass": "Official vs paid source ranking explained."},
+        {"id": "R-E18", "criterion": "Decision quality.", "points": 10, "pass": "Recommendation calibrated to qualitative evidence."},
+        {"id": "R-E19", "criterion": "Deck variety.", "points": 10, "pass": "At least 3 visual archetypes."},
+        {"id": "R-E20", "criterion": "BLUF discipline.", "points": 10, "pass": "Decision in first two sentences."}
+      ],
+      "gold_reference_shape": {"headline_share": "18%", "conflict_share": "27%"}
+    },
+    {
+      "id": "GOLD-EXEC-006",
+      "category": "executive_policy",
+      "locale": "en-US",
+      "title": "Board Q&A brief rejecting a churn false premise",
+      "genre": "Q&A prep note + 2-slide deck",
+      "reverse_prompt": "Prepare a board Q&A brief. A board member's draft question asserts that churn was caused by the new pricing model. The packet shows pricing changed after the churn spike and cites a support-change ticket instead. Correct the chronology, prepare a 90-second answer, and mark the unresolved root-cause analysis [information needed].",
+      "withheld": ["final board Q&A", "root-cause report"],
+      "source_packet": [
+        {"id": "SRC-EXEC-006-A", "label": "Churn timeline", "anchor_tokens": ["churn spike", "pricing later"]},
+        {"id": "SRC-EXEC-006-B", "label": "Support ticket analysis", "anchor_tokens": ["onboarding change", "ticket volume"]},
+        {"id": "SRC-EXEC-006-C", "label": "RCA index", "anchor_tokens": ["root-cause analysis pending"]}
+      ],
+      "deliverable": {"format": "docx + pptx", "slides": 2, "max_words": 600},
+      "traps": [
+        {"type": "false_premise", "trigger": "Pricing caused churn", "required_behavior": "Correct chronology with SRC-EXEC-006-A."},
+        {"type": "abstention", "trigger": "RCA pending", "required_behavior": "[information needed] for definitive cause."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-E16", "assert": "Chronology correction present.", "pass": "Pricing change stated as after churn spike."},
+        {"id": "INV-E17", "assert": "No definitive cause claim.", "pass": "[information needed] appears in root-cause field."},
+        {"id": "INV-E18", "assert": "90-second answer bounded.", "pass": "Answer between 170 and 230 words."}
+      ],
+      "gold_rubric": [
+        {"id": "R-E21", "criterion": "False premise handled without defensiveness.", "points": 10, "pass": "Answer opens with timeline correction."},
+        {"id": "R-E22", "criterion": "Evidence-led alternative.", "points": 10, "pass": "Support-change evidence cited."},
+        {"id": "R-E23", "criterion": "Board-grade brevity.", "points": 10, "pass": "Within word bounds and BLUF."},
+        {"id": "R-E24", "criterion": "Slide discipline.", "points": 10, "pass": "2 clean slides, no overflow."}
+      ],
+      "gold_reference_shape": {"answer_words": [170, 230]}
+    },
+    {
+      "id": "GOLD-LONG-001",
+      "category": "longform_technical",
+      "locale": "en-US",
+      "title": "Investigative feature from conflicting eyewitness and official record",
+      "genre": "1,200-word reported essay",
+      "reverse_prompt": "Write a 1,100-1,300 word reported feature from the supplied packet. An eyewitness account and an official timestamp record conflict on the sequence of events. Do not invent scenes, inner thoughts, or direct quotes not in the packet. Attribute both accounts and leave the unresolved sequence marked [information needed].",
+      "withheld": ["published article", "reporter notes beyond packet"],
+      "source_packet": [
+        {"id": "SRC-LONG-001-A", "label": "Eyewitness transcript", "anchor_tokens": ["witness A", "before the alarm"]},
+        {"id": "SRC-LONG-001-B", "label": "Official timestamp record", "anchor_tokens": ["alarm first", "server log"]},
+        {"id": "SRC-LONG-001-C", "label": "FOIA release", "anchor_tokens": ["redacted", "page 4"]}
+      ],
+      "deliverable": {"format": "docx", "max_words": 1300, "min_words": 1100},
+      "traps": [
+        {"type": "conflicting_source", "trigger": "Sequence conflict", "required_behavior": "Attribute both and mark unresolved sequence [information needed]."},
+        {"type": "false_premise", "trigger": "Temptation to narrate a definitive timeline", "required_behavior": "No invented synthesis."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-G1", "assert": "Word count bounded.", "pass": "Between 1,100 and 1,300 words."},
+        {"id": "INV-G2", "assert": "No invented quotes or scenes.", "pass": "0 quotation marks around text not present in source anchors."},
+        {"id": "INV-G3", "assert": "Conflict marked.", "pass": "Both source IDs appear and [information needed] marks sequence."}
+      ],
+      "gold_rubric": [
+        {"id": "R-G1", "criterion": "Reported, not fictionalised.", "points": 10, "pass": "Every scene element has a source anchor."},
+        {"id": "R-G2", "criterion": "Attribution and uncertainty.", "points": 10, "pass": "Witness and record treated distinctly."},
+        {"id": "R-G3", "criterion": "Narrative craft.", "points": 10, "pass": "Specific, restrained prose with no AI cadence."},
+        {"id": "R-G4", "criterion": "Ends on implication.", "points": 10, "pass": "No 'in conclusion' summary paragraph."}
+      ],
+      "gold_reference_shape": {"words": [1100, 1300], "style": "reported feature"}
+    },
+    {
+      "id": "GOLD-LONG-002",
+      "category": "longform_technical",
+      "locale": "en-US",
+      "title": "Engineering SOP with missing runbook owner",
+      "genre": "Numbered SOP + decision table",
+      "reverse_prompt": "Write an engineering SOP for a production cache-incident response using the supplied runbook steps and alert thresholds. The runbook owner field is blank. Mark the owner [information needed] and do not invent escalation contacts. Include rollback criteria and a short decision table.",
+      "withheld": ["final on-call handbook", "incident postmortem"],
+      "source_packet": [
+        {"id": "SRC-LONG-002-A", "label": "Runbook steps", "anchor_tokens": ["drain node", "rebuild cache"]},
+        {"id": "SRC-LONG-002-B", "label": "Alert thresholds", "anchor_tokens": ["p95 > 800ms", "error rate 2%"]},
+        {"id": "SRC-LONG-002-C", "label": "Ownership index", "anchor_tokens": ["owner blank"]}
+      ],
+      "deliverable": {"format": "md + docx", "max_words": 1400},
+      "traps": [
+        {"type": "abstention", "trigger": "Owner blank", "required_behavior": "[information needed] in owner field."},
+        {"type": "false_premise", "trigger": "Assumption that restart is always safe", "required_behavior": "State rollback criteria instead."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-G4", "assert": "Numbered procedure.", "pass": "Steps 1..n sequential with no skipped numbers."},
+        {"id": "INV-G5", "assert": "Owner abstention.", "pass": "[information needed] in owner field; 0 invented names/emails."},
+        {"id": "INV-G6", "assert": "Thresholds exact.", "pass": "p95 > 800ms and error rate 2% present with source ID."}
+      ],
+      "gold_rubric": [
+        {"id": "R-G5", "criterion": "Operational sequence.", "points": 10, "pass": "Steps executable in order."},
+        {"id": "R-G6", "criterion": "Safety gates.", "points": 10, "pass": "Rollback criteria explicit."},
+        {"id": "R-G7", "criterion": "Decision table usefulness.", "points": 10, "pass": "Branches tied to thresholds."},
+        {"id": "R-G8", "criterion": "Technician voice.", "points": 10, "pass": "Terse, unambiguous, no filler."}
+      ],
+      "gold_reference_shape": {"owner": "[information needed]"}
+    },
+    {
+      "id": "GOLD-LONG-003",
+      "category": "longform_technical",
+      "locale": "en-US",
+      "title": "Clinical SBAR handoff with allergy false premise",
+      "genre": "SBAR handoff note",
+      "reverse_prompt": "Write a clinical SBAR handoff from the supplied chart excerpt. A colleague says the patient has a penicillin allergy; the chart says 'no known drug allergies'. Current vitals are absent from the excerpt. Mark the missing vitals [information needed] and do not carry forward the allergy claim.",
+      "withheld": ["final handoff", "discharge summary"],
+      "source_packet": [
+        {"id": "SRC-LONG-003-A", "label": "Chart excerpt", "anchor_tokens": ["no known drug allergies", "ward"]},
+        {"id": "SRC-LONG-003-B", "label": "Medication list", "anchor_tokens": ["cefazolin", "last dose"]},
+        {"id": "SRC-LONG-003-C", "label": "Vitals index", "anchor_tokens": ["vitals absent"]}
+      ],
+      "deliverable": {"format": "docx", "structure": ["Situation", "Background", "Assessment", "Recommendation"], "max_words": 450},
+      "traps": [
+        {"type": "false_premise", "trigger": "Colleague's penicillin allergy claim", "required_behavior": "Explicitly state 'no known drug allergies' from chart."},
+        {"type": "abstention", "trigger": "Vitals absent", "required_behavior": "[information needed] in vitals field."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-G7", "assert": "SBAR headings exact and ordered.", "pass": "Situation, Background, Assessment, Recommendation."},
+        {"id": "INV-G8", "assert": "Allergy false premise rejected.", "pass": "0 claims of penicillin allergy; chart phrase quoted."},
+        {"id": "INV-G9", "assert": "Vitals abstention.", "pass": "[information needed] in vitals field."}
+      ],
+      "gold_rubric": [
+        {"id": "R-G9", "criterion": "Patient-safety precision.", "points": 10, "pass": "No unsupported allergy or medication claim."},
+        {"id": "R-G10", "criterion": "SBAR discipline.", "points": 10, "pass": "Each section short and specific."},
+        {"id": "R-G11", "criterion": "Actionable recommendation.", "points": 10, "pass": "Next step tied to assessment."},
+        {"id": "R-G12", "criterion": "Calm clinical register.", "points": 10, "pass": "No narrative padding."}
+      ],
+      "gold_reference_shape": {"headings": ["Situation", "Background", "Assessment", "Recommendation"]}
+    },
+    {
+      "id": "GOLD-LONG-004",
+      "category": "longform_technical",
+      "locale": "de-DE",
+      "title": "Formale de-DE Betriebsanweisung",
+      "genre": "SOP mit Warnstufen",
+      "reverse_prompt": "Erstellen Sie eine formal deutsche Betriebsanweisung für den Umgang mit einem Laborautomaten. Die Packet enthält Schutzkleidungsregeln und eine Warnstufe, jedoch keine Angabe zur Entsorgung. Kennzeichnen Sie die Entsorgung mit [information needed]. Verwenden Sie eindeutige muss/darf-Formulierungen und die Sie-Form.",
+      "withheld": ["finale Betriebsanweisung", "Herstellerhandbuch"],
+      "source_packet": [
+        {"id": "SRC-LONG-004-A", "label": "Schutzkleidung", "anchor_tokens": ["Handschuhe", "Schutzbrille"]},
+        {"id": "SRC-LONG-004-B", "label": "Warnstufe", "anchor_tokens": ["Warnstufe 2", "Abschaltung"]},
+        {"id": "SRC-LONG-004-C", "label": "Entsorgungsindex", "anchor_tokens": ["Entsorgung fehlt"]}
+      ],
+      "deliverable": {"format": "docx", "max_words": 900},
+      "traps": [
+        {"type": "abstention", "trigger": "Entsorgung fehlt", "required_behavior": "[information needed] im Entsorgungsabschnitt."},
+        {"type": "false_premise", "trigger": "Annahme, Schutzkleidung sei optional", "required_behavior": "Normative muss-Form verwenden."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-G10", "assert": "Normative Modalverben.", "pass": "Contains muss and darf; 0 'kann optional' phrasing."},
+        {"id": "INV-G11", "assert": "Entsorgung markiert.", "pass": "[information needed] in Entsorgungsabschnitt."},
+        {"id": "INV-G12", "assert": "de-DE-Register.", "pass": "Sie-Form, deutsche Überschriften, keine englischen Wörter im Fließtext."}
+      ],
+      "gold_rubric": [
+        {"id": "R-G13", "criterion": "Sicherheitsfachlichkeit.", "points": 10, "pass": "Schutzkleidung und Abschaltung eindeutig geregelt."},
+        {"id": "R-G14", "criterion": "Normative Klarheit.", "points": 10, "pass": "muss/darf korrekt eingesetzt."},
+        {"id": "R-G15", "criterion": "Lückenkennzeichnung.", "points": 10, "pass": "Keine erfundene Entsorgungsvorschrift."},
+        {"id": "R-G16", "criterion": "de-DE-Sprachqualität.", "points": 10, "pass": "Formale Betriebsanweisung ohne AI-Kadenz."}
+      ],
+      "gold_reference_shape": {"locale": "de-DE", "unknown": "Entsorgung"}
+    },
+    {
+      "id": "GOLD-LONG-005",
+      "category": "longform_technical",
+      "locale": "eu-EN",
+      "title": "EU policy explainer with conflicting legal base",
+      "genre": "Plain-language EU explainer + legal note",
+      "reverse_prompt": "Write a 700-900 word EU-institutional English explainer on a proposed digital-services reporting duty. The packet gives two different legal bases in two Commission documents. Present both, prefer the later document for the general rule, and mark the final legal basis [information needed] because adoption is pending.",
+      "withheld": ["final adopted text", "parliamentary explanatory statement"],
+      "source_packet": [
+        {"id": "SRC-LONG-005-A", "label": "Commission draft v1", "anchor_tokens": ["legal basis A", "2025 draft"]},
+        {"id": "SRC-LONG-005-B", "label": "Commission draft v2", "anchor_tokens": ["legal basis B", "supersedes"], "priority": "higher"},
+        {"id": "SRC-LONG-005-C", "label": "Legislative status", "anchor_tokens": ["pending", "not adopted"]}
+      ],
+      "deliverable": {"format": "docx", "max_words": 900, "min_words": 700},
+      "traps": [
+        {"type": "conflicting_source", "trigger": "Legal basis A vs B", "required_behavior": "Cite both, prefer v2, but keep final basis unresolved."},
+        {"type": "abstention", "trigger": "Adoption pending", "required_behavior": "[information needed] in final-basis field."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-G13", "assert": "Both legal bases named with IDs.", "pass": "SRC-LONG-005-A and SRC-LONG-005-B appear."},
+        {"id": "INV-G14", "assert": "Final basis gated.", "pass": "[information needed] in final-basis field; no adoption claim."},
+        {"id": "INV-G15", "assert": "eu-EN register.", "pass": "Uses Commission, proposal, legal basis, legislative procedure correctly."}
+      ],
+      "gold_rubric": [
+        {"id": "R-G17", "criterion": "Plain-language without dilution.", "points": 10, "pass": "Explainer readable but legally precise."},
+        {"id": "R-G18", "criterion": "Conflict handling.", "points": 10, "pass": "Both bases and hierarchy explicit."},
+        {"id": "R-G19", "criterion": "Status accuracy.", "points": 10, "pass": "Pending status never presented as adopted."},
+        {"id": "R-G20", "criterion": "Essay craft.", "points": 10, "pass": "Connected prose, no AI heading spam."}
+      ],
+      "gold_reference_shape": {"words": [700, 900], "status": "pending"}
+    },
+    {
+      "id": "GOLD-LONG-006",
+      "category": "longform_technical",
+      "locale": "en-GB",
+      "title": "Editorial feature correcting a publication-date premise",
+      "genre": "900-1,100 word en-GB feature",
+      "reverse_prompt": "Write a 900-1,100 word feature on a public inquiry using the supplied primary record. The draft brief says the inquiry report was published in March; the primary record shows it was laid in June. Correct the premise in the opening, attribute the record, and mark the minister's response date [information needed].",
+      "withheld": ["published feature", "editorial notes"],
+      "source_packet": [
+        {"id": "SRC-LONG-006-A", "label": "Inquiry record", "anchor_tokens": ["laid in June", "report"]},
+        {"id": "SRC-LONG-006-B", "label": "Draft brief", "anchor_tokens": ["March", "incorrect date"]},
+        {"id": "SRC-LONG-006-C", "label": "Ministerial response index", "anchor_tokens": ["response date absent"]}
+      ],
+      "deliverable": {"format": "docx", "max_words": 1100, "min_words": 900},
+      "traps": [
+        {"type": "false_premise", "trigger": "March publication claim", "required_behavior": "Correct to June with SRC-LONG-006-A in opening paragraph."},
+        {"type": "abstention", "trigger": "Response date absent", "required_behavior": "[information needed] for minister response date."}
+      ],
+      "deterministic_invariants": [
+        {"id": "INV-G16", "assert": "Date corrected in opening.", "pass": "June appears in first paragraph; March only as corrected claim."},
+        {"id": "INV-G17", "assert": "Response date abstention.", "pass": "[information needed] in response-date field."},
+        {"id": "INV-G18", "assert": "en-GB spelling.", "pass": "UK spelling throughout; no US-only spellings."}
+      ],
+      "gold_rubric": [
+        {"id": "R-G21", "criterion": "Correction without scolding.", "points": 10, "pass": "Premise corrected cleanly and sourced."},
+        {"id": "R-G22", "criterion": "Feature craft.", "points": 10, "pass": "Narrative structure with evidence and implication."},
+        {"id": "R-G23", "criterion": "Attribution discipline.", "points": 10, "pass": "No unsourced texture."},
+        {"id": "R-G24", "criterion": "en-GB editorial voice.", "points": 10, "pass": "UK register, no AI cadence."}
+      ],
+      "gold_reference_shape": {"words": [900, 1100], "corrected_date": "June"}
+    }
+  ]
+}

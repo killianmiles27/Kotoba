@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { PanelLeft, PanelRight, SquarePen } from "lucide-react";
+import { PanelLeft, PanelRight, Settings2, Shield, SquarePen } from "lucide-react";
+import type { DeploymentProfile } from "../lib/harnessTypes";
 import { useKotobaStore } from "../lib/store";
-import { useActiveTheme } from "../theme/useActiveTheme";
 
 function isTauri(): boolean {
   return (
@@ -19,7 +19,16 @@ interface TitlebarProps {
   studioFullscreen?: boolean;
   focusMode?: boolean;
   onToggleFocusMode?: () => void;
+  deploymentProfile?: DeploymentProfile;
+  onOpenHarness?: () => void;
 }
+
+const DEPLOYMENT_PROFILE_LABELS: Record<DeploymentProfile, string> = {
+  standard: "Standard",
+  enterprise: "Enterprise",
+  healthcare_hipaa: "HIPAA",
+  defense_airgap: "Air-Gap",
+};
 
 /**
  * 38px flat transparent top drag strip on the desk canvas.
@@ -32,6 +41,8 @@ export const Titlebar: React.FC<TitlebarProps> = ({
   studioFullscreen = false,
   focusMode = false,
   onToggleFocusMode,
+  deploymentProfile = "standard",
+  onOpenHarness,
 }) => {
   // Granular selectors: no streaming / agent-activity subscription here, so
   // chat deltas never re-render the titlebar.
@@ -42,14 +53,28 @@ export const Titlebar: React.FC<TitlebarProps> = ({
   const activeConversationId = useKotobaStore((s) => s.activeConversationId);
   const openArtifactId = useKotobaStore((s) => s.openArtifactId);
   const browserOpen = useKotobaStore((s) => s.browserOpen);
+  const pdfOpen = useKotobaStore((s) => s.pdfOpen);
   const lastRightPane = useKotobaStore((s) => s.lastRightPane);
-  const activeTheme = useActiveTheme();
   const toggleSidebar = useKotobaStore((s) => s.toggleSidebar);
   const closeArtifact = useKotobaStore((s) => s.closeArtifact);
   const closeBrowserPane = useKotobaStore((s) => s.closeBrowserPane);
+  const closePdfPane = useKotobaStore((s) => s.closePdfPane);
   const reopenRightPane = useKotobaStore((s) => s.reopenRightPane);
 
-  const hasRightPane = Boolean(openArtifactId || browserOpen);
+  // Same right-pane precedence as App / RightPaneSwitcher:
+  // artifact > PDF > browser. A stale openArtifactId (artifact deleted) does
+  // not count, exactly as in the pane renderer.
+  const openArtifact = openArtifactId
+    ? artifacts.find((a) => a.id === openArtifactId) ?? null
+    : null;
+  const activeRightPane = openArtifact
+    ? "artifact"
+    : pdfOpen
+      ? "pdf"
+      : browserOpen
+        ? "browser"
+        : null;
+  const hasRightPane = activeRightPane !== null;
   const convHasArtifacts = Boolean(
     activeConversationId &&
       artifacts.some((a) => a.conversation_id === activeConversationId),
@@ -118,7 +143,9 @@ export const Titlebar: React.FC<TitlebarProps> = ({
       className="relative z-30 flex h-[38px] shrink-0 items-center justify-between gap-2 pl-[16px] pr-0 select-none"
       style={{
         background: "transparent",
-        borderBottom: "1px solid var(--border)",
+        // Wren: no permanent rule under the titlebar — a hairline only while
+        // the split pane is open, so the two panes share one seam.
+        borderBottom: hasRightPane ? "1px solid var(--border)" : "none",
       }}
     >
       <div className="flex min-w-0 flex-1 items-center gap-[8px]" data-tauri-drag-region>
@@ -148,7 +175,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
         {activeConversation && !studioFullscreen ? (
           <div className="flex min-w-0 items-center gap-[8px]" data-tauri-drag-region>
             <span
-              className="max-w-[340px] overflow-hidden text-ellipsis whitespace-nowrap text-[13px] leading-[18px] font-medium"
+              className="font-editorial max-w-[340px] overflow-hidden text-ellipsis whitespace-nowrap text-[13px] leading-[18px] font-medium"
               style={{ color: "var(--ink)" }}
               title={activeConversation.title}
               data-tauri-drag-region
@@ -174,29 +201,15 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             )}
           </div>
         ) : !studioFullscreen ? (
-          activeTheme.id !== "apsis" ? (
-            activeSection === "projects" || activeSection === "artifacts" ? (
-              <span
-                className="text-[12px] leading-[18px] font-medium"
-                style={{ color: "var(--muted)" }}
-                data-tauri-drag-region
-              >
-                {activeSection === "projects" ? "Projects" : "Artifacts"}
-              </span>
-            ) : null
-          ) : (
+          activeSection === "projects" || activeSection === "artifacts" ? (
             <span
-              className="font-mono-code text-[11.5px] leading-[18px] font-medium"
-              style={{ color: "var(--muted)" }}
+              className="font-editorial text-[12.5px] leading-[18px] font-medium italic"
+              style={{ color: "var(--ink-secondary)" }}
               data-tauri-drag-region
             >
-              {activeSection === "projects"
-                ? "Projects"
-                : activeSection === "artifacts"
-                  ? "Files"
-                  : "Kotoba"}
+              {activeSection === "projects" ? "Projects" : "Files"}
             </span>
-          )
+          ) : null
         ) : null}
 
         {focusMode && (
@@ -207,16 +220,16 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             aria-label="Exit Focus Mode"
             title="Exit Focus Mode (Ctrl+.)"
             data-testid="focus-mode-pill"
-            className="font-mono-code kt-transition ml-[4px] flex h-[24px] shrink-0 items-center gap-[7px] rounded-full px-[10px] text-[10.5px] leading-[16px] font-medium tracking-[0.06em]"
+            className="kt-transition kt-press ml-[4px] flex h-[24px] shrink-0 items-center gap-[7px] rounded-full px-[10px] text-[10.5px] leading-[16px] font-medium tracking-[0.06em]"
             style={{
-              color: "var(--muted)",
+              color: "var(--ink-secondary)",
               border: "1px solid var(--border)",
-              backgroundColor: "rgba(100, 184, 255, 0.06)",
+              backgroundColor: "var(--accent-soft)",
             }}
           >
             <span
               className="inline-block h-[5px] w-[5px] rounded-full"
-              style={{ backgroundColor: "var(--presence-cyan)" }}
+              style={{ backgroundColor: "var(--accent)" }}
               aria-hidden="true"
             />
             Focus · Ctrl+.
@@ -224,8 +237,53 @@ export const Titlebar: React.FC<TitlebarProps> = ({
         )}
       </div>
 
-      {/* Right side: Workspace pane toggle + flush Windows caption buttons */}
+      {/* Right side: settings entry + deployment profile + pane toggle + caption buttons */}
       <div className="flex shrink-0 items-center">
+        {onOpenHarness && deploymentProfile !== "standard" && (
+          <div className="mr-[6px] flex items-center">
+            <button
+              type="button"
+              onClick={onOpenHarness}
+              aria-label="Open Work Harness settings"
+              title="Work Harness settings (Ctrl+Shift+H)"
+              data-testid="harness-settings-entry"
+              data-tauri-drag-region="false"
+              className="kt-btn-icon flex h-[28px] w-[28px] items-center justify-center"
+            >
+              <Settings2 className="h-[15px] w-[15px]" strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+        {onOpenHarness && deploymentProfile !== "standard" && (
+          <div className="mr-[6px] flex items-center">
+            <button
+              type="button"
+              onClick={onOpenHarness}
+              aria-label={`Open Work Harness (${DEPLOYMENT_PROFILE_LABELS[deploymentProfile]}) deployment profile`}
+              title={`Work Harness · ${DEPLOYMENT_PROFILE_LABELS[deploymentProfile]}`}
+              data-testid="harness-profile-badge"
+              data-tauri-drag-region="false"
+              className="kt-transition kt-press flex h-[24px] max-w-[104px] shrink-0 items-center gap-[5px] rounded-full px-[8px] text-[10.5px] leading-[16px] font-medium tracking-[0.03em]"
+              style={{
+                color: "var(--ink)",
+                backgroundColor: "var(--surface-2)",
+                border: "1px solid var(--border)",
+              }}
+            >
+              <Shield
+                className="h-[12px] w-[12px] shrink-0"
+                style={{ color: "var(--accent)" }}
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+              <span className="truncate">
+                {DEPLOYMENT_PROFILE_LABELS[deploymentProfile]}
+              </span>
+            </button>
+          </div>
+        )}
+
         {canToggleRightPane && !studioFullscreen && (
           <div className="mr-[6px] flex items-center">
             <button
@@ -233,6 +291,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
               onClick={() => {
                 if (hasRightPane) {
                   closeArtifact();
+                  closePdfPane();
                   closeBrowserPane();
                 } else {
                   reopenRightPane();

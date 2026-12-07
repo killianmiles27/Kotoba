@@ -44,11 +44,64 @@ interface DeckPayload {
   slides: SlideItem[];
 }
 
+/**
+ * Slide markup is untrusted (model-generated or imported), and the filmstrip
+ * and stage inject it with dangerouslySetInnerHTML. Sanitize before it ever
+ * reaches the DOM: drop script/iframe/object/embed/link/meta/base elements,
+ * every on* event attribute, and javascript:/vbscript:/data:text/html URLs.
+ *
+ * DOMParser is used when available because it never executes what it parses;
+ * the regex fallback only runs in non-DOM environments (unit tests, SSR).
+ */
+const BLOCKED_ELEMENTS = "script,iframe,object,embed,link,meta,base";
+const URL_ATTRIBUTES = new Set(["href", "src", "xlink:href", "action", "formaction", "poster", "srcset"]);
+const DANGEROUS_URL = /^(javascript:|vbscript:|data:text\/html)/;
+const DANGEROUS_STYLE = /expression\(|javascript:|url\(\s*['"]?\s*(javascript|data:text\/html)/i;
+
+function isDangerousUrl(value: string): boolean {
+  return DANGEROUS_URL.test(value.replace(/[\u0000- ]+/g, "").toLowerCase());
+}
+
+function stripWithRegex(raw: string): string {
+  return raw
+    .replace(/<\s*(script|iframe|object|embed|link|meta|base)\b[\s\S]*?<\s*\/\s*\1\s*>/gi, "")
+    .replace(/<\s*(script|iframe|object|embed|link|meta|base)\b[^>]*\/?>/gi, "")
+    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(
+      /\s(href|src|xlink:href|action|formaction|poster|srcset)\s*=\s*("|')?\s*(javascript|vbscript|data:text\/html)[^"'\s>]*/gi,
+      "",
+    );
+}
+
+function sanitizeSlideHtml(raw: string): string {
+  if (!raw) return "";
+  if (typeof DOMParser === "undefined") return stripWithRegex(raw);
+  const doc = new DOMParser().parseFromString(`<div id="kotoba-slide-root">${raw}</div>`, "text/html");
+  const root = doc.getElementById("kotoba-slide-root") ?? doc.body;
+  for (const blocked of Array.from(root.querySelectorAll(BLOCKED_ELEMENTS))) blocked.remove();
+  for (const element of Array.from(root.querySelectorAll("*"))) {
+    for (const attr of Array.from(element.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith("on")) {
+        element.removeAttribute(attr.name);
+      } else if (URL_ATTRIBUTES.has(name) && isDangerousUrl(attr.value)) {
+        element.removeAttribute(attr.name);
+      } else if (name === "style" && DANGEROUS_STYLE.test(attr.value)) {
+        element.removeAttribute(attr.name);
+      }
+    }
+  }
+  return root.innerHTML;
+}
+
 function parseDeck(contentJson: string, fallbackTitle: string): DeckPayload {
   try {
     const parsed = JSON.parse(contentJson) as Partial<DeckPayload>;
     if (Array.isArray(parsed.slides) && parsed.slides.length > 0) {
-      return { theme: parsed.theme ?? "saturn", slides: parsed.slides };
+      return {
+        theme: parsed.theme ?? "saturn",
+        slides: parsed.slides.map((slide) => ({ ...slide, html: sanitizeSlideHtml(slide.html ?? "") })),
+      };
     }
   } catch {
     // fallback below
@@ -60,7 +113,7 @@ function parseDeck(contentJson: string, fallbackTitle: string): DeckPayload {
         id: "slide-1",
         title: fallbackTitle,
         subtitle: "Click to start building your deck",
-        html: `<div style="width:1280px;height:720px;background:#10111A;color:#EEF1FA;padding:64px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:center;gap:20px"><h1 style="font-size:60px;margin:0;font-family:Georgia,serif">${fallbackTitle}</h1><p style="font-size:24px;color:#A2AEC7;margin:0">New presentation deck</p></div>`,
+        html: `<div style="width:1280px;height:720px;background:#FDF9F0;color:#1B3B82;padding:64px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:center;gap:20px"><h1 style="font-size:60px;margin:0;font-family:Georgia,serif">${fallbackTitle}</h1><p style="font-size:24px;color:#3E5588;margin:0">New presentation deck</p></div>`,
       },
     ],
   };
@@ -411,7 +464,7 @@ export const SlidesStudio: React.FC<SlidesStudioProps> = ({
       title: `Slide ${num}`,
       subtitle: "Key point",
       bullets: ["Add your first takeaway here"],
-      html: `<div style="width:1280px;height:720px;background:#10111A;color:#EEF1FA;padding:64px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:center;gap:20px"><div style="font-size:13px;font-weight:700;letter-spacing:0.12em;color:#F2A37A">SLIDE ${num}</div><h2 style="font-size:48px;margin:0;font-family:Georgia,serif">New Slide Title</h2><p style="font-size:22px;color:#A2AEC7;margin:0">Edit content or ask Kotoba to generate a custom visual layout.</p></div>`,
+      html: `<div style="width:1280px;height:720px;background:#FDF9F0;color:#1B3B82;padding:64px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:center;gap:20px"><div style="font-size:13px;font-weight:700;letter-spacing:0.12em;color:#3E5588">SLIDE ${num}</div><h2 style="font-size:48px;margin:0;font-family:Georgia,serif">New Slide Title</h2><p style="font-size:22px;color:#3E5588;margin:0">Edit content or ask Kotoba to generate a custom visual layout.</p></div>`,
     };
     const next = [...slides, newSlide];
     void persistSlides(next);
@@ -693,7 +746,6 @@ export const SlidesStudio: React.FC<SlidesStudioProps> = ({
               <AgentCursorOverlay
                 active={agentOnDeck}
                 label={agentLabel || "Building slides…"}
-                variant="pointer"
               />
             </div>
             {agentOnDeck && (
@@ -755,17 +807,15 @@ export const SlidesStudio: React.FC<SlidesStudioProps> = ({
               )}
             </AnimatePresence>
 
-            {/* Floating glass pill — bottom-center slide controls */}
+            {/* Floating control pill — bottom-center slide controls (opaque, no backdrop blur) */}
             <div
               role="toolbar"
               aria-label="Slide controls"
               className="absolute bottom-[18px] left-1/2 z-40 flex h-[40px] -translate-x-1/2 items-center gap-[2px] rounded-full px-[8px] py-[4px]"
               style={{
-                backgroundColor: "color-mix(in srgb, var(--surface-solid) 78%, transparent)",
-                border: "1px solid color-mix(in srgb, var(--border-strong) 72%, transparent)",
+                backgroundColor: "var(--surface-solid)",
+                border: "1px solid var(--border-strong)",
                 boxShadow: "var(--shadow-floating)",
-                backdropFilter: "blur(14px) saturate(1.4)",
-                WebkitBackdropFilter: "blur(14px) saturate(1.4)",
               }}
             >
               <button

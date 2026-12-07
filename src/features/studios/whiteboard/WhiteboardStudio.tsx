@@ -35,7 +35,7 @@ interface WhiteboardStudioProps {
   onClose: () => void;
 }
 
-type SaveState = "idle" | "saving" | "saved";
+type SaveState = "idle" | "saving" | "saved" | "error";
 
 /**
  * Board payload — `elements` stays the first-class key so existing boards and
@@ -277,6 +277,9 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSaveRef = useRef<readonly ExcalidrawElement[] | null>(null);
+  // Serializes every write (debounced autosave + unmount flush) so an older
+  // scene can never land after a newer one.
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
   const sceneVersionRef = useRef<number>(getSceneVersion(initialBoard.elements));
   const lastSavedJsonRef = useRef<string>(JSON.stringify({ elements: initialBoard.elements }));
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
@@ -290,18 +293,42 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
     toastTimerRef.current = setTimeout(() => setToast(null), 4200);
   }, []);
 
+  /** Append one write to the chain; the chain keeps accepting writes after a failure. */
+  const enqueueSave = useCallback(
+    (artifactId: string, contentJson: string): Promise<void> => {
+      const next: Promise<void> = saveChainRef.current.then(async () => {
+        await saveArtifact(artifactId, { content_json: contentJson, save_version: false });
+      });
+      saveChainRef.current = next.catch(() => undefined);
+      return next;
+    },
+    [saveArtifact],
+  );
+
   const persist = useCallback(
     (elements: readonly ExcalidrawElement[]) => {
       const contentJson = JSON.stringify({ elements });
       if (contentJson === lastSavedJsonRef.current) return;
+      const previousJson = lastSavedJsonRef.current;
+      const previousSynced = syncedJsonRef.current;
       lastSavedJsonRef.current = contentJson;
       syncedJsonRef.current = contentJson;
       setSaveState("saving");
-      void saveArtifact(artifact.id, { content_json: contentJson, save_version: false })
+      void enqueueSave(artifact.id, contentJson)
         .then(() => setSaveState("saved"))
-        .catch(() => setSaveState("idle"));
+        .catch((e: unknown) => {
+          // The backend still holds the old scene: put both markers back so the
+          // next stroke retries this scene and nothing reloads over the canvas.
+          lastSavedJsonRef.current = previousJson;
+          syncedJsonRef.current = previousSynced;
+          setSaveState("error");
+          showToast({
+            kind: "error",
+            msg: `Could not save your latest drawing: ${e instanceof Error ? e.message : String(e)}`,
+          });
+        });
     },
-    [artifact.id, saveArtifact],
+    [artifact.id, enqueueSave, showToast],
   );
 
   const flushPendingSave = useCallback(() => {
@@ -322,13 +349,10 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
       pendingSaveRef.current = null;
       const artifactId = activeArtifactRef.current;
       if (pending) {
-        void saveArtifact(artifactId, {
-          content_json: JSON.stringify({ elements: pending }),
-          save_version: false,
-        });
+        void enqueueSave(artifactId, JSON.stringify({ elements: pending })).catch(() => {});
       }
     },
-    [saveArtifact],
+    [enqueueSave],
   );
 
   // External writes (agent edits, version restore) reload the scene; local
@@ -591,7 +615,14 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
           {saveState !== "idle" && (
             <span
               className="font-mono-code flex shrink-0 items-center gap-[5px] text-[10px] leading-[14px] tracking-[0.08em] whitespace-nowrap"
-              style={{ color: saveState === "saved" ? "var(--presence-mint)" : "var(--muted)" }}
+              style={{
+                color:
+                  saveState === "saved"
+                    ? "var(--presence-mint)"
+                    : saveState === "error"
+                      ? "var(--danger)"
+                      : "var(--muted)",
+              }}
               aria-live="polite"
             >
               <span
@@ -599,10 +630,14 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
                 className="h-[5px] w-[5px] shrink-0 rounded-full"
                 style={{
                   backgroundColor:
-                    saveState === "saved" ? "var(--presence-mint)" : "var(--presence)",
+                    saveState === "saved"
+                      ? "var(--presence-mint)"
+                      : saveState === "error"
+                        ? "var(--danger)"
+                        : "var(--presence)",
                 }}
               />
-              {saveState === "saved" ? "saved" : "saving"}
+              {saveState === "saved" ? "saved" : saveState === "error" ? "save failed" : "saving"}
             </span>
           )}
         </div>
@@ -775,7 +810,6 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
           <AgentCursorOverlay
             active={agentOnBoard}
             label={agentLabel || "Drawing on whiteboard…"}
-            variant="pointer"
           />
         </div>
         <Excalidraw
@@ -794,7 +828,8 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
               elements.reduce((count, element) => (element.isDeleted ? count : count + 1), 0),
             );
             pendingSaveRef.current = elements;
-            setSaveState("saving");
+            // Nothing is in flight yet — the debounce window is not "saving".
+            setSaveState("idle");
             if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
             saveTimerRef.current = setTimeout(() => {
               saveTimerRef.current = null;
@@ -910,10 +945,21 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
           <span aria-hidden="true">·</span>
           <span
             style={{
-              color: saveState === "saved" ? "var(--presence-mint)" : "var(--muted)",
+              color:
+                saveState === "saved"
+                  ? "var(--presence-mint)"
+                  : saveState === "error"
+                    ? "var(--danger)"
+                    : "var(--muted)",
             }}
           >
-            {saveState === "saving" ? "saving…" : saveState === "saved" ? "saved" : "auto-save on"}
+            {saveState === "saving"
+              ? "saving…"
+              : saveState === "saved"
+                ? "saved"
+                : saveState === "error"
+                  ? "save failed"
+                  : "auto-save on"}
           </span>
         </div>
       </footer>

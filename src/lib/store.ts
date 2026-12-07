@@ -82,7 +82,6 @@ import type {
   Artifact,
   ArtifactComment,
   ArtifactVersion,
-  AsciiMode,
   Bootstrap,
   BrowserTab,
   ColorMode,
@@ -120,6 +119,21 @@ import type {
 } from "./types";
 import type { ThemeExtensionManifest } from "../theme/themeSchema";
 import { parseCustomThemesJson } from "../theme/themeEngine";
+import {
+  createStreamTurn,
+  inferStreamPhase,
+  isCancellationError,
+  reduceStreamEvent,
+  turnToViewState,
+  viewToTurnState,
+  type StreamPhase,
+  type StreamToolCall,
+  type StreamTurnState,
+  type StreamViewState,
+} from "./streamReducer";
+
+/** Canonical theme id. Every other historical id (`apsis`, `sumi`, ...) aliases here. */
+export const DEFAULT_THEME_ID = "wren";
 
 interface KotobaState {
   bootstrap: Bootstrap | null;
@@ -169,12 +183,11 @@ interface KotobaState {
   docStream: DocStreamState | null;
   lastExport: ExportResult | null;
 
-  // M5/M6: editable memory, MCP plugin hub, scheduled tasks, ASCII backdrop
+  // M5/M6: editable memory, MCP plugin hub, scheduled tasks
   memories: MemoryItem[];
   mcpServers: McpServer[];
   mcpHealthById: Record<string, McpHealth>;
   scheduledTasks: ScheduledTask[];
-  asciiMode: AsciiMode;
 
   // In-app PDF studio (right pane)
   openPdf: {
@@ -321,8 +334,6 @@ interface KotobaState {
   runScheduledTaskNow: (id: string) => Promise<Conversation>;
   runTaskNow: (id: string) => Promise<Conversation>;
 
-  setAsciiMode: (mode: AsciiMode) => Promise<void>;
-
   // Skills + usage
   refreshSkills: () => Promise<void>;
   loadSkills: () => Promise<void>;
@@ -358,19 +369,16 @@ export interface DocStreamState {
   error: string | null;
 }
 
-export interface ToolCallRecord {
-  tool_call_id: string;
-  name: string;
-  args_json: string;
-  result_summary: string | null;
-}
+export type ToolCallRecord = StreamToolCall;
 
-export interface StreamingState {
-  text: string;
-  thinking: string;
-  toolCalls: ToolCallRecord[];
-  isStreaming: boolean;
-  error: string | null;
+/**
+ * Per-conversation streaming state as rendered by the UI. `phase` is the
+ * authoritative lifecycle value (terminal phases are absorbing — see
+ * `src/lib/streamReducer.ts`); the legacy booleans are projections of it so
+ * existing consumers keep working unchanged.
+ */
+export interface StreamingState extends StreamViewState {
+  phase?: StreamPhase;
 }
 
 // ---------------------------------------------------------------------------
@@ -456,54 +464,72 @@ export function selectOtherLocalAiChat(
  * The backend rejects a second concurrent Local AI turn with
  * `LOCAL_AI_BUSY:<conversation_id>:<human message>`. Split that apart so the
  * UI can show the sentence and never leak the machine prefix.
+ *
+ * Only a string whose *prefix* is exactly the marker is machine data. A
+ * provider that merely echoes the token somewhere inside its own error prose
+ * must pass through byte-identical, so we never transform unrelated failures
+ * into a "Local AI is busy" banner (audit finding L4).
  */
 export function parseLocalAiBusyError(
   raw: string,
 ): { conversationId: string | null; message: string } | null {
+  const MARKER = "LOCAL_AI_BUSY:";
   const text = (raw ?? "").trim();
-  const markerAt = text.indexOf("LOCAL_AI_BUSY");
-  if (markerAt === -1) return null;
-  let rest = text.slice(markerAt + "LOCAL_AI_BUSY".length).trim();
+  if (!text.startsWith(MARKER)) return null;
+  let rest = text.slice(MARKER.length).trim();
   let conversationId: string | null = null;
-  if (rest.startsWith(":")) {
-    rest = rest.slice(1).trim();
-    const splitAt = rest.indexOf(":");
-    if (splitAt > 0) {
-      const candidate = rest.slice(0, splitAt).trim();
-      const tail = rest.slice(splitAt + 1).trim();
-      // The id is a bare token; anything with spaces is already the sentence.
-      if (candidate && !/\s/.test(candidate)) {
-        conversationId = candidate;
-        rest = tail;
-      }
+  const splitAt = rest.indexOf(":");
+  if (splitAt > 0) {
+    const candidate = rest.slice(0, splitAt).trim();
+    const tail = rest.slice(splitAt + 1).trim();
+    // The id is a bare token; anything with spaces is already the sentence.
+    if (candidate && !/\s/.test(candidate)) {
+      conversationId = candidate;
+      rest = tail;
     }
   }
-  return { conversationId, message: rest || LOCAL_AI_BUSY_FALLBACK };
+  const message = rest.trim();
+  // Never hand the machine marker back to a person, whatever the tail holds.
+  if (!message || message.includes("LOCAL_AI_BUSY")) {
+    return { conversationId, message: LOCAL_AI_BUSY_FALLBACK };
+  }
+  return { conversationId, message };
 }
 
 /**
  * Normalise an error for display. Local AI's one-chat guard arrives with a
- * `LOCAL_AI_BUSY:` machine prefix; every other error is passed through so the
- * existing provider/JSON formatting in ChatThread keeps working.
+ * `LOCAL_AI_BUSY:` machine prefix; every other error is passed through
+ * unchanged so existing provider/JSON formatting in ChatThread keeps working.
  */
 export function friendlyChatError(raw: string): string {
   const busy = parseLocalAiBusyError(raw);
   return busy ? busy.message : raw;
 }
 
+/**
+ * Legacy theme ids → the single built-in Wren theme. Persisted settings from
+ * older installs must never leave the app on a theme that no longer exists.
+ */
+const LEGACY_THEME_ALIASES: Record<string, string> = {
+  apsis: DEFAULT_THEME_ID,
+  sumi: DEFAULT_THEME_ID,
+  pc98: DEFAULT_THEME_ID,
+  quiet: DEFAULT_THEME_ID,
+  muse: DEFAULT_THEME_ID,
+  mistral: DEFAULT_THEME_ID,
+  corporate: DEFAULT_THEME_ID,
+  aurora: DEFAULT_THEME_ID,
+};
+
 function asTheme(value: string | undefined): Theme {
-  if (!value || value === "sumi" || value === "pc98" || value === "quiet") {
-    return "apsis";
-  }
-  return value;
+  const id = (value ?? "").trim();
+  if (!id) return DEFAULT_THEME_ID;
+  return LEGACY_THEME_ALIASES[id] ?? id;
 }
 
+/** Light is the established default; only an explicit `dark` opts out. */
 function asColorMode(value: string | undefined): ColorMode {
-  return value === "light" ? "light" : "dark";
-}
-
-function asAsciiMode(value: string | undefined): AsciiMode {
-  return value === "on" || value === "off" ? value : "subtle";
+  return (value ?? "").trim().toLowerCase() === "dark" ? "dark" : "light";
 }
 
 function asPreviewMode(value: string | undefined): PreviewMode {
@@ -570,9 +596,9 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
   loading: false,
   error: null,
 
-  theme: "apsis",
+  theme: DEFAULT_THEME_ID,
   customThemes: [],
-  colorMode: "dark",
+  colorMode: "light",
   previewMode: "true_paper",
   sidebarOpen: true,
   activeConversationId: null,
@@ -610,7 +636,6 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
   mcpServers: [],
   mcpHealthById: {},
   scheduledTasks: [],
-  asciiMode: "subtle",
   openPdf: null,
   pdfOpen: false,
   skills: [],
@@ -633,7 +658,6 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
       const theme = asTheme(bootstrap.settings["theme"]);
       const customThemes = parseCustomThemesJson(bootstrap.settings["customThemes"]);
       const colorMode = asColorMode(bootstrap.settings["colorMode"]);
-      const asciiMode = asAsciiMode(bootstrap.settings["asciiMode"]);
       const previewMode = asPreviewMode(bootstrap.settings["previewMode"]);
       const rawDefaultModelId = bootstrap.settings["defaultModelId"]?.trim();
       const savedDefaultModelId = rawDefaultModelId ? rawDefaultModelId : null;
@@ -647,7 +671,6 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
         theme,
         customThemes,
         colorMode,
-        asciiMode,
         previewMode,
         showTps,
         conversations: bootstrap.conversations,
@@ -727,7 +750,6 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
       theme: asTheme(settings["theme"]),
       customThemes: parseCustomThemesJson(settings["customThemes"]),
       colorMode: asColorMode(settings["colorMode"]),
-      asciiMode: asAsciiMode(settings["asciiMode"]),
       previewMode: asPreviewMode(settings["previewMode"]),
       showTps: "show_tps" in settings ? settings["show_tps"] === "true" : s.showTps,
       defaultModelId: hasSavedDefault ? savedDefaultModelId : s.defaultModelId,
@@ -763,20 +785,14 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
   removeCustomTheme: async (themeId) => {
     const next = get().customThemes.filter((t) => t.id !== themeId);
     const shouldReset = get().theme === themeId;
-    set({ customThemes: next, ...(shouldReset ? { theme: "apsis" } : {}) });
+    set({ customThemes: next, ...(shouldReset ? { theme: DEFAULT_THEME_ID } : {}) });
     persistSetting("customThemes", JSON.stringify(next));
-    if (shouldReset) persistSetting("theme", "apsis");
+    if (shouldReset) persistSetting("theme", DEFAULT_THEME_ID);
   },
 
   setColorMode: (colorMode) => {
     if (get().colorMode !== colorMode) set({ colorMode });
     persistSetting("colorMode", colorMode);
-    return Promise.resolve();
-  },
-
-  setAsciiMode: (mode) => {
-    if (get().asciiMode !== mode) set({ asciiMode: mode });
-    persistSetting("asciiMode", mode);
     return Promise.resolve();
   },
 
@@ -810,11 +826,27 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
 
   removeConversation: async (id) => {
     await deleteConversation(id);
-    set((s) => ({
-      conversations: s.conversations.filter((c) => c.id !== id),
-      activeConversationId:
-        s.activeConversationId === id ? null : s.activeConversationId,
-    }));
+    // Drop every per-conversation cache entry: a deleted chat must not leave
+    // a streaming ghost, a TPS tracker, buffered deltas or a message list that
+    // the UI could resurrect through a stale selector.
+    dropTpsTracker(id);
+    pendingStreamDeltas.delete(id);
+    for (const [messageId] of streamedFinals) {
+      if (messageId.startsWith(`${id}:`)) streamedFinals.delete(messageId);
+    }
+    set((s) => {
+      const { [id]: _messages, ...messagesByConversation } = s.messagesByConversation;
+      const { [id]: _streaming, ...streamingByConversation } = s.streamingByConversation;
+      const { [id]: _attachments, ...attachmentsByConversation } = s.attachmentsByConversation;
+      return {
+        conversations: s.conversations.filter((c) => c.id !== id),
+        activeConversationId:
+          s.activeConversationId === id ? null : s.activeConversationId,
+        messagesByConversation,
+        streamingByConversation,
+        attachmentsByConversation,
+      };
+    });
   },
 
   newProject: async (input) => {
@@ -926,12 +958,13 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
 
   sendMessage: async (conversationId, content) => {
     dropTpsTracker(conversationId);
+    const started = createStreamTurn(null);
     set((s) => ({
       liveTps: null,
       agentStatus: null,
       streamingByConversation: {
         ...s.streamingByConversation,
-        [conversationId]: { text: "", thinking: "", toolCalls: [], isStreaming: true, error: null },
+        [conversationId]: toStreamingState(started),
       },
     }));
     ensureStreamListener();
@@ -943,6 +976,14 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
         model_id: get().selectedModelId ? get().models.find((m) => m.id === get().selectedModelId)?.model_id : null,
         effort: get().selectedEffort,
       });
+      // INV-F1: the backend can finish the turn and emit `done` *before* this
+      // promise resolves, so the `done` handler had no row to patch and parked
+      // the finished text in `streamedFinals`. Apply it to the placeholder
+      // here so a fast model never renders an empty assistant bubble.
+      const assistantMessage = takeStreamedFinal(
+        conversationId,
+        result.assistant_message,
+      );
       set((s) => ({
         agentStatus: null,
         messagesByConversation: {
@@ -950,22 +991,28 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
           [conversationId]: [
             ...(s.messagesByConversation[conversationId] ?? []),
             result.user_message,
-            result.assistant_message,
+            assistantMessage,
           ],
         },
       }));
     } catch (e) {
+      const raw = friendlyChatError(e instanceof Error ? e.message : String(e));
+      // A stop request rejects the invoke: that is the neutral `stopped` phase,
+      // not a red error banner over the user's own decision.
+      const failed = isCancellationError(raw)
+        ? reduceStreamEvent(
+            getStreamTurn(conversationId) ?? createStreamTurn(null),
+            { type: "cancel" },
+          )
+        : reduceStreamEvent(
+            getStreamTurn(conversationId) ?? createStreamTurn(null),
+            { type: "error", error: raw },
+          );
       set((s) => ({
         agentStatus: null,
         streamingByConversation: {
           ...s.streamingByConversation,
-          [conversationId]: {
-            text: "",
-            thinking: "",
-            toolCalls: [],
-            isStreaming: false,
-            error: friendlyChatError(e instanceof Error ? e.message : String(e)),
-          },
+          [conversationId]: toStreamingState(failed),
         },
       }));
     }
@@ -1019,17 +1066,19 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
     // Optimistic stop: the guard banner and the composer's Stop button must
     // react the moment the user asks, not whenever the terminal event lands.
     // Buffered deltas for this chat are dropped so a late frame cannot flip
-    // it back to streaming.
+    // it back to streaming — and the reducer's absorbing `stopped` phase makes
+    // that structurally impossible even if a frame already slipped through.
     pendingStreamDeltas.delete(conversationId);
     dropTpsTracker(conversationId);
     set((s) => {
       const prev = s.streamingByConversation[conversationId];
       if (!prev || !prev.isStreaming) return {};
+      const stopped = reduceStreamEvent(viewToTurnState(prev), { type: "cancel" });
       return {
         agentStatus: null,
         streamingByConversation: {
           ...s.streamingByConversation,
-          [conversationId]: { ...prev, isStreaming: false },
+          [conversationId]: toStreamingState(stopped),
         },
       };
     });
@@ -1710,8 +1759,65 @@ let streamUnsub: (() => void) | null = null;
 const pendingStreamDeltas = new Map<string, { text: string; thinking: string }>();
 let cancelChatFrame: (() => void) | null = null;
 
+/**
+ * Finished turns whose `done` event landed before `sendChatMessage` resolved
+ * (INV-F1). Keyed `${conversationId}:${messageId}` so deleting a conversation
+ * can drop its leftovers without touching live ones.
+ */
+const streamedFinals = new Map<string, { text: string; thinking: string; toolCalls: ToolCallRecord[] }>();
+
+/** StreamingState for a fresh, still-streaming turn. */
 function emptyStreamingState(): StreamingState {
-  return { text: "", thinking: "", toolCalls: [], isStreaming: true, error: null };
+  return toStreamingState(createStreamTurn(null));
+}
+
+/** Project the pure reducer's turn state into the render-facing store shape. */
+function toStreamingState(turn: StreamTurnState): StreamingState {
+  return { ...turnToViewState(turn), phase: turn.phase };
+}
+
+/** Read the current turn for a conversation as reducer state. */
+function getStreamTurn(conversationId: string): StreamTurnState | null {
+  const view = useKotobaStore.getState().streamingByConversation[conversationId];
+  if (!view) return null;
+  return viewToTurnState(view, view.phase ?? inferStreamPhase(view));
+}
+
+/** Write a reduced turn back into the store (single source of truth). */
+function commitStreamTurn(conversationId: string, turn: StreamTurnState): void {
+  useKotobaStore.setState({
+    streamingByConversation: {
+      ...useKotobaStore.getState().streamingByConversation,
+      [conversationId]: toStreamingState(turn),
+    },
+  });
+}
+
+/**
+ * Merge a streamed final into a message row. Streamed text always wins over
+ * the backend's empty placeholder, and never clobbers an existing body when
+ * the stream produced nothing.
+ */
+function mergeStreamedFinal(
+  message: Message,
+  final: { text: string; thinking: string; toolCalls: ToolCallRecord[] },
+): Message {
+  return {
+    ...message,
+    content: final.text || message.content,
+    thinking: final.thinking || message.thinking,
+    tool_calls_json:
+      final.toolCalls.length > 0 ? JSON.stringify(final.toolCalls) : message.tool_calls_json,
+  };
+}
+
+/** Apply (and consume) a parked streamed final for a resolved placeholder row. */
+function takeStreamedFinal(conversationId: string, message: Message): Message {
+  const key = `${conversationId}:${message.id}`;
+  const final = streamedFinals.get(key);
+  if (!final) return message;
+  streamedFinals.delete(key);
+  return mergeStreamedFinal(message, final);
 }
 
 function scheduleFrame(callback: () => void): () => void {
@@ -1742,12 +1848,14 @@ function flushPendingStreamDeltas(): void {
     for (const [convId, buf] of pending) {
       if (!buf.text && !buf.thinking) continue;
       const prev = nextByConversation[convId] ?? emptyStreamingState();
-      nextByConversation[convId] = {
-        ...prev,
-        text: prev.text + buf.text,
-        thinking: prev.thinking + buf.thinking,
-        isStreaming: true,
-      };
+      let turn = viewToTurnState(prev, prev.phase ?? inferStreamPhase(prev));
+      // Terminal phases are absorbing: a frame that arrives after `done` /
+      // Stop / an error is dropped here instead of resurrecting the spinner.
+      if (buf.text) turn = reduceStreamEvent(turn, { type: "text_delta", delta: buf.text });
+      if (buf.thinking) {
+        turn = reduceStreamEvent(turn, { type: "thinking_delta", delta: buf.thinking });
+      }
+      nextByConversation[convId] = toStreamingState(turn);
     }
     return { streamingByConversation: nextByConversation };
   });
@@ -1866,9 +1974,11 @@ function ensureStreamListener(): void {
     // Ordering barrier: pending text/thinking must hit the store before
     // tool lifecycle / completion events are applied.
     flushPendingStreamDeltas();
-    const { streamingByConversation } = useKotobaStore.getState();
-    const prev: StreamingState = streamingByConversation[convId] ?? emptyStreamingState();
-    let next: StreamingState = prev;
+    // Every non-delta transition goes through the pure reducer, which owns the
+    // turn lifecycle: terminal phases (`done` / `stopped` / `error`) absorb
+    // late events, and a backend `cancelled` error becomes the neutral
+    // `stopped` phase instead of a red banner over the user's own Stop press.
+    const turn = getStreamTurn(convId) ?? createStreamTurn(event.message_id);
     switch (event.type) {
       case "tool_call_start": {
         const mapped = resolveToolActivity(event.name);
@@ -1876,65 +1986,96 @@ function ensureStreamListener(): void {
           agentActivity: { active: true, label: mapped.label, targetKind: mapped.kind },
           browserAiStatus: mapped.kind === "browser" ? mapped.label : useKotobaStore.getState().browserAiStatus,
         });
-        next = {
-          ...prev,
-          toolCalls: [
-            ...prev.toolCalls,
-            { tool_call_id: event.tool_call_id, name: event.name, args_json: event.args_json, result_summary: null },
-          ],
-        };
-        break;
+        commitStreamTurn(
+          convId,
+          reduceStreamEvent(turn, {
+            type: "tool_call_start",
+            toolCallId: event.tool_call_id,
+            name: event.name,
+            argsJson: event.args_json,
+            messageId: event.message_id,
+          }),
+        );
+        return;
       }
       case "tool_call_end":
-        next = {
-          ...prev,
-          toolCalls: prev.toolCalls.map((t) =>
-            t.tool_call_id === event.tool_call_id ? { ...t, result_summary: event.result_summary } : t,
-          ),
-        };
-        break;
-      case "done": {
-        next = { ...prev, isStreaming: false };
-        const finalTps = finalizeTps(convId, event.tps);
-        dropTpsTracker(convId);
-        const msgs = useKotobaStore.getState().messagesByConversation[convId] ?? [];
-        const updatedMsgs = msgs.map((m) =>
-          m.id === event.message_id
-            ? {
-                ...m,
-                content: prev.text || m.content,
-                thinking: prev.thinking || m.thinking,
-                tool_calls_json:
-                  prev.toolCalls.length > 0 ? JSON.stringify(prev.toolCalls) : m.tool_calls_json,
-              }
-            : m,
+        commitStreamTurn(
+          convId,
+          reduceStreamEvent(turn, {
+            type: "tool_call_end",
+            toolCallId: event.tool_call_id,
+            resultSummary: event.result_summary,
+            messageId: event.message_id,
+          }),
         );
+        return;
+      case "done": {
+        const finished = reduceStreamEvent(turn, {
+          type: "done",
+          tps: event.tps,
+          messageId: event.message_id,
+        });
+        const finalTps = finalizeTps(convId, event.tps ?? finished.tps);
+        dropTpsTracker(convId);
+        const state = useKotobaStore.getState();
+        const msgs = state.messagesByConversation[convId] ?? [];
+        const hasRow = msgs.some((m) => m.id === event.message_id);
+        const streamed = {
+          text: finished.text,
+          thinking: finished.thinking,
+          toolCalls: finished.toolCalls,
+        };
+        const hasStreamed =
+          Boolean(streamed.text || streamed.thinking) || streamed.toolCalls.length > 0;
+        // INV-F1: when `done` beats `sendChatMessage`, the placeholder row does
+        // not exist yet. Park the streamed text so `sendMessage` can merge it
+        // into the row the moment the invoke resolves — never lose it.
+        if (!hasRow && hasStreamed) {
+          streamedFinals.set(`${convId}:${event.message_id}`, streamed);
+        }
+        const updatedMsgs = hasRow
+          ? msgs.map((m) =>
+              m.id === event.message_id ? mergeStreamedFinal(m, streamed) : m,
+            )
+          : msgs;
         useKotobaStore.setState({
           agentActivity: { active: false, label: "", targetKind: null },
           browserAiStatus: null,
           liveTps: null,
           lastTps: finalTps,
-          messagesByConversation: {
-            ...useKotobaStore.getState().messagesByConversation,
-            [convId]: updatedMsgs,
+          ...(hasRow
+            ? {
+                messagesByConversation: {
+                  ...state.messagesByConversation,
+                  [convId]: updatedMsgs,
+                },
+              }
+            : {}),
+          streamingByConversation: {
+            ...useKotobaStore.getState().streamingByConversation,
+            [convId]: toStreamingState(finished),
           },
-          streamingByConversation: { ...useKotobaStore.getState().streamingByConversation, [convId]: next },
         });
         return;
       }
-      case "error":
+      case "error": {
         dropTpsTracker(convId);
         useKotobaStore.setState({
           agentActivity: { active: false, label: "", targetKind: null },
           browserAiStatus: null,
           liveTps: null,
         });
-        next = { ...prev, isStreaming: false, error: friendlyChatError(event.error) };
-        break;
+        const raw = friendlyChatError(event.error);
+        commitStreamTurn(
+          convId,
+          // A stop request is not a failure: the reducer maps it to `stopped`.
+          isCancellationError(event.error)
+            ? reduceStreamEvent(turn, { type: "cancel" })
+            : reduceStreamEvent(turn, { type: "error", error: raw, messageId: event.message_id }),
+        );
+        return;
+      }
     }
-    useKotobaStore.setState({
-      streamingByConversation: { ...useKotobaStore.getState().streamingByConversation, [convId]: next },
-    });
   }).then((unsub) => {
     streamUnsub = unsub;
   });

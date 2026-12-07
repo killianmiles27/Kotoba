@@ -23,6 +23,20 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
 
+// Hardened pinning/credential subsystems. All pre-existing public items in
+// this module remain unchanged; these are additive modules and re-exports.
+pub mod broker;
+pub mod creds;
+
+pub use broker::{
+    binary_sha256, canonical_json, tools_list_schema_sha256, tools_schema_sha256,
+    DeploymentProfile, DriftKind, McpBroker, McpBrokerError, McpDeploymentProfile,
+    NetworkPolicy, PinnedServerRecord,
+};
+pub use creds::{
+    CredentialBroker, CredentialError, ScopedToken, ServerCredentialPolicy,
+};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpHealth {
     pub available: bool,

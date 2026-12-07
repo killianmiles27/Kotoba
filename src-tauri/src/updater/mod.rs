@@ -94,6 +94,17 @@ fn select_asset<'a>(assets: &'a [Asset], os: &str) -> Option<&'a Asset> {
     })
 }
 
+/// Uniform, explicit error for an updater request rejected by the transport
+/// egress policy. The message makes it clear that nothing hit the network.
+fn update_egress_error(
+    stage: &str,
+    error: crate::providers::airgap::AirGapError,
+) -> String {
+    format!(
+        "{stage} blocked by air-gap deployment policy: {error}. No network request was sent (fail-closed)."
+    )
+}
+
 fn valid_download_url(raw: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(raw) else {
         return false;
@@ -121,15 +132,18 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
     {
         return Err("Invalid update repository".into());
     }
+    // Gate the manifest endpoint before the client sends any bytes. In
+    // `defense_airgap` this fails with an explicit air-gap error.
+    let manifest_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    crate::providers::airgap::check_egress_allowed(&manifest_url)
+        .map_err(|error| update_egress_error("Update manifest check", error))?;
     let client = reqwest::Client::builder()
         .user_agent("Kotoba-Updater/1.0")
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
     let release: Release = client
-        .get(format!(
-            "https://api.github.com/repos/{repo}/releases/latest"
-        ))
+        .get(manifest_url)
         .send()
         .await
         .map_err(|e| e.to_string())?
@@ -169,6 +183,10 @@ pub async fn download_and_launch_update(
     asset_name: &str,
 ) -> Result<String, String> {
     use tauri::Emitter;
+    // The release asset is remote egress too: check it before opening a
+    // client, emitting progress or writing a file.
+    crate::providers::airgap::check_egress_allowed(download_url)
+        .map_err(|error| update_egress_error("Update release download", error))?;
     if !valid_download_url(download_url) {
         return Err("Invalid update download URL".into());
     }
@@ -210,9 +228,13 @@ pub async fn download_and_launch_update(
                         && attempt.url().username().is_empty()
                         && attempt.url().password().is_none()))
             {
-                attempt.error("Unsafe update redirect")
-            } else {
-                attempt.follow()
+                return attempt.error("Unsafe update redirect");
+            }
+            match crate::providers::airgap::check_egress_allowed(attempt.url().as_str()) {
+                Ok(()) => attempt.follow(),
+                Err(error) => attempt.error(format!(
+                    "Update release download blocked by air-gap deployment policy: {error}"
+                )),
             }
         }))
         .build()

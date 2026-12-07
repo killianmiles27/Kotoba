@@ -4,14 +4,24 @@ import { useKotobaStore } from "../../lib/store";
 import type { Effort, Model } from "../../lib/types";
 import styles from "./ModelPickerPanel.module.css";
 
+/**
+ * Reasoning effort, kept to four clear levels. The backend still accepts
+ * `xhigh` / `max`; those are folded into `High` here (see `normalizeEffort`)
+ * so the bar never overflows a narrow split pane and never shows a level the
+ * user cannot get back to.
+ */
 const EFFORTS: { id: Effort; label: string }[] = [
   { id: "auto", label: "Auto" },
   { id: "low", label: "Low" },
   { id: "medium", label: "Med" },
   { id: "high", label: "High" },
-  { id: "xhigh", label: "XHigh" },
-  { id: "max", label: "Max" },
 ];
+
+/** Map any stored effort (including legacy `xhigh` / `max`) to one of the four. */
+function normalizeEffort(effort: Effort): Effort {
+  if (effort === "xhigh" || effort === "max") return "high";
+  return EFFORTS.some((e) => e.id === effort) ? effort : "auto";
+}
 
 /** 500000 → "500K", 1000000 → "1M", 128000 → "128K". */
 function formatContextWindow(value: number | null | undefined): string | null {
@@ -202,13 +212,13 @@ export const ModelPickerPanel: React.FC<ModelPickerPanelProps> = ({
             width: panelWidth ?? undefined,
           }}
         >
-          {/* Effort tabs: 28px text controls with 2px underline on active */}
+          {/* Effort tabs: 4 levels, 28px text controls, 2px underline on active */}
           <div
-            className="flex shrink-0 items-center justify-between gap-[8px] pl-[12px] pr-[8px] py-[7px]"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-x-[8px] gap-y-[2px] py-[7px] pl-[12px] pr-[8px]"
             style={{ borderBottom: "1px solid var(--border)" }}
           >
             <span
-              className="font-mono-code text-[10.5px] leading-[16px] font-medium uppercase tracking-[0.09em]"
+              className="font-mono-code shrink-0 text-[10.5px] leading-[16px] font-medium uppercase tracking-[0.09em]"
               style={{ color: "var(--muted)" }}
             >
               Effort
@@ -216,17 +226,21 @@ export const ModelPickerPanel: React.FC<ModelPickerPanelProps> = ({
             <div
               role="group"
               aria-label="Reasoning effort"
-              className="flex items-center gap-[2px]"
+              className="flex min-w-0 items-center gap-[1px]"
             >
               {EFFORTS.map((e) => {
-                const active = selectedEffort === e.id;
+                const active = normalizeEffort(selectedEffort) === e.id;
                 return (
                   <button
                     key={e.id}
                     type="button"
-                    onClick={() => setSelectedEffort(e.id)}
+                    onClick={() => {
+                      // Clicking the level already shown is a no-op, so a
+                      // legacy xhigh/max is never silently downgraded.
+                      if (normalizeEffort(selectedEffort) !== e.id) setSelectedEffort(e.id);
+                    }}
                     aria-pressed={active}
-                    className={`kt-transition relative flex h-[28px] items-center rounded-[4px] px-[8px] text-[12px] leading-[16px] font-medium ${
+                    className={`kt-transition relative flex h-[28px] shrink-0 items-center rounded-[4px] px-[7px] text-[12px] leading-[16px] font-medium ${
                       active
                         ? "text-[var(--ink)]"
                         : "text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"

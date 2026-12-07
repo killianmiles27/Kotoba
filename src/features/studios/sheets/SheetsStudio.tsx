@@ -195,7 +195,7 @@ interface SheetsStudioProps {
   onClose: () => void;
 }
 
-type SaveState = "idle" | "saving" | "saved";
+type SaveState = "idle" | "saving" | "saved" | "error";
 type ExportFormat = "xlsx" | "csv";
 type CellKey = { r: number; c: number };
 
@@ -264,9 +264,9 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSheetsRef = useRef<{ artifactId: string; sheets: SheetTab[] } | null>(null);
-  // The debounced writer's in-flight promise, so a manual flush never lets an
-  // older payload land after the newer one.
-  const inFlightSaveRef = useRef<Promise<void> | null>(null);
+  // Serializes every write (debounced autosave, manual flush, unmount flush)
+  // so an older payload can never land after a newer one.
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
   const syncedJsonRef = useRef<string>(artifact.content_json);
   const activeArtifactRef = useRef<string>(artifact.id);
   const selectedRef = useRef<CellKey>({ r: 0, c: 0 });
@@ -440,6 +440,18 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
     [showToast],
   );
 
+  /** Append one write to the chain; the chain keeps accepting writes after a failure. */
+  const enqueueSave = useCallback(
+    (artifactId: string, contentJson: string): Promise<void> => {
+      const next: Promise<void> = saveChainRef.current.then(async () => {
+        await saveArtifact(artifactId, { content_json: contentJson, save_version: false });
+      });
+      saveChainRef.current = next.catch(() => undefined);
+      return next;
+    },
+    [saveArtifact],
+  );
+
   const flushSave = useCallback(() => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
@@ -449,25 +461,31 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
     if (!pending) return;
     pendingSheetsRef.current = null;
     const contentJson = JSON.stringify({ sheets: pending.sheets });
+    const previousSynced = syncedJsonRef.current;
     syncedJsonRef.current = contentJson;
     setSaveState("saving");
-    const run = saveArtifact(pending.artifactId, { content_json: contentJson, save_version: false })
+    void enqueueSave(pending.artifactId, contentJson)
       .then(() => {
         if (activeArtifactRef.current === pending.artifactId) setSaveState("saved");
       })
-      .catch(() => {
-        if (activeArtifactRef.current === pending.artifactId) setSaveState("idle");
+      .catch((e: unknown) => {
+        if (activeArtifactRef.current !== pending.artifactId) return;
+        // The backend still holds the old workbook: keep the echo guard in sync
+        // so a later store update cannot reload over the unsaved edits.
+        syncedJsonRef.current = previousSynced;
+        setSaveState("error");
+        showToast({
+          kind: "error",
+          msg: `Could not save your latest edits: ${e instanceof Error ? e.message : String(e)}`,
+        });
       });
-    inFlightSaveRef.current = run;
-    void run.finally(() => {
-      if (inFlightSaveRef.current === run) inFlightSaveRef.current = null;
-    });
-  }, [saveArtifact]);
+  }, [enqueueSave, showToast]);
 
   const scheduleSave = useCallback(
     (nextSheets: SheetTab[]) => {
       pendingSheetsRef.current = { artifactId: artifact.id, sheets: nextSheets };
-      setSaveState("saving");
+      // Nothing is in flight yet — the debounce window is not "saving".
+      setSaveState("idle");
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       saveTimerRef.current = setTimeout(() => {
         saveTimerRef.current = null;
@@ -484,13 +502,10 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
       const pending = pendingSheetsRef.current;
       if (pending) {
         pendingSheetsRef.current = null;
-        void saveArtifact(pending.artifactId, {
-          content_json: JSON.stringify({ sheets: pending.sheets }),
-          save_version: false,
-        });
+        void enqueueSave(pending.artifactId, JSON.stringify({ sheets: pending.sheets })).catch(() => {});
       }
     },
-    [saveArtifact],
+    [enqueueSave],
   );
 
   const selectCell = useCallback((r: number, c: number) => {
@@ -514,10 +529,7 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
     const stale = pendingSheetsRef.current;
     pendingSheetsRef.current = null;
     if (stale && stale.artifactId !== artifact.id) {
-      void saveArtifact(stale.artifactId, {
-        content_json: JSON.stringify({ sheets: stale.sheets }),
-        save_version: false,
-      });
+      void enqueueSave(stale.artifactId, JSON.stringify({ sheets: stale.sheets })).catch(() => {});
     }
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
@@ -535,7 +547,7 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
     setSaveState("idle");
     setExportOpen(false);
     setRenaming(null);
-  }, [artifact.content_json, artifact.id, saveArtifact, selectCell]);
+  }, [artifact.content_json, artifact.id, enqueueSave, selectCell]);
 
   useEffect(() => {
     if (!exportOpen) return;
@@ -935,33 +947,32 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
-      // Let any debounce-launched write finish first so this newer payload is
-      // the one that survives in the DB.
-      if (inFlightSaveRef.current) {
-        try {
-          await inFlightSaveRef.current;
-        } catch {
-          // A failed earlier write is harmless: this call rewrites the row.
-        }
-      }
       const pending = pendingSheetsRef.current;
       pendingSheetsRef.current = null;
       const latest = pending && pending.artifactId === artifact.id ? pending.sheets : nextSheets;
       const contentJson = JSON.stringify({ sheets: latest });
       // Unconditional: the export below re-reads the persisted row, so even an
       // identical payload must be flushed to be certain the DB matches.
+      const previousSynced = syncedJsonRef.current;
       syncedJsonRef.current = contentJson;
       setSaveState("saving");
+      // Queued behind every write already in flight, so this newer payload is
+      // the one that survives in the DB.
       try {
-        await saveArtifact(artifact.id, { content_json: contentJson, save_version: false });
+        await enqueueSave(artifact.id, contentJson);
         setSaveState("saved");
         return true;
-      } catch {
-        setSaveState("idle");
+      } catch (e) {
+        syncedJsonRef.current = previousSynced;
+        setSaveState("error");
+        showToast({
+          kind: "error",
+          msg: `Could not save your latest edits: ${e instanceof Error ? e.message : String(e)}`,
+        });
         return false;
       }
     },
-    [artifact.id, saveArtifact],
+    [artifact.id, enqueueSave, showToast],
   );
 
   const handleExport = async (format: ExportFormat) => {
@@ -1098,7 +1109,14 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
           {saveState !== "idle" && (
             <span
               className="font-mono-code flex shrink-0 items-center gap-[5px] text-[10px] leading-[14px] tracking-[0.08em] whitespace-nowrap"
-              style={{ color: saveState === "saved" ? "var(--presence-mint)" : "var(--muted)" }}
+              style={{
+                color:
+                  saveState === "saved"
+                    ? "var(--presence-mint)"
+                    : saveState === "error"
+                      ? "var(--danger)"
+                      : "var(--muted)",
+              }}
               aria-live="polite"
             >
               <span
@@ -1106,10 +1124,14 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
                 className="h-[5px] w-[5px] shrink-0 rounded-full"
                 style={{
                   backgroundColor:
-                    saveState === "saved" ? "var(--presence-mint)" : "var(--presence)",
+                    saveState === "saved"
+                      ? "var(--presence-mint)"
+                      : saveState === "error"
+                        ? "var(--danger)"
+                        : "var(--presence)",
                 }}
               />
-              {saveState === "saved" ? "saved" : "saving"}
+              {saveState === "saved" ? "saved" : saveState === "error" ? "save failed" : "saving"}
             </span>
           )}
         </div>
@@ -1610,7 +1632,6 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
             (agentActivity.targetKind === "sheet" || agentActivity.targetKind === null)
           }
           label={agentActivity.label || "Updating spreadsheet…"}
-          variant="pointer"
         />
         <table
           ref={gridRef}

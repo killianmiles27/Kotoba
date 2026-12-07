@@ -5,6 +5,7 @@
 //! `chat://stream` Tauri event) into a channel while respecting
 //! a [`tokio_util::sync::CancellationToken`].
 
+pub mod airgap;
 pub mod anthropic;
 pub mod chatgpt_oauth;
 pub mod mistral_vibe;
@@ -324,6 +325,51 @@ impl ProviderError {
 }
 
 // ---------------------------------------------------------------------------
+// Transport-level egress guard helpers
+// ---------------------------------------------------------------------------
+
+/// Check an outbound URL against the active [`airgap::AirGapGuard`] profile.
+/// Web tools, the updater and model providers should call this before any
+/// socket/DNS operation.
+pub fn check_egress_allowed(url: &str) -> Result<(), ProviderError> {
+    airgap::AirGapGuard::check_egress_allowed(url)
+        .map_err(|e| ProviderError::Config(format!("air-gap guard: {e}")))
+}
+
+/// Build an HTTP client only when `url` passes the active air-gap policy.
+pub fn guarded_http_client(url: &str) -> Result<reqwest::Client, ProviderError> {
+    airgap::guarded_http_client(url)
+        .map_err(|e| ProviderError::Config(format!("air-gap guard: {e}")))
+}
+
+/// Effective endpoint stored on a provider row, falling back to the kind's
+/// default URL. `None` means the adapter uses a local/config-file endpoint.
+fn provider_egress_url(provider: &Provider) -> Option<String> {
+    if let Some(url) = provider.base_url.as_deref().filter(|u| !u.trim().is_empty()) {
+        return Some(url.to_string());
+    }
+    Kind::parse(&provider.kind)
+        .and_then(|kind| kind.default_base_url().map(str::to_string))
+}
+
+/// Provider kinds that always need an external endpoint even when no
+/// `base_url` is stored on the row (e.g. the ChatGPT OAuth token exchange).
+fn kind_requires_remote_endpoint(kind: &str) -> bool {
+    matches!(
+        kind,
+        KIND_OPENROUTER
+            | KIND_ANTHROPIC
+            | KIND_CHATGPT_OAUTH
+            | KIND_OPENCODE_GO
+            | KIND_MISTRAL
+            | KIND_MISTRAL_VIBE
+            | KIND_COMMAND_CODE
+            | KIND_CUSTOM_OPENAI
+            | KIND_MUSE_CODE
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Trait
 // ---------------------------------------------------------------------------
 
@@ -351,6 +397,19 @@ pub fn build_provider(
     provider: &Provider,
     secret: Option<String>,
 ) -> Result<Box<dyn LlmProvider>, ProviderError> {
+    // Fail before constructing (or later using) a cloud adapter when the
+    // active deployment profile forbids its endpoint.
+    let endpoint = provider_egress_url(provider);
+    if let Some(url) = endpoint.as_deref() {
+        check_egress_allowed(url)?;
+    } else if airgap::AirGapGuard::profile().is_airgapped()
+        && kind_requires_remote_endpoint(&provider.kind)
+    {
+        return Err(ProviderError::Config(format!(
+            "air-gap guard: provider kind '{}' requires a non-loopback endpoint",
+            provider.kind
+        )));
+    }
     match provider.kind.as_str() {
         KIND_OPENROUTER => Ok(Box::new(openai_compat::OpenAiCompatProvider::openrouter(
             provider, secret,
@@ -433,6 +492,59 @@ pub fn mark_recommended(model_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_factory_respects_air_gap_profile() {
+        let _guard = airgap::test_state_guard();
+        airgap::AirGapGuard::reset();
+        airgap::AirGapGuard::set_profile(airgap::DeploymentProfile::DefenseAirgap);
+
+        let cloud = Provider {
+            id: "cloud".to_string(),
+            name: "Cloud".to_string(),
+            kind: KIND_OPENROUTER.to_string(),
+            base_url: Some("https://openrouter.ai/api/v1".to_string()),
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let error = match build_provider(&cloud, None) {
+            Ok(_) => panic!("cloud provider must be blocked in defense_airgap"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("air-gap guard"), "{error}");
+
+        let local = Provider {
+            id: "local".to_string(),
+            name: "Local".to_string(),
+            kind: KIND_OLLAMA.to_string(),
+            base_url: Some("http://127.0.0.1:11434".to_string()),
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert!(build_provider(&local, None).is_ok());
+
+        let oauth = Provider {
+            kind: KIND_CHATGPT_OAUTH.to_string(),
+            ..cloud
+        };
+        assert!(build_provider(&oauth, None).is_err());
+        airgap::AirGapGuard::reset();
+    }
+
+    #[test]
+    fn guarded_http_client_helper_checks_allowlist() {
+        let _guard = airgap::test_state_guard();
+        airgap::AirGapGuard::configure(
+            airgap::DeploymentProfile::Enterprise,
+            ["gateway.example.com"],
+        );
+        assert!(guarded_http_client("https://gateway.example.com/v1").is_ok());
+        assert!(guarded_http_client("https://api.openai.com/v1").is_err());
+        assert!(check_egress_allowed("https://api.openai.com/v1").is_err());
+        airgap::AirGapGuard::reset();
+    }
 
     #[test]
     fn recommended_heuristic_flags_flagships() {

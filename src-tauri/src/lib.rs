@@ -5,17 +5,22 @@
 //! detection, and the Tauri builder. The binary in `main.rs` is a thin
 //! wrapper over [`run`].
 
+pub mod audit;
 pub mod browser;
 pub mod commands;
+pub mod evidence;
+pub mod kernel;
 pub mod knowledge;
 pub mod local_ai;
 pub mod mcp;
 pub mod office;
+pub mod policy;
 pub mod providers;
 pub mod qa;
 pub mod scheduler;
 pub mod secrets;
 pub mod sandbox;
+pub mod skills;
 pub mod storage;
 pub mod updater;
 pub mod web;
@@ -23,21 +28,154 @@ pub mod workspace_fs;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use providers::airgap::{AirGapGuard, DeploymentProfile as AirGapProfile};
 use secrets::SecretStore;
 use storage::Database;
 use tauri::Manager;
 
+/// One in-flight streaming turn registered in [`ActiveStreams`].
+#[derive(Debug, Clone)]
+pub struct ActiveStream {
+    /// Signalled by `cancel_chat_stream`.
+    pub token: tokio_util::sync::CancellationToken,
+    /// Monotonic per-process registration id. A guard only removes the entry
+    /// it created, so a late `Drop` (panic unwind, aborted task, deferred
+    /// cleanup) can never evict a newer turn registered for the same
+    /// conversation.
+    pub generation: u64,
+}
+
 /// Tracks in-flight streaming tasks so `cancel_chat_stream` can signal
 /// their `CancellationToken`.
-pub type ActiveStreams = Arc<Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>;
+pub type ActiveStreams = Arc<Mutex<HashMap<String, ActiveStream>>>;
+
+static NEXT_STREAM_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// RAII registration for one entry in [`AppState::streams`].
+///
+/// Register with [`ActiveStreamGuard::try_register`] and hold the guard for the
+/// whole turn: a normal return, an early `?` error, a panic unwind or an
+/// aborted `tokio` task all run `Drop`, which removes the entry. Without this a
+/// single failed turn (or a headless setup error before the loop starts) left a
+/// permanent "busy" entry and every later message on that conversation was
+/// rejected with "already has an active response".
+pub struct ActiveStreamGuard {
+    streams: ActiveStreams,
+    conversation_id: String,
+    generation: u64,
+    token: tokio_util::sync::CancellationToken,
+}
+
+impl ActiveStreamGuard {
+    /// Claim the conversation, or fail with the user-facing busy message when
+    /// another turn already owns it.
+    pub fn try_register(streams: ActiveStreams, conversation_id: &str) -> Result<Self, String> {
+        let (token, generation) = {
+            let mut active = streams.lock().unwrap_or_else(|e| e.into_inner());
+            if active.contains_key(conversation_id) {
+                return Err("This conversation already has an active response".to_string());
+            }
+            let token = tokio_util::sync::CancellationToken::new();
+            let generation = NEXT_STREAM_GENERATION.fetch_add(1, Ordering::Relaxed);
+            active.insert(
+                conversation_id.to_string(),
+                ActiveStream { token: token.clone(), generation },
+            );
+            (token, generation)
+        };
+        Ok(Self {
+            streams,
+            conversation_id: conversation_id.to_string(),
+            generation,
+            token,
+        })
+    }
+
+    /// Cancellation token for this turn (clone it into the agent loop).
+    pub fn token(&self) -> &tokio_util::sync::CancellationToken {
+        &self.token
+    }
+
+    pub fn token_cloned(&self) -> tokio_util::sync::CancellationToken {
+        self.token.clone()
+    }
+
+    pub fn conversation_id(&self) -> &str {
+        &self.conversation_id
+    }
+
+    /// Release the entry before the scope ends (the `Drop` becomes a no-op).
+    pub fn release(&mut self) {
+        self.remove_entry();
+    }
+
+    fn remove_entry(&self) {
+        let mut active = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        if active
+            .get(&self.conversation_id)
+            .is_some_and(|entry| entry.generation == self.generation)
+        {
+            active.remove(&self.conversation_id);
+        }
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        // Poison-safe: a panic elsewhere must not turn this cleanup into a
+        // second panic during unwind (that would abort the process).
+        self.remove_entry();
+    }
+}
 
 /// Pending tool-call approvals: `request_id -> oneshot::Sender<bool>`.
 /// The agent loop inserts a sender before emitting
 /// `agent://approval_needed`; `respond_tool_approval` resolves it.
 pub type PendingApprovals =
     Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>;
+
+/// RAII registration for one entry in [`AppState::pending_approvals`].
+///
+/// `check_tool_approval` awaits the user's answer while the sender is stored in
+/// the shared map. If that await is dropped (turn cancelled, `JoinSet` aborted,
+/// task panicked) the previous code leaked the sender forever: the map grew and
+/// `respond_tool_approval` could resolve an approval nobody was waiting for.
+/// Dropping this guard removes the entry on every exit path.
+pub struct PendingApprovalGuard {
+    pending: PendingApprovals,
+    request_id: String,
+}
+
+impl PendingApprovalGuard {
+    pub fn register(
+        pending: PendingApprovals,
+        request_id: impl Into<String>,
+        sender: tokio::sync::oneshot::Sender<bool>,
+    ) -> Self {
+        let request_id = request_id.into();
+        pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id.clone(), sender);
+        Self { pending, request_id }
+    }
+
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+}
+
+impl Drop for PendingApprovalGuard {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.request_id);
+    }
+}
 
 /// Pending live-browser human-help requests:
 /// `help_id -> oneshot::Sender<(resumed, note)>`. The agent loop inserts a
@@ -54,20 +192,35 @@ pub struct AppState {
     pub pending_approvals: PendingApprovals,
     pub pending_human_help: PendingHumanHelp,
     pub local_ai: Arc<local_ai::LocalAiManager>,
+    /// Work-harness policy / audit / evidence / kernel state.
+    pub harness: Arc<commands::harness::HarnessState>,
 }
 
 impl AppState {
-    pub fn register_stream(&self, conversation_id: &str, cancel: tokio_util::sync::CancellationToken) {
-        self.streams.lock().expect("streams mutex poisoned").insert(conversation_id.to_string(), cancel);
+    /// Claim a conversation for a streaming turn. The returned guard removes
+    /// the entry on drop (see [`ActiveStreamGuard`]).
+    pub fn register_stream(
+        &self,
+        conversation_id: &str,
+    ) -> Result<ActiveStreamGuard, String> {
+        ActiveStreamGuard::try_register(self.streams.clone(), conversation_id)
     }
 
     pub fn unregister_stream(&self, conversation_id: &str) {
-        self.streams.lock().expect("streams mutex poisoned").remove(conversation_id);
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(conversation_id);
     }
 
     pub fn cancel_stream(&self, conversation_id: &str) {
-        if let Some(token) = self.streams.lock().expect("streams mutex poisoned").get(conversation_id) {
-            token.cancel();
+        if let Some(entry) = self
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(conversation_id)
+        {
+            entry.token.cancel();
         }
     }
 
@@ -115,6 +268,49 @@ fn qa_mode_enabled() -> bool {
     std::env::var("APP_QA_MODE").map(|v| v == "1").unwrap_or(false)
 }
 
+/// Map the transport-level profile onto the harness/policy profile.
+///
+/// The two enums intentionally live in different modules (`providers::airgap`
+/// stays free of policy imports so it can be unit-tested on its own), so this
+/// is the one place that bridges them at boot.
+fn policy_profile_for(profile: AirGapProfile) -> crate::policy::DeploymentProfile {
+    match profile {
+        AirGapProfile::Standard => crate::policy::DeploymentProfile::Standard,
+        AirGapProfile::Enterprise => crate::policy::DeploymentProfile::Enterprise,
+        AirGapProfile::HealthcareHipaa => crate::policy::DeploymentProfile::HealthcareHipaa,
+        AirGapProfile::DefenseAirgap => crate::policy::DeploymentProfile::DefenseAirgap,
+    }
+}
+
+/// Seed the process-wide egress guard from the deployment environment or the
+/// profile persisted in SQLite, then keep SQLite in sync from then on.
+///
+/// Single source of truth: `AirGapGuard` is the only reader used by providers,
+/// web tools, the browser, updater and Local AI, and the observer installed
+/// here persists every later change (`set_deployment_profile`) into the
+/// `settings` table, so a restart can never silently widen egress.
+fn init_deployment_profile(db: &Database, harness: &commands::harness::HarnessState) -> AirGapProfile {
+    let persisted = db.load_deployment_profile();
+    let profile = AirGapProfile::resolve_boot_profile(persisted);
+    AirGapGuard::configure(profile, db.load_deployment_allowlist());
+    let observer_db = db.clone();
+    AirGapGuard::set_profile_observer(Arc::new(move |profile| {
+        if let Err(error) = observer_db.persist_deployment_profile(profile) {
+            tracing::warn!(%error, profile = %profile, "could not persist deployment profile");
+        }
+    }));
+    // The harness policy engine and MCP broker start in lockstep with the
+    // transport guard instead of silently defaulting to `standard`.
+    let policy_profile = policy_profile_for(profile);
+    *harness
+        .deployment_profile
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = policy_profile;
+    *harness.policy.write().unwrap_or_else(|e| e.into_inner()) =
+        crate::policy::PolicyEngine::new(policy_profile);
+    profile
+}
+
 fn qa_port() -> u16 {
     std::env::var("APP_QA_PORT")
         .ok()
@@ -141,6 +337,16 @@ pub fn run() {
     let local_ai_mgr = Arc::new(local_ai::LocalAiManager::new());
     let local_ai_for_exit = Arc::clone(&local_ai_mgr);
 
+    let harness = Arc::new(commands::harness::HarnessState::new(&db).unwrap_or_else(|e| {
+        eprintln!("failed to initialize work harness: {e}");
+        std::process::exit(1);
+    }));
+
+    // Restore the deployment profile before any command can run: providers,
+    // web tools, the browser, the updater and Local AI all consult the guard.
+    let deployment_profile = init_deployment_profile(&db, &harness);
+    tracing::info!(profile = %deployment_profile, "deployment profile active");
+
     let state = AppState {
         db: db.clone(),
         secrets,
@@ -148,6 +354,7 @@ pub fn run() {
         pending_approvals: Arc::new(Mutex::new(HashMap::new())),
         pending_human_help: Arc::new(Mutex::new(HashMap::new())),
         local_ai: local_ai_mgr,
+        harness,
     };
     // M6 scheduler: 60s background ticker (cheap; logs ticks only).
     // Due tasks are materialized, announced via `scheduler://task_due`,
@@ -281,6 +488,32 @@ pub fn run() {
             commands::start_local_ai,
             commands::stop_local_ai,
             commands::uninstall_local_ai,
+            commands::get_harness_overview,
+            commands::get_deployment_profile,
+            commands::set_deployment_profile,
+            commands::evaluate_policy_action,
+            commands::create_bound_approval_request,
+            commands::list_bound_approvals,
+            commands::resolve_bound_approval,
+            commands::scan_dlp_text,
+            commands::get_audit_chain_status,
+            commands::list_audit_events,
+            commands::create_audit_checkpoint,
+            commands::export_audit_siem_bundle,
+            commands::ingest_evidence_source,
+            commands::list_evidence_sources,
+            commands::verify_claims_ledger,
+            commands::list_signed_skills,
+            commands::verify_skill_package,
+            commands::list_pinned_mcp_servers,
+            commands::pin_mcp_server,
+            commands::verify_mcp_server_pin,
+            commands::inspect_office_file_safety,
+            commands::get_kernel_task_state,
+            commands::advance_kernel_stage,
+            commands::get_local_ai_vram_profiles,
+            commands::list_legal_holds,
+            commands::set_legal_hold,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| {

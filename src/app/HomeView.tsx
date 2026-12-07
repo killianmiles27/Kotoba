@@ -33,10 +33,8 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { selectOtherLocalAiChat, useKotobaStore } from "../lib/store";
-import { ThemeBackdrop } from "../theme/ThemeBackdrop";
-import { KotobaLogo } from "../theme/KotobaLogo";
-import { MistralChonkCat, type ChonkCatMood } from "../theme/MistralChonkCat";
-import { RaccoonPet } from "../theme/RaccoonPet";
+import { getDeploymentProfile } from "../lib/harnessIpc";
+import type { DeploymentProfile } from "../lib/harnessTypes";
 import { useActiveTheme } from "../theme/useActiveTheme";
 import { ModelPickerPopover } from "../features/chat/ModelPickerPopover";
 import { ArtifactPreviewCard } from "../features/home/ArtifactPreviewCard";
@@ -53,7 +51,6 @@ const WorkspaceViews = lazy(() =>
 );
 // Heavy siblings of the composer, memoized so a draft keystroke (which only
 // changes composer-local state) never re-renders them.
-const MemoThemeBackdrop = React.memo(ThemeBackdrop);
 const MemoArtifactPreviewCard = React.memo(ArtifactPreviewCard);
 const MemoModelPickerPopover = React.memo(ModelPickerPopover);
 
@@ -75,8 +72,6 @@ const ComposerTpsPill: React.FC = React.memo(() => {
     </span>
   );
 });
-const MemoMistralChonkCat = React.memo(MistralChonkCat);
-const MemoRaccoonPet = React.memo(RaccoonPet);
 import { transcribeAudio } from "../lib/ipc";
 import { getVisibleBounds } from "../lib/domBounds";
 import { startDictation, type DictationHandle, type DictationResult } from "../lib/voice";
@@ -162,6 +157,8 @@ interface HomeViewProps {
   onSelectSection: (section: SidebarSection) => void;
   onOpenProviders: () => void;
   compact?: boolean;
+  /** Deployment profile; resolved from the backend when the shell omits it. */
+  deploymentProfile?: DeploymentProfile;
 }
 
 export const HomeView: React.FC<HomeViewProps> = ({
@@ -169,14 +166,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onSelectSection,
   onOpenProviders,
   compact = false,
+  deploymentProfile,
 }) => {
   const {
     error,
     projects,
     artifacts,
     activeConversationId,
-    asciiMode,
-    agentActivity,
     newConversation,
     loadMessages,
     sendMessage,
@@ -196,7 +192,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
     conversations,
     providers,
     selectedModelId,
-    streamingByConversation,
     setActiveConversation,
   } = useKotobaStore(
     useShallow((s) => ({
@@ -204,8 +199,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
       projects: s.projects,
       artifacts: s.artifacts,
       activeConversationId: s.activeConversationId,
-      asciiMode: s.asciiMode,
-      agentActivity: s.agentActivity,
       newConversation: s.newConversation,
       loadMessages: s.loadMessages,
       sendMessage: s.sendMessage,
@@ -225,9 +218,31 @@ export const HomeView: React.FC<HomeViewProps> = ({
       conversations: s.conversations,
       providers: s.providers,
       selectedModelId: s.selectedModelId,
-      streamingByConversation: s.streamingByConversation,
       setActiveConversation: s.setActiveConversation,
     })),
+  );
+
+  // ---------------------------------------------------------------------
+  // Streaming selectors — deliberately NARROW.
+  //
+  // Streaming text is committed to the store once per animation frame, so a
+  // selector that returns the whole `streamingByConversation` record re-renders
+  // Home (backdrop, folios, menus, model picker…) 60x/second for one chat.
+  // These two selectors only change when the *identity* of what is streaming
+  // changes: the active conversation's turn object (needed for the composer's
+  // Stop/thread state) and the id list of other chats holding Local AI.
+  // ---------------------------------------------------------------------
+  const activeStreaming = useKotobaStore((s) =>
+    s.activeConversationId
+      ? s.streamingByConversation[s.activeConversationId]
+      : undefined,
+  );
+  const otherLocalAiStreamingIds = useKotobaStore(
+    useShallow((s) =>
+      Object.keys(s.streamingByConversation).filter(
+        (id) => id !== s.activeConversationId && s.streamingByConversation[id]?.isStreaming,
+      ),
+    ),
   );
 
   // Built-in Local AI answers one chat at a time. When a *different*
@@ -237,7 +252,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
     () =>
       selectOtherLocalAiChat({
         activeConversationId,
-        streamingByConversation,
+        // Only the ids that are actually streaming: the selector reads nothing
+        // else from this map, so the 60fps text churn never reaches it.
+        streamingByConversation: Object.fromEntries(
+          otherLocalAiStreamingIds.map((id) => [
+            id,
+            { text: "", thinking: "", toolCalls: [], isStreaming: true, error: null },
+          ]),
+        ),
         conversations,
         models,
         providers,
@@ -245,7 +267,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       }),
     [
       activeConversationId,
-      streamingByConversation,
+      otherLocalAiStreamingIds,
       conversations,
       models,
       providers,
@@ -255,9 +277,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const activeMessages = useKotobaStore((s) =>
     s.activeConversationId ? (s.messagesByConversation[s.activeConversationId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
   );
-  const activeStreaming = activeConversationId
-    ? streamingByConversation[activeConversationId]
-    : undefined;
 
   const [draft, setDraft] = useState("");
   const [deepResearch, setDeepResearch] = useState(false);
@@ -271,6 +290,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [dictating, setDictating] = useState(false);
   const [voiceLevel, setVoiceLevel] = useState(0);
   const [dictationError, setDictationError] = useState<string | null>(null);
+  // Send is optimistic (chips + draft clear instantly) but never silent: a
+  // failed IPC restores both and explains itself here.
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  // Double-submit guard: a fast Enter/click pair must not open two turns.
+  const submittingRef = useRef(false);
+  // Home greeting is only shown once we know the chat is really empty.
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  // Calm inline notice used when this deployment is air-gapped.
+  const [airgapNotice, setAirgapNotice] = useState<string | null>(null);
 
   // Crash-safe composer draft persistence, keyed per conversation ('home' fallback).
   const draftKey = activeConversationId ?? "home";
@@ -281,6 +309,45 @@ export const HomeView: React.FC<HomeViewProps> = ({
     lines: 1,
     wrapBucket: 0,
   });
+  const impactTimerRef = useRef<number | null>(null);
+  const [resolvedProfile, setResolvedProfile] = useState<DeploymentProfile | null>(
+    deploymentProfile ?? null,
+  );
+
+  // Air-gapped deployments have no live browser: launching one would strand the
+  // user on a duckduckgo.com error page. The shell passes the profile when it
+  // has it; otherwise read it once from the backend (Standard on failure).
+  useEffect(() => {
+    if (deploymentProfile) {
+      setResolvedProfile(deploymentProfile);
+      return;
+    }
+    let cancelled = false;
+    void getDeploymentProfile()
+      .then((view) => {
+        if (!cancelled) setResolvedProfile(view.profile);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [deploymentProfile]);
+  const airgapped = resolvedProfile === "defense_airgap";
+
+  // One-shot "impact frame" on the composer for decisive actions (send).
+  const triggerImpact = useCallback(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.classList.remove("kt-impact");
+    // Force a reflow so a rapid second send restarts the animation.
+    void el.offsetWidth;
+    el.classList.add("kt-impact");
+    if (impactTimerRef.current !== null) window.clearTimeout(impactTimerRef.current);
+    impactTimerRef.current = window.setTimeout(() => {
+      el.classList.remove("kt-impact");
+      impactTimerRef.current = null;
+    }, 220);
+  }, []);
 
   // Debounced draft persistence: write at most once per 300ms pause, and
   // flush the pending value on submit / conversation switch / unmount.
@@ -544,6 +611,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
       if (dictationErrorTimerRef.current !== null) {
         window.clearTimeout(dictationErrorTimerRef.current);
       }
+      if (impactTimerRef.current !== null) {
+        window.clearTimeout(impactTimerRef.current);
+        impactTimerRef.current = null;
+      }
       const handle = dictationRef.current;
       dictationRef.current = null;
       if (handle) void handle.stop().catch(() => {});
@@ -588,10 +659,24 @@ export const HomeView: React.FC<HomeViewProps> = ({
       useKotobaStore.getState().streamingByConversation[activeConversationId]
         ?.isStreaming,
     );
-    if (isFresh && !currentlyStreaming) return;
+    if (isFresh && !currentlyStreaming) {
+      setMessagesLoading(false);
+      return;
+    }
     lastFetchedAtRef.current[activeConversationId] = Date.now();
-    void loadMessages(activeConversationId);
+    // Opening a chat whose transcript has not arrived yet must show a calm
+    // skeleton, not the Home greeting (which reads as "nothing here").
+    let cancelled = false;
+    setMessagesLoading(true);
+    void loadMessages(activeConversationId)
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setMessagesLoading(false);
+      });
     void loadAttachments(activeConversationId).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [activeConversationId, loadMessages, loadAttachments]);
 
   const currentAttachments = activeConversationId
@@ -769,13 +854,22 @@ export const HomeView: React.FC<HomeViewProps> = ({
     ? projects.find((p) => p.id === selectedProjectId) ?? null
     : null;
 
-  // Slash-command popover: active when the draft starts with '/'.
+  // Slash-command popover: active only while the draft is `/` + a bare command
+  // token. The moment the user types a space (i.e. starts the actual prompt)
+  // the popover must close — otherwise Enter selects a command and wipes the
+  // prompt the user just typed (P0).
   const slashQuery = draft.startsWith("/") ? draft.slice(1).split(/\s/)[0] ?? "" : null;
   const filteredSlash = useMemo(
     () => (slashQuery === null ? [] : filterSlashCommands(slashQuery)),
     [slashQuery],
   );
-  const slashOpen = slashQuery !== null && !popDismissed && filteredSlash.length > 0;
+  const slashOpen =
+    slashQuery !== null &&
+    // `draft.slice(1)` is the command token plus whatever follows it; any
+    // whitespace there means the user is writing prose, not choosing a command.
+    !/\s/.test(draft.slice(1)) &&
+    !popDismissed &&
+    filteredSlash.length > 0;
 
   // @-Mention popover: active on '@' at start or after whitespace.
   const mentionStart = (() => {
@@ -841,7 +935,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   const handleSubmit = async (overrideText?: string) => {
     const rawText = (overrideText ?? draft).trim();
-    if (!rawText || isStreaming) return;
+    // `submittingRef` is the synchronous double-submit guard: two Enters (or an
+    // Enter plus a click) land before `isStreaming` flips, which used to open
+    // two turns and duplicate the user message.
+    if (!rawText || isStreaming || submittingRef.current) return;
     if (activeOtherLocalChat) {
       // Local AI is mid-answer in another chat. Keep the draft (including a
       // tapped suggestion) and let the banner explain, instead of starting a
@@ -867,8 +964,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
     if (planMode) {
       text = `[PLAN_MODE]\n${text}`;
     }
-    // A slash command typed as the whole draft (e.g. "/doc") is not sent literally;
-    // it has already been handled by the popover. Fall through only for real text.
+    submittingRef.current = true;
+    // Snapshot everything the optimistic clear removes, so a failed send can
+    // put it all back exactly where the user left it.
+    const previousDraft = draft;
+    const convIdBeforeSend = activeConversationId;
+    const previousAttachments = convIdBeforeSend
+      ? (attachmentsByConversation[convIdBeforeSend] ?? [])
+      : [];
+    setSubmitError(null);
     setDeepResearch(false);
     // Plan Mode is a one-shot prefix: leaving it on would trap every follow-up
     // in [PLAN_MODE] until the user noticed and toggled it off.
@@ -880,6 +984,16 @@ export const HomeView: React.FC<HomeViewProps> = ({
     // resurrect the just-sent text, then clear the stored slot directly.
     cancelPendingDraft();
     setDraft("");
+    // Chips clear optimistically with the draft — the files stay attached to
+    // the conversation in the backend either way.
+    if (convIdBeforeSend && previousAttachments.length > 0) {
+      useKotobaStore.setState((s) => ({
+        attachmentsByConversation: {
+          ...s.attachmentsByConversation,
+          [convIdBeforeSend]: [],
+        },
+      }));
+    }
     try {
       window.localStorage.removeItem(`apsis:composer-draft:${draftKey}`);
     } catch {
@@ -889,21 +1003,36 @@ export const HomeView: React.FC<HomeViewProps> = ({
       textareaRef.current.style.height = "auto";
       lastAutoSizeRef.current = { lines: 1, wrapBucket: 0 };
     }
-    let convId = activeConversationId;
-    if (!convId) {
-      const title = rawText.length > 42 ? `${rawText.slice(0, 42)}…` : rawText;
-      const created = await newConversation({ title, project_id: selectedProjectId });
-      convId = created.id;
+    // Tactile confirmation that the turn actually left the composer.
+    triggerImpact();
+    try {
+      let convId = convIdBeforeSend;
+      if (!convId) {
+        const title = rawText.length > 42 ? `${rawText.slice(0, 42)}…` : rawText;
+        const created = await newConversation({ title, project_id: selectedProjectId });
+        convId = created.id;
+      }
+      await sendMessage(convId, text);
+    } catch (err) {
+      // Nothing was sent: restore the draft and the chips, and say so inline
+      // rather than leaving an empty composer and a silent failure.
+      setDraft(previousDraft);
+      if (convIdBeforeSend && previousAttachments.length > 0) {
+        useKotobaStore.setState((s) => ({
+          attachmentsByConversation: {
+            ...s.attachmentsByConversation,
+            [convIdBeforeSend]: previousAttachments,
+          },
+        }));
+      }
+      setSubmitError(
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : "Could not send your message. Your draft is still here — try again.",
+      );
+    } finally {
+      submittingRef.current = false;
     }
-    await sendMessage(convId, text);
-    // Chips clear once the message (with its attachments) is sent; the
-    // files stay attached to the conversation in the backend.
-    useKotobaStore.setState((s) => ({
-      attachmentsByConversation: {
-        ...s.attachmentsByConversation,
-        [convId as string]: [],
-      },
-    }));
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -978,6 +1107,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
     void openPdfFile().catch(() => {});
   };
 
+  // The live browser needs network. In an air-gapped deployment the launcher
+  // must not navigate to a public search page that can only time out: it opens
+  // a calm inline notice instead of a dead end.
+  const openLiveBrowser = useCallback(() => {
+    if (airgapped) {
+      setAirgapNotice(
+        "The live browser is turned off in this air-gapped deployment. Local AI, PDFs, and your studios still work fully offline.",
+      );
+      return;
+    }
+    setAirgapNotice(null);
+    openBrowserPane("https://duckduckgo.com");
+  }, [airgapped, openBrowserPane]);
+
   const studioMenuItems = useMemo(
     () => [
       { kind: "doc", label: "Doc", icon: <FileText className="h-[15px] w-[15px]" strokeWidth={1.8} />, color: "var(--studio-doc)" },
@@ -1018,21 +1161,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
         : "grid-cols-1";
 
   const activeTheme = useActiveTheme();
-  const mascotMood: ChonkCatMood =
-    error || activeStreaming?.error
-      ? "error"
-      : agentActivity.active
-        ? "working"
-        : isStreaming
-          ? "streaming"
-          : draft.trim().length > 0
-            ? "typing"
-            : "idle";
-  const mascotStatusLabel = agentActivity.active
-    ? agentActivity.label || (agentActivity.targetKind ? `editing ${agentActivity.targetKind}…` : "working…")
-    : undefined;
-
-  const canvasMode = asciiMode === "on" ? "vivid" : asciiMode;
 
   // Prefer opening above the composer in thread and split-pane layouts.
   const popoverPlacement = showThread || compact ? "top" : "bottom";
@@ -1204,13 +1332,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
       onDrop={handleDrop}
       className="ap-glass ap-composer-port relative z-30 w-full"
     >
-      {/* Optional theme mascot slot (e.g. Mistral Chonk Cat perched on top rim) */}
-      {activeTheme.slots?.mascot === "mistral-cat" && (
-        <MemoMistralChonkCat mood={mascotMood} statusLabel={mascotStatusLabel} />
-      )}
-      {activeTheme.slots?.mascot === "raccoon-pet" && (
-        <MemoRaccoonPet mood={mascotMood} statusLabel={mascotStatusLabel} />
-      )}
       {/* Hidden file picker for the (now enabled) Attach file action */}
       <input
         ref={fileInputRef}
@@ -1369,6 +1490,54 @@ export const HomeView: React.FC<HomeViewProps> = ({
             className="kt-btn-primary flex h-[24px] shrink-0 items-center px-[8px] text-[11.5px] leading-[16px] font-medium"
           >
             Connect an AI
+          </button>
+        </div>
+      )}
+
+      {airgapNotice && (
+        <div
+          role="status"
+          data-testid="airgap-browser-notice"
+          className="mx-[10px] mt-[8px] flex items-start justify-between gap-[8px] rounded-[6px] px-[10px] py-[6px] text-[12px] leading-[17px]"
+          style={{
+            backgroundColor: "var(--bg-elevated)",
+            color: "var(--ink-secondary)",
+            border: "1px solid var(--border-strong)",
+          }}
+        >
+          <span className="min-w-0">{airgapNotice}</span>
+          <button
+            type="button"
+            onClick={() => setAirgapNotice(null)}
+            aria-label="Dismiss offline notice"
+            className="kt-btn-secondary flex h-[22px] shrink-0 items-center px-[6px] text-[11px] leading-[16px] font-medium"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {submitError && (
+        <div
+          role="alert"
+          data-testid="submit-error-toast"
+          className="mx-[10px] mt-[8px] flex items-center justify-between gap-[8px] rounded-[6px] px-[10px] py-[6px] text-[12px] leading-[17px]"
+          style={{
+            backgroundColor: "var(--danger-bg)",
+            color: "var(--danger)",
+            border: "1px solid var(--danger)",
+          }}
+        >
+          <span className="min-w-0">
+            {submitError} Your draft is back in the composer.
+          </span>
+          <button
+            type="button"
+            onClick={() => setSubmitError(null)}
+            aria-label="Dismiss send error"
+            className="kt-btn-secondary flex h-[22px] shrink-0 items-center px-[6px] text-[11px] leading-[16px] font-medium"
+          >
+            Dismiss
           </button>
         </div>
       )}
@@ -1676,7 +1845,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   role="menuitem"
                   onClick={() => {
                     plusMenu.closeWithFocusReturn();
-                    openBrowserPane("https://duckduckgo.com");
+                    openLiveBrowser();
                   }}
                   data-testid="toggle-browser-btn"
                   className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] leading-[18px] font-medium hover:bg-[var(--surface-hover)]"
@@ -1942,17 +2111,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
       className="relative flex min-w-0 flex-1 flex-col overflow-hidden"
       style={{ backgroundColor: "var(--bg)" }}
     >
-      {/* Active Theme Backdrop Slot (Saturn ASCII / Meta Aurora / Mistral Sunset / Corporate / Custom) */}
-      <MemoThemeBackdrop
-        kind={activeTheme.slots?.backdrop ?? "saturn-ascii"}
-        customBackdropCss={activeTheme.slots?.customBackdropCss}
-        mode={canvasMode}
-        inChat={showThread || compact}
-        streaming={isStreaming}
-        conversationId={activeConversationId}
-        turnCount={activeMessages.length}
-        artifactCount={artifacts.length}
-      />
+      {/* No decorative backdrop layer: Wren is ink-on-paper, so the paper *is*
+          the backdrop. This also removes a per-turn canvas/animation drain. */}
 
       {/* Soft readability scrim directly over the central column so text always pops */}
       <div
@@ -2043,40 +2203,49 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
             <div className="mt-[16px] shrink-0">{composerBlock}</div>
           </div>
+        ) : activeConversationId && messagesLoading ? (
+          /* A chat is open but its transcript has not landed yet: a calm
+             paper skeleton, never the Home greeting (which reads as empty). */
+          <div
+            data-testid="home-thread-skeleton"
+            role="status"
+            aria-busy="true"
+            aria-live="polite"
+            className={`mx-auto flex min-h-0 w-full max-w-[740px] flex-1 flex-col gap-[14px] pt-[40px] ${
+              compact ? "px-[16px]" : "px-[28px]"
+            }`}
+          >
+            <span className="sr-only">Loading this conversation…</span>
+            {[68, 92, 54].map((width, i) => (
+              <div
+                key={i}
+                className="h-[13px] rounded-[4px]"
+                style={{
+                  width: `${width}%`,
+                  backgroundColor: "var(--surface-2)",
+                  border: "1px solid var(--border)",
+                  opacity: 1 - i * 0.18,
+                }}
+                aria-hidden="true"
+              />
+            ))}
+          </div>
         ) : (
-          /* Apsis Orbital Home Desk — ASCII Saturn breathes behind translucent obsidian glass */
+          /* Wren Home Desk — warm ivory paper, cobalt ink, zero chrome */
           <div className="min-h-0 flex-1 overflow-y-auto">
             <div className="mx-auto flex w-full max-w-[740px] flex-col px-[28px] pb-[44px] pt-[64px]">
-              {activeTheme.id === "muse" && (
-                <div className="mb-[10px] flex justify-center self-center">
-                  <KotobaLogo size={34} />
-                </div>
-              )}
               <h1
-                className={`inline-flex items-baseline gap-[5px] tracking-[-0.025em] ${
-                  activeTheme.id === "mistral"
-                    ? "font-editorial text-[34px] leading-[40px] font-medium justify-center self-center text-center"
-                    : `text-[30px] leading-[36px] font-semibold ${activeTheme.id === "muse" ? "justify-center self-center text-center" : ""}`
-                }`}
+                className="font-editorial inline-flex items-baseline gap-[5px] text-[34px] leading-[40px] font-medium tracking-[-0.02em]"
                 style={{ color: "var(--ink)" }}
               >
                 <span>{activeTheme.identity?.homeGreeting ?? "Start a session"}</span>
-                {activeTheme.id === "apsis" && (
-                  <span
-                    className="inline-block h-[6px] w-[6px] rounded-full"
-                    style={{ backgroundColor: "var(--presence-cyan)" }}
-                    aria-hidden="true"
-                  />
-                )}
               </h1>
 
               {/* Segmented Studio Launcher Strip */}
               <div
                 role="toolbar"
                 aria-label="Open a studio"
-                className={`ap-glass relative z-40 mt-[18px] flex flex-wrap items-center gap-[4px] rounded-[10px] p-[4px] ${
-                  activeTheme.slots?.mascot === "mistral-cat" || activeTheme.slots?.mascot === "raccoon-pet" ? "mb-[58px]" : "mb-[12px]"
-                } ${activeTheme.id === "muse" || activeTheme.id === "mistral" ? "self-center justify-center" : ""}`}
+                className="ap-glass relative z-40 mt-[18px] mb-[12px] flex flex-wrap items-center gap-[4px] rounded-[10px] p-[4px]"
                 style={{ borderRadius: "var(--radius-card, 10px)", border: "1px solid var(--border)" }}
               >
                 <button
@@ -2191,34 +2360,16 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         className="my-[4px] h-px"
                         style={{ backgroundColor: "var(--border)" }}
                       />
+                      {/* 'Open PDF' lives on the launcher strip (home-open-pdf).
+                          Repeating it here was pure menu noise. */}
                       <button
                         {...moreMenu.getItemProps(homeMoreStudioItems.length)}
-                        type="button"
-                        role="menuitem"
-                        data-testid="more-open-pdf"
-                        onClick={() => {
-                          moreMenu.closeWithFocusReturn();
-                          handleOpenPdf();
-                        }}
-                        className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] leading-[18px] font-medium hover:bg-[var(--surface-hover)]"
-                        style={{ color: "var(--ink)" }}
-                      >
-                        <FileType2
-                          className="h-[15px] w-[15px] shrink-0"
-                          strokeWidth={1.8}
-                          style={{ color: "var(--studio-doc)" }}
-                          aria-hidden="true"
-                        />
-                        <span>Open PDF</span>
-                      </button>
-                      <button
-                        {...moreMenu.getItemProps(homeMoreStudioItems.length + 1)}
                         type="button"
                         role="menuitem"
                         data-testid="more-open-browser"
                         onClick={() => {
                           moreMenu.closeWithFocusReturn();
-                          openBrowserPane("https://duckduckgo.com");
+                          openLiveBrowser();
                         }}
                         className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] leading-[18px] font-medium hover:bg-[var(--surface-hover)]"
                         style={{ color: "var(--ink)" }}
@@ -2243,7 +2394,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 <section aria-label="Jump back in" className="relative z-10 mt-[32px] w-full">
                   <div className="mb-[10px] flex h-[28px] items-center justify-between">
                     <h2
-                      className={activeTheme.id !== "apsis" ? "text-[12px] leading-[18px] font-medium" : "font-mono-code text-[12px] leading-[18px] font-medium"}
+                      className="text-[12px] leading-[18px] font-medium"
                       style={{ color: "var(--ink-secondary)" }}
                     >
                       Jump back in

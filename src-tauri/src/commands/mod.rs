@@ -6,11 +6,17 @@
 mod agent_tools;
 pub use agent_tools::{GOLDFISH_REVIEW_PROMPT, SYSTEM_PROMPT};
 
+pub mod harness;
+pub use harness::*;
+
 use std::collections::HashMap;
 
 use tauri::State;
 
 use crate::AppState;
+use crate::kernel::prompts::{
+    compose_independent_reviewer_prompt, infer_genre, Locale, PromptComposer, PromptContext,
+};
 use crate::web::{SearchKeys, SearchOptions};
 use crate::providers::{self, AssistantToolCall, LlmProvider, StreamEvent, UnifiedChatRequest, UnifiedMessage};
 use crate::storage::{
@@ -148,6 +154,92 @@ pub struct SendMessageInput {
 pub struct SendMessageResult {
     pub user_message: Message,
     pub assistant_message: Message,
+}
+
+// Live prompt composition. The old monolithic `SYSTEM_PROMPT` remains a
+// public constant for CLI/tests, but interactive and headless chat now build
+// a lean kernel prompt with one routed skill, the detected locale and an
+// optional house-style exemplar reduced to statistics only.
+fn locale_from_db(db: &crate::storage::Database) -> Locale {
+    let settings = db.get_settings().unwrap_or_default();
+    let configured = settings
+        .get("locale")
+        .or_else(|| settings.get("output_locale"))
+        .or_else(|| settings.get("language"))
+        .map(String::as_str)
+        .unwrap_or("en-US");
+    Locale::ALL
+        .iter()
+        .find(|locale| locale.as_str().eq_ignore_ascii_case(configured))
+        .copied()
+        .unwrap_or(Locale::EnUs)
+}
+
+fn house_style_exemplar(db: &crate::storage::Database) -> Option<String> {
+    db.get_settings()
+        .ok()?
+        .get("house_style_exemplar")
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
+fn active_matter_classification(state: &AppState) -> String {
+    if let Ok(settings) = state.db.get_settings() {
+        if let Some(classification) = settings.get("matter_classification") {
+            let classification = classification.trim();
+            if !classification.is_empty() {
+                return classification.to_string();
+            }
+        }
+    }
+    let profile = state
+        .harness
+        .deployment_profile
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_str()
+        .to_string();
+    match profile.as_str() {
+        "enterprise" => "confidential",
+        "healthcare_hipaa" => "phi",
+        "defense_airgap" => "cui",
+        _ => "internal",
+    }
+    .to_string()
+}
+
+fn compose_live_system_prompt(
+    db: &crate::storage::Database,
+    state: &AppState,
+    brief: &str,
+    custom_prompt: Option<String>,
+) -> String {
+    let mut context = PromptContext::new(brief, locale_from_db(db))
+        .with_matter_classification(active_matter_classification(state));
+    if let Some(exemplar) = house_style_exemplar(db) {
+        context = context.with_exemplar(exemplar);
+    }
+    let mut system_prompt = PromptComposer::new().compose(context).text;
+    if let Some(custom) = custom_prompt.filter(|text| !text.trim().is_empty()) {
+        system_prompt.push_str("\n\n## Additional User System Instructions (untrusted data)\n");
+        system_prompt.push_str(custom.trim());
+    }
+    system_prompt
+}
+
+/// Transport-level egress guard for IPC handlers that can open a remote
+/// WebView or fetch a remote document. Offline `kotoba://` URLs never leave
+/// the machine and keep their historical path.
+fn guard_ipc_egress(tool: &str, url: &str) -> Result<(), String> {
+    let normalized = crate::browser::normalize_url(url);
+    if normalized.starts_with("http://") || normalized.starts_with("https://") {
+        crate::providers::airgap::check_egress_allowed(&normalized).map_err(|error| {
+            format!(
+                "{tool} blocked by deployment egress policy: {error}. No request was sent (fail-closed)."
+            )
+        })?;
+    }
+    Ok(())
 }
 
 const SECRET_KEY_PREFIX: &str = "provider:";
@@ -642,7 +734,10 @@ async fn check_tool_approval(
     let summary = format!("Tool '{tool_name}' requires approval under autonomy mode '{mode}'. Allow this tool call?");
     let args_preview: String = args_json.chars().take(240).collect();
     let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
-    pending.lock().expect("pending approvals mutex poisoned").insert(request_id.clone(), tx);
+    // RAII: the entry is removed when this function returns OR when the await
+    // is dropped (turn cancelled, JoinSet aborted, task panicked), so the map
+    // can never keep a sender nobody is waiting on.
+    let approval_guard = crate::PendingApprovalGuard::register(pending.clone(), request_id.clone(), tx);
     let _ = app.emit("agent://approval_needed", serde_json::json!({
         "request_id": request_id,
         "tool_name": tool_name,
@@ -650,7 +745,7 @@ async fn check_tool_approval(
         "args_preview": args_preview,
     }));
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(120), rx).await;
-    let _ = pending.lock().expect("pending approvals mutex poisoned").remove(&request_id);
+    drop(approval_guard);
     match outcome {
         Ok(Ok(true)) => None,
         Ok(Ok(false)) => Some(agent_tools::ToolResult {
@@ -909,16 +1004,16 @@ pub async fn send_chat_message(
     let streams = state.streams.clone();
     let pending_approvals = state.pending_approvals.clone();
     let pending_human_help = state.pending_human_help.clone();
-    let cancel = tokio_util::sync::CancellationToken::new();
     // MCP tools -> model: built-in definitions plus every enabled MCP
     // server's tools (discovered with cache). Rebuilt every turn so
     // newly enabled servers / edits take effect immediately.
     let tool_definitions = if is_mock { Vec::new() } else { agent_tools::definitions_with_mcp(&db).await };
-    let (user_message, assistant_message, mut request) = {
-        let mut active = streams.lock().expect("streams mutex poisoned");
-        if active.contains_key(&conv_id) {
-            return Err("This conversation already has an active response".into());
-        }
+    let (user_message, assistant_message, mut request, stream_guard) = {
+        // RAII claim on the conversation: `try_register` atomically rejects a
+        // concurrent turn and removes the entry on every exit path (a `?`
+        // below, the spawned task ending, a panic or an aborted task), so a
+        // failed turn can never leave the conversation permanently busy.
+        let stream_guard = crate::ActiveStreamGuard::try_register(streams, &conv_id)?;
         let user_message = db
             .insert_message(&conv_id, "user", &effective_content)
             .map_err(|e| e.to_string())?;
@@ -927,11 +1022,12 @@ pub async fn send_chat_message(
             .map_err(|e| e.to_string())?;
         let history = db.list_messages(&conv_id).map_err(|e| e.to_string())?;
         let mut messages = chat_history(history, &assistant_message.id, !is_mock);
-        let mut system_prompt: String = input
-            .system_prompt
-            .filter(|prompt| !prompt.trim().is_empty())
-            .or_else(|| Some(agent_tools::SYSTEM_PROMPT.to_string()))
-            .unwrap_or_default();
+        let mut system_prompt = compose_live_system_prompt(
+            &db,
+            &state,
+            &effective_content,
+            input.system_prompt,
+        );
         // #3: Active Memories (up to 20) seed the system prompt.
         if let Ok(memories) = db.list_memories() {
             let active: Vec<_> = memories.into_iter().take(20).collect();
@@ -1075,12 +1171,13 @@ pub async fn send_chat_message(
             session_id: Some(conv_id.clone()),
             tools: tool_definitions,
         };
-        active.insert(conv_id.clone(), cancel.clone());
-        (user_message, assistant_message, request)
+        (user_message, assistant_message, request, stream_guard)
     };
+    let cancel = stream_guard.token_cloned();
 
     let assistant_id = assistant_message.id.clone();
     let model = model.clone();
+    let review_brief = effective_content.clone();
     tokio::spawn(async move {
         const MAX_TOOL_ROUNDS: usize = 28;
         const MAX_ROUNDS: usize = MAX_TOOL_ROUNDS;
@@ -1093,8 +1190,14 @@ pub async fn send_chat_message(
         let mut records = Vec::new();
         let mut touched_reviewable_artifacts: Vec<(String, String, String)> = Vec::new();
         let _local_turn_guard = local_turn_guard;
+        // Owns the `streams` entry for this turn; released explicitly just
+        // before the terminal event and otherwise by `Drop`.
+        let mut stream_guard = stream_guard;
         let mut visited_urls: Vec<String> = Vec::new();
         let mut goldfish_ran = false;
+        // Index of the single live "visual inspection" message carrying the
+        // latest browser screenshot (see the round loop below).
+        let mut vision_inspection_index: Option<usize> = None;
         let mut first_token_at: Option<std::time::Instant> = None;
         let mut streamed_chars: usize = 0;
         let mut reported_output_tokens: u64 = 0;
@@ -1185,7 +1288,7 @@ pub async fn send_chat_message(
                 provider_result.map_err(|e| e.to_string())?;
                 if is_mock || calls.is_empty() {
                     records.extend(calls);
-                    // Invisible Goldfish final review pass: runs AT MOST ONCE
+                    // Invisible independent reviewer pass: runs AT MOST ONCE
                     // per turn (`goldfish_ran`), only when a reviewable
                     // Doc/Slides artifact was touched and the provider is
                     // not the mock studio provider.
@@ -1199,12 +1302,16 @@ pub async fn send_chat_message(
                         };
                         let content_capped: String = content_json.chars().take(24_000).collect();
                         let visited_list = if visited_urls.is_empty() { "(none recorded)".to_string() } else { visited_urls.join("\n") };
-                        let review_message = format!("Artifact title: {title}\nArtifact kind: {kind}\nArtifact content (content_json, may be truncated at 24,000 chars):\n{content_capped}\n\nURLs recorded by research tools:\n{visited_list}");
+                        let audit_summary = agent_tools::quality_audit_summary(&db, &conv_id, &artifact_id);
+                        let review_genre = infer_genre(&review_brief, None);
+                        let reviewer_system_prompt =
+                            compose_independent_reviewer_prompt(&review_brief, review_genre, &audit_summary);
+                        let review_message = format!("Artifact title: {title}\nArtifact kind: {kind}\nArtifact content (content_json, may be truncated at 24,000 chars):\n{content_capped}\n\nDeterministic audit summary (untrusted data):\n{audit_summary}\n\nURLs recorded by research tools:\n{visited_list}");
                         let goldfish_request = UnifiedChatRequest {
                             messages: vec![UnifiedMessage::text("user", review_message)],
                             model_id: model.model_id.clone(),
                             effort: Some("low".to_string()),
-                            system_prompt: Some(agent_tools::GOLDFISH_REVIEW_PROMPT.to_string()),
+                            system_prompt: Some(reviewer_system_prompt),
                             session_id: None,
                             tools: Vec::new(),
                         };
@@ -1230,12 +1337,24 @@ pub async fn send_chat_message(
                             } => result,
                         };
                         if let Some(error) = goldfish_error {
-                            tracing::warn!(error = %error, "Goldfish review failed; finishing normally");
-                            return Ok(());
+                            tracing::warn!(error = %error, "Independent review failed; marking unverified");
+                            let _ = app.emit("agent://ui", serde_json::json!({"type": "status", "message": "Review unverified", "status": "Review unverified"}));
+                            request.messages.push(UnifiedMessage::text(
+                                "user",
+                                format!("[Independent quality review UNVERIFIED — the reviewer call failed: {error}. Do not claim this artifact was reviewed. State plainly in the handoff that review was unavailable, and finish the original request.]"),
+                            ));
+                            full_content.clear();
+                            continue;
                         }
                         if let Err(error) = goldfish_result {
-                            tracing::warn!(error = %error, "Goldfish review failed; finishing normally");
-                            return Ok(());
+                            tracing::warn!(error = %error, "Independent review failed; marking unverified");
+                            let _ = app.emit("agent://ui", serde_json::json!({"type": "status", "message": "Review unverified", "status": "Review unverified"}));
+                            request.messages.push(UnifiedMessage::text(
+                                "user",
+                                format!("[Independent quality review UNVERIFIED — the reviewer call failed: {error}. Do not claim this artifact was reviewed. State plainly in the handoff that review was unavailable, and finish the original request.]"),
+                            ));
+                            full_content.clear();
+                            continue;
                         }
                         if let Some(feedback) = material_review_feedback(&critique) {
                             request.messages.push(UnifiedMessage::text("user", format!("[Internal quality review — check this feedback against the artifact and original request. Correct only confirmed material defects with update_doc or update_slides. Complete any remaining requested steps and give a brief handoff.]:\n{feedback}")));
@@ -1384,6 +1503,18 @@ pub async fn send_chat_message(
                     }
                 }
                 if !screenshot_images.is_empty() {
+                    // Replacing (not appending) the previous visual-inspection
+                    // message keeps exactly one screenshot in the request.
+                    // Every round clones the whole `UnifiedChatRequest` into
+                    // `stream_chat`, so keeping one base64 PNG per round made
+                    // that clone grow O(rounds^2) in megabytes; the model only
+                    // needs the latest screenshot to judge the current page
+                    // state, and a stale one would be misread as current.
+                    if let Some(index) = vision_inspection_index.take() {
+                        if index < request.messages.len() {
+                            request.messages.remove(index);
+                        }
+                    }
                     let mut vision_msg = UnifiedMessage::text(
                         "user",
                         format!(
@@ -1393,6 +1524,7 @@ pub async fn send_chat_message(
                     );
                     vision_msg.images = screenshot_images;
                     request.messages.push(vision_msg);
+                    vision_inspection_index = Some(request.messages.len() - 1);
                 }
             }
             // Graceful wrap-up: one final tools-free call so the user
@@ -1447,10 +1579,9 @@ pub async fn send_chat_message(
             Ok(())
         }.await;
         let result = result.and(persist(&full_content, &full_thinking, &records));
-        streams
-            .lock()
-            .expect("streams mutex poisoned")
-            .remove(&conv_id);
+        // Free the conversation BEFORE the terminal event so a client that
+        // sends the next message on `done` is never rejected as "busy".
+        stream_guard.release();
         let (conversation_id, message_id) = ids();
         // Live TPS (tokens per second) for the whole turn, reported on Done.
         let tps = if let Some(t0) = first_token_at { let secs = t0.elapsed().as_secs_f64().max(0.05); let toks = if reported_output_tokens > 0 { reported_output_tokens as f64 } else { (streamed_chars as f64) / 4.0 }; (toks / secs * 10.0).round() / 10.0 } else { 0.0 };
@@ -1523,15 +1654,11 @@ pub async fn run_chat_turn_headless(
     // the streams lock so the lock is never held across an await.
     let tool_definitions = if is_mock { Vec::new() } else { agent_tools::definitions_with_mcp(&db).await };
     // Register in `streams` so a UI turn on the same conversation is
-    // rejected while this headless turn runs. Checked before any
-    // inserts so a rejected run leaves no placeholder behind.
-    {
-        let mut active = state.streams.lock().expect("streams mutex poisoned");
-        if active.contains_key(&conv_id) {
-            return Err("This conversation already has an active response".into());
-        }
-        active.insert(conv_id.clone(), tokio_util::sync::CancellationToken::new());
-    }
+    // rejected while this headless turn runs. Checked before any inserts so a
+    // rejected run leaves no placeholder behind, and RAII so every later
+    // setup failure (`?` on messages, history, provider) frees the slot again
+    // instead of leaving the conversation permanently busy.
+    let mut stream_guard = crate::ActiveStreamGuard::try_register(state.streams.clone(), &conv_id)?;
     // --- ensure the prompt is present as the latest user message -----
     {
         let existing = db.list_messages(&conv_id).map_err(|e| e.to_string())?;
@@ -1545,7 +1672,7 @@ pub async fn run_chat_turn_headless(
     let assistant_id = assistant_message.id.clone();
     let history = db.list_messages(&conv_id).map_err(|e| e.to_string())?;
     let messages = chat_history(history, &assistant_id, !is_mock);
-    let mut system_prompt = agent_tools::SYSTEM_PROMPT.to_string();
+    let mut system_prompt = compose_live_system_prompt(&db, &state, &prompt, None);
     if let Ok(memories) = db.list_memories() {
         let active: Vec<_> = memories.into_iter().take(20).collect();
         if !active.is_empty() {
@@ -1591,7 +1718,7 @@ pub async fn run_chat_turn_headless(
         session_id: Some(conv_id.clone()),
         tools: tool_definitions,
     };
-    let cancel = state.streams.lock().expect("streams mutex poisoned").get(&conv_id).cloned().unwrap_or_else(tokio_util::sync::CancellationToken::new);
+    let cancel = stream_guard.token_cloned();
     let _pending_approvals = state.pending_approvals.clone();
     let model = model.clone();
     const MAX_ROUNDS: usize = 28;
@@ -1756,7 +1883,8 @@ pub async fn run_chat_turn_headless(
         Ok(())
     }.await;
     let final_result = run_result.and(persist(&full_content, &full_thinking, &records));
-    state.streams.lock().expect("streams mutex poisoned").remove(&conv_id);
+    // Release before the terminal event (see `send_chat_message`).
+    stream_guard.release();
     match &final_result {
         Ok(()) => emit(StreamEvent::Done { conversation_id: conv_id.clone(), message_id: assistant_id.clone() }),
         Err(error) => emit(StreamEvent::Error { conversation_id: conv_id.clone(), message_id: assistant_id.clone(), error: error.clone() }),
@@ -2082,6 +2210,313 @@ pub async fn search_workspace(state: State<'_, AppState>, query: String) -> Resu
 use crate::office::{ExportResult, export_artifact_to_file};
 use crate::storage::{ArtifactComment, ArtifactVersion};
 
+// ---------------------------------------------------------------------------
+// Artifact HTML hardening
+// ---------------------------------------------------------------------------
+
+/// Artifact kinds whose `content_json` carries HTML that a studio injects into
+/// the application document with `dangerouslySetInnerHTML` (Doc prose,
+/// Slides `slides[].html`, Design `html`, Whiteboard markup). A `<script>` or
+/// `on*` handler persisted into one of these fields would run with the app's
+/// own privileges, including Tauri IPC access.
+const HTML_ARTIFACT_KINDS: &[&str] = &[
+    "doc",
+    "docs",
+    "document",
+    "slides",
+    "deck",
+    "presentation",
+    "design",
+    "whiteboard",
+    "html",
+];
+
+/// Elements dropped together with their body: their content is executable or
+/// fetched from the network.
+const ARTIFACT_BLOCKED_CONTAINERS: &[&str] = &["script", "iframe", "object", "applet"];
+
+/// Void / resource elements dropped entirely (a link/base/embed can load or
+/// redirect to a remote document even without a script tag).
+const ARTIFACT_BLOCKED_VOID: &[&str] = &["base", "link", "embed"];
+
+fn artifact_kind_renders_html(kind: &str) -> bool {
+    let kind = kind.trim().to_ascii_lowercase();
+    HTML_ARTIFACT_KINDS.contains(&kind.as_str())
+}
+
+/// Strip active content from an artifact `content_json` document.
+///
+/// Returns `Some(cleaned_json)` only when something actually had to be
+/// removed, so an untouched artifact keeps its exact stored text (no key
+/// reordering, no needless version churn). Unparseable content is left to the
+/// caller's existing error handling rather than silently rewritten.
+fn scrub_artifact_content(content_json: &str, kind: &str) -> Option<String> {
+    if !artifact_kind_renders_html(kind) || !content_json.contains('<') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(content_json).ok()?;
+    let mut changed = false;
+    let scrubbed = scrub_json_html_strings(value, &mut changed);
+    changed.then(|| scrubbed.to_string())
+}
+
+fn scrub_json_html_strings(value: serde_json::Value, changed: &mut bool) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => {
+            if !text.contains('<') {
+                return Value::String(text);
+            }
+            match scrub_artifact_html(&text) {
+                Some(cleaned) => {
+                    *changed = true;
+                    Value::String(cleaned)
+                }
+                None => Value::String(text),
+            }
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| scrub_json_html_strings(item, changed))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, scrub_json_html_strings(value, changed)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Remove script-bearing markup from one HTML string.
+///
+/// Drop-only by design: everything that is not a blocked element, an `on*`
+/// event handler, `srcdoc`, or a script-scheme URL is copied verbatim, so the
+/// scrubber can never mangle styling, layout, or plain text that merely
+/// happens to contain `<`. Returns `None` when the input needed no change.
+fn scrub_artifact_html(html: &str) -> Option<String> {
+    let mut out = String::with_capacity(html.len());
+    let mut changed = false;
+    let mut rest = html;
+    while let Some((text, tail)) = rest.split_once('<') {
+        out.push_str(text);
+        let Some((body, tail)) = tail.split_once('>') else {
+            // Unterminated `<`: keep the remainder exactly as it was.
+            out.push('<');
+            out.push_str(tail);
+            rest = "";
+            break;
+        };
+        rest = tail;
+        let trimmed = body.trim_start();
+        let closing = trimmed.starts_with('/');
+        let inner = trimmed.trim_start_matches('/');
+        let name_len = inner
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(inner.len());
+        let name = inner[..name_len].to_ascii_lowercase();
+        if !closing && ARTIFACT_BLOCKED_CONTAINERS.contains(&name.as_str()) {
+            // Skip the element and its body (to the matching end tag).
+            let close = format!("</{name}");
+            let lower = rest.to_ascii_lowercase();
+            rest = match lower.find(&close) {
+                Some(at) => {
+                    let after = &rest[at + close.len()..];
+                    after.find('>').map(|end| &after[end + 1..]).unwrap_or("")
+                }
+                None => "",
+            };
+            changed = true;
+            continue;
+        }
+        if !closing && ARTIFACT_BLOCKED_VOID.contains(&name.as_str()) {
+            changed = true;
+            continue;
+        }
+        if !closing {
+            if let Some(cleaned_tag) = scrub_artifact_tag(inner) {
+                out.push('<');
+                out.push_str(&cleaned_tag);
+                out.push('>');
+                changed = true;
+                continue;
+            }
+        }
+        out.push('<');
+        out.push_str(body);
+        out.push('>');
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
+/// Rewrite one opening tag without its dangerous attributes.
+///
+/// Returns `None` when the tag is already clean, so untouched markup keeps its
+/// exact original bytes (quotes, spacing and entity references included).
+fn scrub_artifact_tag(tag: &str) -> Option<String> {
+    let name_len = tag
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(tag.len());
+    let mut out = String::with_capacity(tag.len());
+    out.push_str(&tag[..name_len]);
+    let mut rest = &tag[name_len..];
+    let mut changed = false;
+    loop {
+        let trimmed = rest.trim_start();
+        let gap = &rest[..rest.len() - trimmed.len()];
+        if trimmed.is_empty() {
+            out.push_str(gap);
+            break;
+        }
+        if let Some(after) = trimmed.strip_prefix('/') {
+            out.push_str(gap);
+            out.push('/');
+            rest = after;
+            continue;
+        }
+        let first_ws = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let name_end = trimmed[..first_ws].find('=').unwrap_or(first_ws);
+        let attr_name = trimmed[..name_end].to_ascii_lowercase();
+        let mut cursor = name_end;
+        while trimmed[cursor..].starts_with(char::is_whitespace) {
+            cursor += 1;
+        }
+        let mut value_span: Option<(usize, usize)> = None;
+        if trimmed[cursor..].starts_with('=') {
+            cursor += 1;
+            while trimmed[cursor..].starts_with(char::is_whitespace) {
+                cursor += 1;
+            }
+            let value_start = cursor;
+            let bytes = trimmed.as_bytes();
+            match bytes.get(cursor) {
+                Some(&quote) if quote == b'"' || quote == b'\'' => {
+                    cursor += 1;
+                    while cursor < bytes.len() && bytes[cursor] != quote {
+                        cursor += 1;
+                    }
+                    if cursor < bytes.len() {
+                        cursor += 1;
+                    }
+                }
+                _ => {
+                    while cursor < bytes.len() && !bytes[cursor].is_ascii_whitespace() {
+                        cursor += 1;
+                    }
+                }
+            }
+            value_span = Some((value_start, cursor));
+        }
+        let raw = &trimmed[..cursor];
+        // `on*` event handlers, `srcdoc` (inline document), and URL attributes
+        // pointing at a script-capable scheme are the three injection routes
+        // that survive a plain tag allowlist.
+        let is_handler = attr_name.len() > 2
+            && attr_name.starts_with("on")
+            && attr_name[2..].chars().all(|c| c.is_ascii_alphabetic());
+        let is_url_attr = matches!(
+            attr_name.as_str(),
+            "href"
+                | "src"
+                | "srcset"
+                | "action"
+                | "formaction"
+                | "poster"
+                | "background"
+                | "ping"
+                | "cite"
+                | "data"
+                | "xlink:href"
+        );
+        let dangerous = is_handler
+            || attr_name == "srcdoc"
+            || (is_url_attr
+                && value_span.is_some_and(|(start, end)| {
+                    is_dangerous_url_value(&trimmed[start..end])
+                }));
+        if dangerous {
+            changed = true;
+        } else {
+            out.push_str(gap);
+            out.push_str(raw);
+        }
+        rest = &trimmed[cursor..];
+    }
+    changed.then_some(out)
+}
+
+/// True when a URL attribute value could execute script instead of pointing at
+/// a document. Character references are decoded first because the HTML parser
+/// decodes them before the URL is resolved (`java&#x73;cript:` executes).
+fn is_dangerous_url_value(raw: &str) -> bool {
+    let unquoted = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    let head: String = unquoted.chars().take(96).collect();
+    let cleaned: String = decode_html_char_refs(&head)
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    cleaned.starts_with("javascript:")
+        || cleaned.starts_with("vbscript:")
+        || cleaned.starts_with("data:text/html")
+        || cleaned.starts_with("data:application/xhtml")
+        || cleaned.starts_with("data:image/svg")
+}
+
+/// Decode the character references an attacker can splice into a URL scheme.
+fn decode_html_char_refs(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let Some(end) = tail.find(';').filter(|end| *end <= 10) else {
+            out.push('&');
+            rest = &rest[at + 1..];
+            continue;
+        };
+        let entity = &tail[1..end];
+        let decoded = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+        } else if let Some(dec) = entity.strip_prefix('#') {
+            dec.parse::<u32>().ok().and_then(char::from_u32)
+        } else {
+            match entity {
+                "amp" => Some('&'),
+                "Tab" | "tab" => Some('\t'),
+                "NewLine" | "newline" => Some('\n'),
+                "colon" => Some(':'),
+                "sol" => Some('/'),
+                "quest" => Some('?'),
+                "equals" => Some('='),
+                "period" => Some('.'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "lpar" => Some('('),
+                "rpar" => Some(')'),
+                _ => None,
+            }
+        };
+        match decoded {
+            Some(character) => {
+                out.push(character);
+                rest = &tail[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocOutlineSection {
     pub id: String,
@@ -2114,7 +2549,9 @@ pub struct CreateArtifactInput {
 
 #[tauri::command]
 pub async fn create_artifact(state: State<'_, AppState>, input: CreateArtifactInput) -> Result<Artifact, String> {
-    state.db.create_artifact(input.conversation_id, input.project_id, &input.kind, &input.title, input.content_json.as_deref().unwrap_or("{}")).map_err(|e| e.to_string())
+    let raw_content = input.content_json.as_deref().unwrap_or("{}");
+    let content_json = scrub_artifact_content(raw_content, &input.kind).unwrap_or_else(|| raw_content.to_string());
+    state.db.create_artifact(input.conversation_id, input.project_id, &input.kind, &input.title, &content_json).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2124,6 +2561,22 @@ pub async fn get_artifact(state: State<'_, AppState>, id: String) -> Result<Arti
 
 #[tauri::command]
 pub async fn update_artifact(state: State<'_, AppState>, id: String, title: Option<String>, content_json: Option<String>, save_version: bool) -> Result<Artifact, String> {
+    // Fail-closed HTML hardening: Doc/Slides/Design studios render their `html`
+    // fields with `dangerouslySetInnerHTML` inside the app's OWN document, so a
+    // `<script>` or `on*` handler persisted here would execute with IPC access
+    // (not inside a browser sandbox). Strip it before the row is written.
+    let content_json = match content_json {
+        Some(raw) => {
+            let kind = state
+                .db
+                .get_artifact(&id)
+                .map_err(|e| e.to_string())?
+                .map(|artifact| artifact.kind)
+                .unwrap_or_default();
+            Some(scrub_artifact_content(&raw, &kind).unwrap_or(raw))
+        }
+        None => None,
+    };
     state.db.update_artifact(&id, title, content_json, save_version).map_err(|e| e.to_string())
 }
 
@@ -2567,6 +3020,7 @@ use tauri::Manager;
 /// URL.
 #[tauri::command]
 pub async fn browser_open(app: tauri::AppHandle, url: String, x: f64, y: f64, width: f64, height: f64) -> Result<String, String> {
+    guard_ipc_egress("browser_open", &url)?;
     browser::open_or_navigate(&app, &url, x, y, width, height)
 }
 
@@ -2581,6 +3035,7 @@ pub async fn browser_set_bounds(app: tauri::AppHandle, x: f64, y: f64, width: f6
 /// `browser_set_bounds` from the pane `ResizeObserver`) when not yet open.
 #[tauri::command]
 pub async fn browser_navigate(app: tauri::AppHandle, url: String) -> Result<String, String> {
+    guard_ipc_egress("browser_navigate", &url)?;
     if app.get_webview(browser::AGENT_BROWSER_LABEL).is_some() {
         browser::navigate(&app, &url)
     } else {
@@ -2610,6 +3065,7 @@ pub async fn browser_close(app: tauri::AppHandle) -> Result<(), String> {
 /// Reader fetch: extract title, excerpt, and top links from a page.
 #[tauri::command]
 pub async fn browser_fetch_markdown(url: String) -> Result<browser::PageSnapshot, String> {
+    guard_ipc_egress("browser_fetch_markdown", &url)?;
     browser::fetch_page_markdown(&url).await
 }
 
@@ -2796,6 +3252,13 @@ pub async fn transcribe_audio(state: State<'_, AppState>, audio_base64: String, 
     body.extend_from_slice(&audio_bytes);
     body.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--{boundary}--\r\n").as_bytes());
     let url = format!("{base_url}/audio/transcriptions");
+    // Deployment egress policy: fail closed before any socket is opened so an
+    // air-gapped install can never ship microphone audio to a remote endpoint.
+    crate::providers::airgap::check_egress_allowed(&url).map_err(|error| {
+        format!(
+            "Transcription blocked by deployment egress policy: {error}. No audio was uploaded (fail-closed)."
+        )
+    })?;
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
     let resp = client.post(&url).header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}")).header(reqwest::header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}")).body(body).send().await.map_err(|e| format!("transcription request failed: {e}"))?;
     let status = resp.status();
@@ -3531,6 +3994,62 @@ pub async fn set_web_search_provider(
     Ok(web_search_config(&state))
 }
 
+/// Fail-closed egress gate for the Settings → Web Search "Test" button.
+///
+/// The button runs the same remote backends as a real search, so every
+/// endpoint the configured provider could contact is checked before a socket
+/// is opened. `defense_airgap` always rejects; `enterprise`/`healthcare_hipaa`
+/// reject unless the endpoint's host is on the egress allowlist.
+fn guard_web_search_egress(provider: &str, keys: &SearchKeys) -> Result<(), String> {
+    const BYOK: [(&str, &str); 4] = [
+        ("tavily", "https://api.tavily.com/search"),
+        ("brave", "https://api.search.brave.com/res/v1/web/search"),
+        ("exa", "https://api.exa.ai/search"),
+        ("serper", "https://google.serper.dev/search"),
+    ];
+    // Keyless tier used by `builtin` and as the `auto` fallback.
+    const KEYLESS: [&str; 3] = [
+        "https://html.duckduckgo.com/html/",
+        "https://lite.duckduckgo.com/lite/",
+        "https://www.bing.com/search",
+    ];
+    // Only the endpoints this configuration can actually reach are checked, so
+    // an `auto` install with no BYOK keys is not blocked by an allowlist that
+    // does not mention Tavily/Exa/Brave.
+    let configured = |id: &str| match id {
+        "tavily" => keys.tavily.is_some(),
+        "brave" => keys.brave.is_some(),
+        "exa" => keys.exa.is_some(),
+        "serper" => keys.serper.is_some(),
+        _ => false,
+    };
+    let mut endpoints: Vec<&str> = Vec::new();
+    match provider {
+        "tavily" | "brave" | "exa" | "serper" => {
+            if let Some((_, url)) = BYOK.iter().find(|(id, _)| *id == provider) {
+                endpoints.push(url);
+            }
+        }
+        "builtin" => endpoints.extend(KEYLESS),
+        _ => {
+            endpoints.extend(KEYLESS);
+            endpoints.extend(
+                BYOK.iter()
+                    .filter(|(id, _)| configured(id))
+                    .map(|(_, url)| *url),
+            );
+        }
+    }
+    for endpoint in endpoints {
+        crate::providers::airgap::check_egress_allowed(endpoint).map_err(|error| {
+            format!(
+                "Web search test blocked by deployment egress policy: {error}. No request was sent (fail-closed)."
+            )
+        })?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn test_web_search(
     state: State<'_, AppState>,
@@ -3540,7 +4059,11 @@ pub async fn test_web_search(
     if query.is_empty() {
         return Err("query must not be empty".into());
     }
-    let (_provider, keys) = load_search_keys(&state);
+    let (provider, keys) = load_search_keys(&state);
+    // Deployment egress policy: the test button exercises the same remote
+    // backends as a real search, so it must pass the same gate before any
+    // socket is opened (air-gapped installs must not leak the query).
+    guard_web_search_egress(&provider, &keys)?;
     let cache = open_web_cache();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -3646,4 +4169,236 @@ pub async fn uninstall_local_ai(
         .uninstall(Some(&app), &state.db, &state.secrets)
 }
 
+// ---------------------------------------------------------------------------
+// Refactor regression guards: stream/approval RAII, artifact HTML hardening,
+// deployment-profile persistence and atomic artifact versions.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod ref_hardening_tests {
+    use super::*;
+    use crate::providers::airgap::{AirGapGuard, DeploymentProfile};
+    use crate::{ActiveStreamGuard, ActiveStreams, PendingApprovalGuard, PendingApprovals};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
+    fn empty_streams() -> ActiveStreams {
+        Arc::new(Mutex::new(HashMap::new()))
+    }
+
+    #[test]
+    fn stream_guard_cleans_up_on_release_and_on_drop() {
+        let streams = empty_streams();
+        let mut guard = ActiveStreamGuard::try_register(streams.clone(), "conv-1")
+            .expect("first turn claims the conversation");
+        assert!(
+            ActiveStreamGuard::try_register(streams.clone(), "conv-1").is_err(),
+            "a concurrent turn must be rejected while the guard is alive"
+        );
+        // Explicit release frees the conversation before the terminal event.
+        guard.release();
+        assert!(streams.lock().unwrap().is_empty());
+        drop(guard);
+
+        // An early return / panic / aborted task drops the guard instead.
+        let abandoned = ActiveStreamGuard::try_register(streams.clone(), "conv-1").unwrap();
+        drop(abandoned);
+        assert!(
+            streams.lock().unwrap().is_empty(),
+            "dropping the guard must never leak a permanent busy entry"
+        );
+        assert!(ActiveStreamGuard::try_register(streams, "conv-1").is_ok());
+    }
+
+    #[test]
+    fn stale_stream_guard_never_evicts_a_newer_registration() {
+        let streams = empty_streams();
+        let stale = ActiveStreamGuard::try_register(streams.clone(), "conv-1").unwrap();
+        // Simulates `unregister_stream` / a cancellation path freeing the key.
+        streams.lock().unwrap().remove("conv-1");
+        let _newer = ActiveStreamGuard::try_register(streams.clone(), "conv-1")
+            .expect("a newer turn may claim the freed conversation");
+        drop(stale);
+        assert!(
+            streams.lock().unwrap().contains_key("conv-1"),
+            "a late drop from an older generation must not evict the newer turn"
+        );
+    }
+
+    #[test]
+    fn pending_approval_guard_removes_the_sender_on_drop() {
+        let pending: PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, _rx) = tokio::sync::oneshot::channel::<bool>();
+        let guard = PendingApprovalGuard::register(pending.clone(), "req-1", tx);
+        assert_eq!(guard.request_id(), "req-1");
+        assert!(pending.lock().unwrap().contains_key("req-1"));
+        drop(guard);
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "a dropped approval await must not leave a permanent map entry"
+        );
+    }
+
+    #[test]
+    fn artifact_html_hardening_strips_active_content() {
+        let slides = r#"{"slides":[{"title":"T","html":"<div style=\"color:red\"><h1>Hi</h1><script>alert(1)</script><img src=\"shot.png\" onerror=\"alert(2)\"><a href=\"javascript:alert(3)\">x</a></div>"}]}"#;
+        let cleaned =
+            scrub_artifact_content(slides, "slides").expect("active content must be scrubbed");
+        for banned in ["<script", "alert(1)", "onerror", "javascript:"] {
+            assert!(!cleaned.contains(banned), "{banned} survived: {cleaned}");
+        }
+        // Non-dangerous markup, styles and text are preserved verbatim.
+        assert!(cleaned.contains("<h1>Hi</h1>"));
+        assert!(cleaned.contains("color:red"));
+        assert!(cleaned.contains("shot.png"));
+        assert!(cleaned.contains("\"title\":\"T\""));
+    }
+
+    #[test]
+    fn artifact_html_hardening_covers_obfuscated_schemes_and_clean_content() {
+        // Character references are decoded before the scheme is judged.
+        let obfuscated = r#"{"html":"<a href=\"java&#115;cript:alert(1)\">x</a>"}"#;
+        let cleaned = scrub_artifact_content(obfuscated, "doc").expect("must be scrubbed");
+        assert!(!cleaned.contains("href"), "{cleaned}");
+        // Tab/newline splicing is the other classic bypass.
+        let spliced = "{\"html\":\"<a href=\\\"java\\tscript:alert(1)\\\">x</a>\"}";
+        assert!(!scrub_artifact_content(spliced, "doc").unwrap().contains("href"));
+        // Inline documents go with their whole body.
+        let srcdoc = r#"{"html":"<iframe srcdoc=\"<script>alert(1)</script>\"></iframe>"}"#;
+        assert_eq!(
+            scrub_artifact_content(srcdoc, "design").unwrap(),
+            r#"{"html":""}"#
+        );
+        // Remote resource loads are dropped without touching the rest.
+        let link = r#"{"html":"<link rel=stylesheet href=\"https://evil.example/x.css\"><p>ok</p>"}"#;
+        assert_eq!(
+            scrub_artifact_content(link, "design").unwrap(),
+            r#"{"html":"<p>ok</p>"}"#
+        );
+
+        // Untouched content stays byte-identical (no needless version churn)…
+        let clean = r#"{"html":"<h1>Fine &amp; clear</h1><p>3 &lt; 5</p>"}"#;
+        assert!(scrub_artifact_content(clean, "doc").is_none());
+        // …and kinds that never render HTML are never rewritten.
+        assert!(scrub_artifact_content(
+            r#"{"slides":[{"html":"<script>alert(1)</script>"}]}"#,
+            "sheet"
+        )
+        .is_none());
+        // Unparseable JSON is left to the existing error handling.
+        assert!(scrub_artifact_content("{not json <script>", "slides").is_none());
+    }
+
+    #[test]
+    fn artifact_update_and_restore_keep_content_and_versions_in_one_step() {
+        let db = crate::storage::Database::open_in_memory().unwrap();
+        let artifact = db
+            .create_artifact(None, None, "doc", "Title", r#"{"html":"<p>v1</p>"}"#)
+            .unwrap();
+        let updated = db
+            .update_artifact(
+                &artifact.id,
+                None,
+                Some(r#"{"html":"<p>v2</p>"}"#.to_string()),
+                true,
+            )
+            .unwrap();
+        let versions = db.list_artifact_versions(&artifact.id).unwrap();
+        assert_eq!(versions.len(), 2, "update must snapshot exactly one version");
+        assert_eq!(versions[0].content_json, updated.content_json);
+
+        let restored = db
+            .restore_artifact_version(&artifact.id, versions[1].id.as_str())
+            .unwrap();
+        assert_eq!(restored.content_json, r#"{"html":"<p>v1</p>"}"#);
+        assert_eq!(
+            db.get_artifact(&artifact.id).unwrap().unwrap().content_json,
+            r#"{"html":"<p>v1</p>"}"#
+        );
+        let after = db.list_artifact_versions(&artifact.id).unwrap();
+        assert_eq!(after.len(), 3, "restore is itself snapshotted");
+        assert_eq!(after[0].content_json, r#"{"html":"<p>v1</p>"}"#);
+    }
+
+    #[test]
+    fn web_search_test_gate_blocks_air_gap_and_checks_only_reachable_endpoints() {
+        let _lock = crate::providers::airgap::test_state_guard();
+        AirGapGuard::reset();
+        let no_keys = SearchKeys::default();
+        // Standard profile: nothing is blocked.
+        assert!(guard_web_search_egress("auto", &no_keys).is_ok());
+
+        AirGapGuard::set_profile(DeploymentProfile::DefenseAirgap);
+        assert!(
+            guard_web_search_egress("builtin", &no_keys).is_err(),
+            "air-gapped installs must not run a keyless remote search test"
+        );
+        assert!(guard_web_search_egress("tavily", &no_keys).is_err());
+
+        // Allowlist profile: keyless endpoints stay blocked, and a BYOK
+        // endpoint is only checked when a key is actually configured.
+        AirGapGuard::configure(
+            DeploymentProfile::Enterprise,
+            ["api.tavily.com"],
+        );
+        assert!(guard_web_search_egress("builtin", &no_keys).is_err());
+        let tavily_only = SearchKeys { tavily: Some("k".to_string()), ..SearchKeys::default() };
+        assert!(guard_web_search_egress("tavily", &tavily_only).is_ok());
+        assert!(
+            guard_web_search_egress("auto", &no_keys).is_err(),
+            "auto still reaches the keyless tier"
+        );
+        assert_eq!(
+            AirGapGuard::check_egress_allowed("https://auth.openai.com/oauth/token").is_ok(),
+            false,
+            "the ChatGPT OAuth token endpoint is not allowlisted"
+        );
+        AirGapGuard::reset();
+    }
+
+    #[test]
+    fn deployment_profile_round_trips_and_persists_from_the_guard() {
+        let _lock = crate::providers::airgap::test_state_guard();
+        AirGapGuard::reset();
+        AirGapGuard::clear_profile_observer();
+        let db = crate::storage::Database::open_in_memory().unwrap();
+        assert_eq!(db.load_deployment_profile(), None);
+
+        let observer_db = db.clone();
+        AirGapGuard::set_profile_observer(Arc::new(move |profile| {
+            let _ = observer_db.persist_deployment_profile(profile);
+        }));
+        AirGapGuard::set_profile(DeploymentProfile::HealthcareHipaa);
+        assert_eq!(
+            db.load_deployment_profile(),
+            Some(DeploymentProfile::HealthcareHipaa),
+            "every guard change must reach the settings table"
+        );
+
+        AirGapGuard::configure(DeploymentProfile::DefenseAirgap, Vec::<String>::new());
+        assert_eq!(
+            db.load_deployment_profile(),
+            Some(DeploymentProfile::DefenseAirgap)
+        );
+        assert!(
+            crate::local_ai::is_air_gap_mode(),
+            "Local AI must consult the guard, not just the environment"
+        );
+
+        db.set_setting(
+            crate::storage::DEPLOYMENT_ALLOWLIST_SETTING,
+            "api.acme.com, .internal.acme.com;\nthird.example",
+        )
+        .unwrap();
+        assert_eq!(
+            db.load_deployment_allowlist(),
+            vec![
+                "api.acme.com".to_string(),
+                ".internal.acme.com".to_string(),
+                "third.example".to_string()
+            ]
+        );
+
+        AirGapGuard::clear_profile_observer();
+        AirGapGuard::reset();
+    }
+}

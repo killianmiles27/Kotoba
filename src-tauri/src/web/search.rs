@@ -234,7 +234,7 @@ const RELEVANCE_STOPWORDS: &[&str] = &[
 pub fn relevance_content_tokens(query: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut current = String::new();
-    let mut flush = |tokens: &mut Vec<String>, current: &mut String| {
+    let flush = |tokens: &mut Vec<String>, current: &mut String| {
         if current.len() >= 3 && !RELEVANCE_STOPWORDS.contains(&current.as_str()) {
             tokens.push(current.clone());
         }
@@ -1129,7 +1129,7 @@ pub async fn search_hn(
         qp.append_pair("tags", "story");
         qp.append_pair("hitsPerPage", &(options.max_n() * 2).to_string());
     }
-    let value = get_json(
+    let value = get_json_backoff(
         "hackernews",
         client.get(endpoint).header("Accept", "application/json"),
     )
@@ -1171,7 +1171,7 @@ pub async fn search_wiki(
         qp.append_pair("srsearch", options.query.trim());
         qp.append_pair("srlimit", &options.max_n().to_string());
     }
-    let value = get_json(
+    let value = get_json_backoff(
         "wikipedia",
         client.get(endpoint).header("Accept", "application/json"),
     )
@@ -1215,12 +1215,13 @@ pub async fn search_crossref(
         qp.append_pair("rows", &options.max_n().to_string());
         qp.append_pair("select", "title,DOI,URL,abstract,published,created");
     }
-    let value = get_json(
+    let value = get_json_backoff(
         "crossref",
         client
             .get(endpoint)
             .header("Accept", "application/json, application/vnd.crossref.unixref+xml")
-            .header("User-Agent", "Kotoba-Research/1.0 (mailto:research@kotoba.invalid)"),
+            .header("User-Agent", "Kotoba-Research/1.0 (mailto:research@kotoba.invalid)")
+            .timeout(std::time::Duration::from_secs(12)),
     )
     .await?;
     let mut hits = Vec::new();
@@ -1279,20 +1280,15 @@ pub async fn search_arxiv(
         qp.append_pair("start", "0");
         qp.append_pair("max_results", "5");
     }
-    let response = client
-        .get(endpoint)
-        .header("Accept", "application/atom+xml")
-        .header("User-Agent", "Kotoba-Research/1.0")
-        .send()
-        .await
-        .map_err(|e| format!("arxiv: request failed: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("arxiv: http {}", response.status()));
-    }
-    let xml = response
-        .text()
-        .await
-        .map_err(|e| format!("arxiv: bad body: {e}"))?;
+    let xml = get_text_backoff(
+        "arxiv",
+        client
+            .get(endpoint)
+            .header("Accept", "application/atom+xml")
+            .header("User-Agent", "Kotoba-Research/1.0")
+            .timeout(std::time::Duration::from_secs(12)),
+    )
+    .await?;
     Ok(parse_arxiv_atom(&xml, 5))
 }
 
@@ -1388,8 +1384,878 @@ fn crossref_date(item: &Value) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Keyless primary-source verticals (intent-routed, fetched in parallel)
+// ---------------------------------------------------------------------------
+
+/// Which keyless primary-source verticals a query should consult. This is a
+/// pure function so routing can be unit-tested without any network access.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrimaryIntent {
+    pub openalex: bool,
+    pub crossref: bool,
+    pub pubmed: bool,
+    pub arxiv: bool,
+    pub sec_edgar: bool,
+    pub eurlex: bool,
+    pub uk_legislation: bool,
+    pub wikipedia: bool,
+    pub wikidata: bool,
+    pub hn: bool,
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}
+
+/// Route a query to the specialist endpoints that can actually answer it.
+/// General search always runs independently; this only adds primary sources.
+pub fn primary_source_intents(query: &str) -> PrimaryIntent {
+    let l = query.trim().to_ascii_lowercase();
+    let academic = wants_crossref(query);
+    let broad_academic = wants_academic(query);
+    let medical = contains_any(
+        &l,
+        &["pubmed", "pmid", "pmc", "clinical", "randomi", "trial", "patient",
+          "disease", "drug", "cancer", "medicine", "medical", "health", "treatment",
+          "meta-analysis", "systematic review"],
+    );
+    PrimaryIntent {
+        openalex: academic || broad_academic,
+        crossref: academic,
+        pubmed: academic && medical,
+        arxiv: broad_academic || academic,
+        sec_edgar: contains_any(
+            &l,
+            &["sec ", "sec filing", "sec filings", "edgar", "10-k", "10-q", "8-k",
+              "cik", "form 10", "proxy statement", "sec.gov", "annual filing"],
+        ),
+        eurlex: contains_any(
+            &l,
+            &["eur-lex", "eurlex", "celex", "european union", "eu directive",
+              "eu regulation", "european commission", "european parliament", "eu law",
+              "gdpr", "european court of justice"],
+        ),
+        uk_legislation: contains_any(
+            &l,
+            &["legislation.gov.uk", "uk statute", "uk act", "uk law", "act of parliament",
+              "ukpga", "public general act", "statutory instrument", "uk legislation"],
+        ),
+        wikipedia: wants_wiki(query) || l.contains("wikidata"),
+        wikidata: contains_any(&l, &["wikidata", "q-id", "qid", "entity id", "knowledge graph"]),
+        hn: wants_hn(query),
+    }
+}
+
+/// Build an endpoint URL with query parameters without hand-concatenation.
+fn endpoint(base: &str, pairs: &[(&str, &str)]) -> Result<Url, String> {
+    let mut url = Url::parse(base).map_err(|e| format!("bad endpoint {base}: {e}"))?;
+    {
+        let mut qp = url.query_pairs_mut();
+        for (k, v) in pairs {
+            qp.append_pair(k, v);
+        }
+    }
+    Ok(url)
+}
+
+/// Retry a cloneable request on HTTP 429 with Retry-After / exponential
+/// backoff. All keyless verticals go through this so one polite 429 does not
+/// silently remove an entire source class from the fused result.
+async fn get_json_backoff(name: &str, request: reqwest::RequestBuilder) -> Result<Value, String> {
+    let builder = request;
+    for attempt in 0..3u32 {
+        let req = builder
+            .try_clone()
+            .ok_or_else(|| format!("{name}: request body cannot be retried"))?;
+        let response = req.send().await.map_err(|e| format!("{name}: request failed: {e}"))?;
+        if response.status().as_u16() == 429 {
+            let header_delay = crate::web::extract::retry_after_from_headers(response.headers());
+            let delay = if header_delay.is_zero() {
+                std::time::Duration::from_secs(1u64 << attempt)
+            } else {
+                header_delay
+            };
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(format!("{name}: http {}", response.status()));
+        }
+        return response
+            .json::<Value>()
+            .await
+            .map_err(|e| format!("{name}: bad json: {e}"));
+    }
+    Err(format!("{name}: rate limited after 3 attempts"))
+}
+
+async fn get_text_backoff(name: &str, request: reqwest::RequestBuilder) -> Result<String, String> {
+    let builder = request;
+    for attempt in 0..3u32 {
+        let req = builder
+            .try_clone()
+            .ok_or_else(|| format!("{name}: request body cannot be retried"))?;
+        let response = req.send().await.map_err(|e| format!("{name}: request failed: {e}"))?;
+        if response.status().as_u16() == 429 {
+            let header_delay = crate::web::extract::retry_after_from_headers(response.headers());
+            let delay = if header_delay.is_zero() {
+                std::time::Duration::from_secs(1u64 << attempt)
+            } else {
+                header_delay
+            };
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(format!("{name}: http {}", response.status()));
+        }
+        return response
+            .text()
+            .await
+            .map_err(|e| format!("{name}: bad body: {e}"));
+    }
+    Err(format!("{name}: rate limited after 3 attempts"))
+}
+
+/// Reconstruct an abstract from OpenAlex's inverted index
+/// (`{"word": [positions]}`), in position order.
+pub fn openalex_abstract(index: Option<&Value>) -> String {
+    let Some(Value::Object(map)) = index else { return String::new() };
+    let mut words: Vec<(usize, &str)> = Vec::new();
+    for (word, positions) in map {
+        if let Some(items) = positions.as_array() {
+            for pos in items.iter().filter_map(Value::as_u64) {
+                words.push((pos as usize, word.as_str()));
+            }
+        }
+    }
+    words.sort_by_key(|(pos, _)| *pos);
+    words
+        .into_iter()
+        .map(|(_, w)| w)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// OpenAlex works API: broad scholarly coverage with DOI, citation count,
+/// publication venue and inverted-index abstract.
+pub async fn search_openalex(
+    client: &reqwest::Client,
+    options: &SearchOptions,
+) -> Result<Vec<SearchHit>, String> {
+    let url = endpoint(
+        "https://api.openalex.org/works",
+        &[
+            ("search", options.query.trim()),
+            ("per-page", &options.max_n().to_string()),
+            ("mailto", "research@kotoba.invalid"),
+        ],
+    )?;
+    let value = get_json_backoff(
+        "openalex",
+        client
+            .get(url)
+            .header("Accept", "application/json")
+            .header("User-Agent", "Kotoba-Research/1.0 (research@kotoba.invalid)")
+            .timeout(std::time::Duration::from_secs(12)),
+    )
+    .await?;
+    let mut hits = Vec::new();
+    if let Some(items) = value.get("results").and_then(Value::as_array) {
+        for item in items {
+            let title = item
+                .get("display_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if title.is_empty() {
+                continue;
+            }
+            let doi = item.get("doi").and_then(Value::as_str).unwrap_or_default();
+            let url = item
+                .get("primary_location")
+                .and_then(|p| p.get("landing_page_url"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| if doi.is_empty() { None } else { Some(format!("https://doi.org/{}", doi.trim_start_matches("https://doi.org/"))) })
+                .unwrap_or_else(|| item.get("id").and_then(Value::as_str).unwrap_or("").to_string());
+            if url.is_empty() {
+                continue;
+            }
+            let abstract_text = openalex_abstract(item.get("abstract_inverted_index"));
+            let venue = item
+                .get("primary_location")
+                .and_then(|p| p.get("source"))
+                .and_then(|s| s.get("display_name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let citations = item.get("cited_by_count").and_then(Value::as_u64).unwrap_or(0);
+            let year = item
+                .get("publication_year")
+                .and_then(Value::as_u64)
+                .map(|y| y.to_string())
+                .unwrap_or_default();
+            let mut content = abstract_text.clone();
+            if !venue.is_empty() {
+                content.push_str(&format!("\nVenue: {venue}"));
+            }
+            if doi.is_empty() {
+                if let Some(id) = item.get("id").and_then(Value::as_str) {
+                    content.push_str(&format!("\nOpenAlex: {id}"));
+                }
+            } else {
+                content.push_str(&format!("\nDOI: {doi}"));
+            }
+            content.push_str(&format!("\nCited by: {citations}"));
+            hits.push(make_hit(
+                title,
+                url,
+                abstract_text,
+                year,
+                "openalex",
+                Some(content),
+            ));
+        }
+    }
+    Ok(dedup_hits(hits))
+}
+
+/// IDs returned by NCBI ESearch (`esearchresult.idlist`).
+pub fn ncbi_esearch_ids(value: &Value) -> Vec<String> {
+    value
+        .get("esearchresult")
+        .and_then(|r| r.get("idlist"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .take(20)
+        .map(str::to_string)
+        .collect()
+}
+
+async fn ncbi_ids(client: &reqwest::Client, db: &str, query: &str, n: usize) -> Result<Vec<String>, String> {
+    let url = endpoint(
+        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
+        &[
+            ("db", db),
+            ("term", query),
+            ("retmax", &n.to_string()),
+            ("retmode", "json"),
+            ("tool", "kotoba"),
+            ("email", "research@kotoba.invalid"),
+        ],
+    )?;
+    let value = get_json_backoff(
+        "ncbi-esearch",
+        client
+            .get(url)
+            .header("Accept", "application/json")
+            .timeout(std::time::Duration::from_secs(12)),
+    )
+    .await?;
+    Ok(ncbi_esearch_ids(&value))
+}
+
+/// Parse an NCBI ESummary payload into hits. `db` is `"pubmed"` or
+/// `"pmc"`; the two differ only in their canonical article URL.
+pub fn parse_ncbi_esummary(value: &Value, db: &str, max: usize) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    let Some(result) = value.get("result") else { return hits };
+    let Some(uids) = result.get("uids").and_then(Value::as_array) else { return hits };
+    for uid in uids.iter().filter_map(Value::as_str).take(max) {
+        let Some(item) = result.get(uid) else { continue };
+        let title = item.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let pubdate = item.get("pubdate").and_then(Value::as_str).unwrap_or("");
+        let date: String = pubdate.chars().take(4).collect::<String>();
+        let date = if date.len() == 4 && date.bytes().all(|b| b.is_ascii_digit()) { date } else { String::new() };
+        let journal = item
+            .get("fulljournalname")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("source").and_then(Value::as_str))
+            .unwrap_or_default();
+        let authors: Vec<String> = item
+            .get("authors")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.get("name").and_then(Value::as_str))
+            .take(6)
+            .map(str::to_string)
+            .collect();
+        let doi = item
+            .get("articleids")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|id| id.get("idtype").and_then(Value::as_str) == Some("doi"))
+            .and_then(|id| id.get("value").and_then(Value::as_str))
+            .unwrap_or_default();
+        let url = if db == "pmc" {
+            format!("https://www.ncbi.nlm.nih.gov/pmc/articles/PMC{uid}/")
+        } else {
+            format!("https://pubmed.ncbi.nlm.nih.gov/{uid}/")
+        };
+        let mut snippet = String::new();
+        if !journal.is_empty() {
+            snippet.push_str(journal);
+        }
+        if !authors.is_empty() {
+            if !snippet.is_empty() {
+                snippet.push_str(" — ");
+            }
+            snippet.push_str(&authors.join(", "));
+        }
+        if !doi.is_empty() {
+            snippet.push_str(&format!(" DOI: {doi}"));
+        }
+        let mut content = snippet.clone();
+        if !doi.is_empty() {
+            content.push_str(&format!("\nhttps://doi.org/{doi}"));
+        }
+        hits.push(make_hit(
+            title,
+            url,
+            snippet,
+            date,
+            if db == "pmc" { "pmc" } else { "pubmed" },
+            Some(content),
+        ));
+    }
+    dedup_hits(hits)
+}
+
+async fn ncbi_summaries(
+    client: &reqwest::Client,
+    db: &str,
+    ids: &[String],
+    max: usize,
+) -> Result<Vec<SearchHit>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = endpoint(
+        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi",
+        &[
+            ("db", db),
+            ("id", &ids.join(",")),
+            ("retmode", "json"),
+            ("tool", "kotoba"),
+            ("email", "research@kotoba.invalid"),
+        ],
+    )?;
+    let value = get_json_backoff(
+        "ncbi-esummary",
+        client
+            .get(url)
+            .header("Accept", "application/json")
+            .timeout(std::time::Duration::from_secs(12)),
+    )
+    .await?;
+    Ok(parse_ncbi_esummary(&value, db, max))
+}
+
+/// PubMed + PubMed Central, searched together so abstracts and open full
+/// text are both available for evidence ingestion.
+pub async fn search_pubmed(
+    client: &reqwest::Client,
+    options: &SearchOptions,
+) -> Result<Vec<SearchHit>, String> {
+    let n = options.max_n().min(8);
+    let (pmids, pmcids) = tokio::join!(
+        ncbi_ids(client, "pubmed", options.query.trim(), n),
+        ncbi_ids(client, "pmc", options.query.trim(), n),
+    );
+    let mut notes = Vec::new();
+    let pmids = pmids.unwrap_or_else(|e| { notes.push(e); Vec::new() });
+    let pmcids = pmcids.unwrap_or_else(|e| { notes.push(e); Vec::new() });
+    let (pubmed, pmc) = tokio::join!(
+        ncbi_summaries(client, "pubmed", &pmids, n),
+        ncbi_summaries(client, "pmc", &pmcids, n),
+    );
+    let mut hits = pubmed.unwrap_or_default();
+    hits.extend(pmc.unwrap_or_default());
+    if hits.is_empty() && !notes.is_empty() {
+        return Err(format!("pubmed: {}", notes.join("; ")));
+    }
+    Ok(dedup_hits(hits))
+}
+
+/// Parse SEC EDGAR full-text search hits. Forms, filing dates, CIK and
+/// accession numbers become canonical `archives/edgar/data/...` URLs when
+/// the payload carries them, otherwise an official browse-edgar URL.
+pub fn parse_sec_edgar(value: &Value, max: usize) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    let Some(items) = value
+        .get("hits")
+        .and_then(|h| h.get("hits"))
+        .and_then(Value::as_array)
+    else {
+        return hits;
+    };
+    for item in items.iter().take(max) {
+        let src = item.get("_source").unwrap_or(item);
+        let entity = src
+            .get("display_names")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .or_else(|| src.get("entity_name").and_then(Value::as_str))
+            .unwrap_or_default();
+        let form = src.get("form_type").and_then(Value::as_str).unwrap_or("filing");
+        let file_date = src.get("file_date").and_then(Value::as_str).unwrap_or_default();
+        let period = src
+            .get("period_of_report")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let id = item.get("_id").and_then(Value::as_str).unwrap_or_default();
+        let id_parts: Vec<&str> = id.split(',').collect();
+        let cik = src
+            .get("cik")
+            .and_then(Value::as_str)
+            .or_else(|| id_parts.first().copied())
+            .unwrap_or_default();
+        let accession = src
+            .get("accession_number")
+            .and_then(Value::as_str)
+            .or_else(|| id_parts.get(1).copied())
+            .unwrap_or_default();
+        let primary = src
+            .get("primary_document")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let url = if !cik.is_empty() && !accession.is_empty() && !primary.is_empty() {
+            format!(
+                "https://www.sec.gov/Archives/edgar/data/{}/{}/{}",
+                cik.trim_start_matches('0'),
+                accession.replace('-', ""),
+                primary
+            )
+        } else {
+            endpoint(
+                "https://www.sec.gov/cgi-bin/browse-edgar",
+                &[("action", "getcompany"), ("company", entity), ("type", form)],
+            )
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| "https://www.sec.gov/edgar/search/".to_string())
+        };
+        let title = if entity.is_empty() {
+            format!("SEC {form} {file_date}")
+        } else {
+            format!("{entity} — {form} ({file_date})")
+        };
+        let snippet = format!(
+            "Filed {file_date}; period {period}; form {form}; CIK {cik}; accession {accession}."
+        );
+        hits.push(make_hit(title, url, snippet, file_date.to_string(), "sec-edgar", None));
+    }
+    dedup_hits(hits)
+}
+
+/// SEC EDGAR full-text search API (keyless; requires a descriptive UA).
+pub async fn search_sec_edgar(
+    client: &reqwest::Client,
+    options: &SearchOptions,
+) -> Result<Vec<SearchHit>, String> {
+    let url = endpoint(
+        "https://efts.sec.gov/LATEST/search-index",
+        &[
+            ("q", options.query.trim()),
+            ("forms", "10-K,10-Q,8-K,S-1"),
+            ("dateRange", "custom"),
+        ],
+    )?;
+    let value = get_json_backoff(
+        "sec-edgar",
+        client
+            .get(url)
+            .header("Accept", "application/json")
+            .header("User-Agent", "Kotoba Research research@kotoba.invalid")
+            .timeout(std::time::Duration::from_secs(12)),
+    )
+    .await?;
+    Ok(parse_sec_edgar(&value, options.max_n()))
+}
+
+/// Parse EUR-Lex quick-search result anchors into canonical CELEX URLs.
+pub fn parse_eurlex_html(html: &str, max: usize) -> Vec<SearchHit> {
+    let lower = html.to_ascii_lowercase();
+    let base = Url::parse("https://eur-lex.europa.eu").expect("static base");
+    let mut hits = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<a") {
+        let start = pos + rel;
+        let Some(gt_rel) = lower[start..].find('>') else { break };
+        let gt = start + gt_rel;
+        let tag = &lower[start..=gt];
+        let Some(href) = extract_href_attr(&html[start..=gt], tag) else {
+            pos = gt + 1;
+            continue;
+        };
+        if !href.to_ascii_lowercase().contains("celex") && !href.to_ascii_lowercase().contains("/legal-content/") {
+            pos = gt + 1;
+            continue;
+        }
+        let Some(close_rel) = lower[gt..].find("</a>") else { break };
+        let title = crate::web::extract::strip_tags(&crate::web::extract::decode_entities(
+            &html[gt + 1..gt + close_rel],
+        ));
+        if title.len() < 8 {
+            pos = gt + close_rel + 4;
+            continue;
+        }
+        let url = base.join(&href).map(|u| u.to_string()).unwrap_or(href);
+        hits.push(make_hit(title, url, String::new(), String::new(), "eurlex", None));
+        pos = gt + close_rel + 4;
+        if hits.len() >= max {
+            break;
+        }
+    }
+    dedup_hits(hits)
+}
+
+/// EUR-Lex quick search (EU law, CELEX identifiers, GDPR, directives).
+pub async fn search_eurlex(
+    client: &reqwest::Client,
+    options: &SearchOptions,
+) -> Result<Vec<SearchHit>, String> {
+    let url = endpoint(
+        "https://eur-lex.europa.eu/search.html",
+        &[
+            ("scope", "EURLEX"),
+            ("text", options.query.trim()),
+            ("lang", "en"),
+            ("type", "quick"),
+        ],
+    )?;
+    let html = get_text_backoff(
+        "eurlex",
+        client
+            .get(url)
+            .header("Accept", "text/html")
+            .header("User-Agent", "Kotoba-Research/1.0")
+            .timeout(std::time::Duration::from_secs(12)),
+    )
+    .await?;
+    Ok(parse_eurlex_html(&html, options.max_n()))
+}
+
+/// Parse legislation.gov.uk search-result anchors into official URLs.
+pub fn parse_legislation_gov_uk_html(html: &str, max: usize) -> Vec<SearchHit> {
+    let lower = html.to_ascii_lowercase();
+    let base = Url::parse("https://www.legislation.gov.uk").expect("static base");
+    let mut hits = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<a") {
+        let start = pos + rel;
+        let Some(gt_rel) = lower[start..].find('>') else { break };
+        let gt = start + gt_rel;
+        let tag = &lower[start..=gt];
+        let Some(href) = extract_href_attr(&html[start..=gt], tag) else {
+            pos = gt + 1;
+            continue;
+        };
+        let h = href.to_ascii_lowercase();
+        if !(h.contains("/ukpga/") || h.contains("/uksi/") || h.contains("/ukppa/") || h.contains("/asp/")) {
+            pos = gt + 1;
+            continue;
+        }
+        let Some(close_rel) = lower[gt..].find("</a>") else { break };
+        let title = crate::web::extract::strip_tags(&crate::web::extract::decode_entities(
+            &html[gt + 1..gt + close_rel],
+        ));
+        if title.len() < 8 {
+            pos = gt + close_rel + 4;
+            continue;
+        }
+        let url = base.join(&href).map(|u| u.to_string()).unwrap_or(href);
+        hits.push(make_hit(title, url, String::new(), String::new(), "legislation.gov.uk", None));
+        pos = gt + close_rel + 4;
+        if hits.len() >= max {
+            break;
+        }
+    }
+    dedup_hits(hits)
+}
+
+/// UK primary legislation search (legislation.gov.uk).
+pub async fn search_legislation_gov_uk(
+    client: &reqwest::Client,
+    options: &SearchOptions,
+) -> Result<Vec<SearchHit>, String> {
+    let url = endpoint(
+        "https://www.legislation.gov.uk/search",
+        &[("query", options.query.trim())],
+    )?;
+    let html = get_text_backoff(
+        "legislation.gov.uk",
+        client
+            .get(url)
+            .header("Accept", "text/html")
+            .header("User-Agent", "Kotoba-Research/1.0")
+            .timeout(std::time::Duration::from_secs(12)),
+    )
+    .await?;
+    Ok(parse_legislation_gov_uk_html(&html, options.max_n()))
+}
+
+/// Parse Wikidata `wbsearchentities` results.
+pub fn parse_wikidata(value: &Value, max: usize) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    if let Some(items) = value.get("search").and_then(Value::as_array) {
+        for item in items.iter().take(max) {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+            let title = item.get("label").and_then(Value::as_str).unwrap_or_default();
+            if id.is_empty() || title.is_empty() {
+                continue;
+            }
+            let description = item.get("description").and_then(Value::as_str).unwrap_or("");
+            let url = item
+                .get("concepturi")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("https://www.wikidata.org/wiki/{id}"));
+            hits.push(make_hit(
+                format!("{title} ({id})"),
+                url,
+                description.to_string(),
+                String::new(),
+                "wikidata",
+                if description.is_empty() { None } else { Some(description.to_string()) },
+            ));
+        }
+    }
+    dedup_hits(hits)
+}
+
+/// Wikidata entity search for knowledge-graph / identifier questions.
+pub async fn search_wikidata(
+    client: &reqwest::Client,
+    options: &SearchOptions,
+) -> Result<Vec<SearchHit>, String> {
+    let url = endpoint(
+        "https://www.wikidata.org/w/api.php",
+        &[
+            ("action", "wbsearchentities"),
+            ("search", options.query.trim()),
+            ("language", "en"),
+            ("uselang", "en"),
+            ("format", "json"),
+            ("limit", &options.max_n().to_string()),
+        ],
+    )?;
+    let value = get_json_backoff(
+        "wikidata",
+        client
+            .get(url)
+            .header("Accept", "application/json")
+            .header("User-Agent", "Kotoba-Research/1.0")
+            .timeout(std::time::Duration::from_secs(12)),
+    )
+    .await?;
+    Ok(parse_wikidata(&value, options.max_n()))
+}
+
+// ---------------------------------------------------------------------------
+// Local fusion: canonical dedup + BM25 + authority + freshness reranking
+// ---------------------------------------------------------------------------
+
+/// Primary-source authority multiplier. Specialist APIs outrank generic
+/// aggregators on ties; `.gov` / `.edu` and known journals also score.
+pub fn authority_score(source: &str, url: &str) -> f64 {
+    let host = host_of(url).unwrap_or_default().to_ascii_lowercase();
+    let specialist = match source {
+        "sec-edgar" | "eurlex" | "legislation.gov.uk" => 0.30,
+        "pubmed" | "pmc" | "crossref" | "openalex" => 0.24,
+        "arxiv" | "wikidata" | "wikipedia" => 0.16,
+        "hackernews" => 0.06,
+        _ => 0.0,
+    };
+    let host_bonus = if host.ends_with(".gov") || host.ends_with(".edu")
+        || host == "pubmed.ncbi.nlm.nih.gov" || host.ends_with(".ncbi.nlm.nih.gov")
+        || host == "sec.gov" || host.ends_with(".europa.eu")
+        || host == "legislation.gov.uk" || host == "nejm.org"
+        || host == "nature.com" || host == "thelancet.com"
+    {
+        0.10
+    } else {
+        0.0
+    };
+    specialist + host_bonus
+}
+
+/// Freshness score in `0..=0.12`; recent primary sources get a small boost
+/// and a missing/unparseable date is neutral (0.0), never penalised.
+pub fn freshness_score(date: &str, now_secs: i64) -> f64 {
+    let year: i64 = date
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .unwrap_or(0);
+    if !(1990..=2100).contains(&year) {
+        return 0.0;
+    }
+    let age_days = (now_secs - (year as i64 - 1970) * 31_536_000).max(0) as f64 / 86_400.0;
+    0.50 * (-age_days / (365.0 * 3.0)).exp()
+}
+
+/// De-duplicate by canonical URL, keeping the *richest* record (longest
+/// content/snippet, then the most authoritative source) rather than simply
+/// the first. This keeps OpenAlex abstracts when DDG returns a bare link.
+pub fn dedup_hits_prefer_richest(hits: Vec<SearchHit>) -> Vec<SearchHit> {
+    let mut best: Vec<(String, SearchHit)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for hit in hits {
+        let key = canonical_url_key(&hit.url);
+        let richness = |h: &SearchHit| {
+            (h.content.as_deref().unwrap_or("").chars().count()
+                + h.snippet.chars().count()
+                + if h.date.is_empty() { 0 } else { 20 }) as f64
+                + authority_score(&h.source, &h.url) * 100.0
+        };
+        match index.get(&key).copied() {
+            Some(i) if richness(&hit) <= richness(&best[i].1) => {}
+            Some(i) => best[i].1 = hit,
+            None => {
+                index.insert(key.clone(), best.len());
+                best.push((key, hit));
+            }
+        }
+    }
+    best.into_iter().map(|(_, hit)| hit).collect()
+}
+
+/// Additive ranking weights on top of the RRF order (which is already
+/// encoded in input positions). BM25 is computed locally over token
+/// frequencies with IDF across the candidate set; no model or API needed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct RankingWeights {
+    pub rrf: f64,
+    pub bm25: f64,
+    pub authority: f64,
+    pub freshness: f64,
+}
+
+impl Default for RankingWeights {
+    fn default() -> Self {
+        Self { rrf: 0.12, bm25: 0.43, authority: 0.20, freshness: 0.25 }
+    }
+}
+
+/// Re-rank a fused hit list using BM25 over title/snippet/content plus
+/// primary-source authority and freshness. Ties keep RRF order.
+pub fn rerank_primary_sources(query: &str, hits: Vec<SearchHit>) -> Vec<SearchHit> {
+    rerank_primary_sources_with(query, hits, RankingWeights::default(), None)
+}
+
+/// Weight-configurable variant; `now_secs` overrides the freshness clock for
+/// deterministic tests (`None` uses `chrono::Utc::now()`).
+pub fn rerank_primary_sources_with(
+    query: &str,
+    hits: Vec<SearchHit>,
+    weights: RankingWeights,
+    now_secs: Option<i64>,
+) -> Vec<SearchHit> {
+    if hits.len() <= 1 {
+        return hits;
+    }
+    let now = now_secs.unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let tokens: Vec<String> = relevance_content_tokens(query)
+        .into_iter()
+        .filter(|t| t.chars().count() >= 3)
+        .collect();
+    let n = hits.len() as f64;
+    let mut df: HashMap<String, usize> = HashMap::new();
+    for token in &tokens {
+        let count = hits
+            .iter()
+            .filter(|h| {
+                let hay = format!("{} {} {}", h.title, h.snippet, h.content.as_deref().unwrap_or("")).to_ascii_lowercase();
+                contains_word(&hay, token)
+            })
+            .count();
+        df.insert(token.clone(), count);
+    }
+    let mut scored: Vec<(usize, f64, SearchHit)> = Vec::with_capacity(hits.len());
+    for (idx, hit) in hits.into_iter().enumerate() {
+        let title = hit.title.to_ascii_lowercase();
+        let body = format!(
+            "{} {}",
+            hit.snippet.to_ascii_lowercase(),
+            hit.content.as_deref().unwrap_or("").to_ascii_lowercase()
+        );
+        let mut bm25 = 0.0;
+        for token in &tokens {
+            let tf = title.matches(token).count() * 3 + body.matches(token).count();
+            if tf == 0 {
+                continue;
+            }
+            let d = *df.get(token).unwrap_or(&0) as f64;
+            let idf = (1.0 + (n - d + 0.5) / (d + 0.5)).ln().max(0.0);
+            bm25 += idf * (tf as f64 * 2.25) / (tf as f64 + 1.2 * (0.25 + 0.75 * 3.0));
+        }
+        let max_possible: f64 = tokens
+            .iter()
+            .map(|t| {
+                let d = *df.get(t).unwrap_or(&0) as f64;
+                (1.0 + (n - d + 0.5) / (d + 0.5)).ln().max(0.0) * 2.25 / 4.05
+            })
+            .sum();
+        let bm25_norm = if max_possible > 0.0 { (bm25 / max_possible).min(1.0) } else { 0.0 };
+        // A deliberately flat RRF prior: fusion order breaks ties, but a
+        // strong primary-source/freshness signal can legitimately leapfrog.
+        let rrf = 1.0 / (1.0 + 0.5 * idx as f64);
+        let auth = authority_score(&hit.source, &hit.url);
+        let fresh = freshness_score(&hit.date, now);
+        let score = weights.rrf * rrf
+            + weights.bm25 * bm25_norm
+            + weights.authority * auth
+            + weights.freshness * fresh;
+        scored.push((idx, score, hit));
+    }
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
+    scored.into_iter().map(|(_, _, h)| h).collect()
+}
+
+/// Full local fusion: RRF → canonical dedup → lexical relevance filter →
+/// BM25/authority/freshness rerank → per-host diversity cap → top-`max`.
+pub fn fuse_and_rank(query: &str, lists: &[Vec<SearchHit>], max: usize) -> Vec<SearchHit> {
+    let merged = rrf_merge(lists, RRF_K);
+    let deduped = dedup_hits_prefer_richest(merged);
+    let filtered = rerank_and_filter_by_relevance(query, deduped);
+    let ranked = rerank_primary_sources(query, filtered);
+    cap_per_host(ranked, PER_HOST_CAP).into_iter().take(max).collect()
+}
+
+// ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
+
+/// Append one adapter's result to the fusion lists, recording a note for
+/// empty/failed sources. `empty_flag` lets the DDG-lite fallback notice an
+/// empty primary DDG response.
+fn collect_source_result(
+    label: &str,
+    result: Result<Vec<SearchHit>, String>,
+    lists: &mut Vec<Vec<SearchHit>>,
+    notes: &mut Vec<String>,
+    empty_flag: &mut bool,
+) {
+    match result {
+        Ok(hits) if !hits.is_empty() => {
+            *empty_flag = false;
+            lists.push(hits);
+        }
+        Ok(_) => notes.push(format!("{label}: no results")),
+        Err(e) => notes.push(e),
+    }
+}
 
 /// Run the tiered search router.
 ///
@@ -1422,13 +2288,7 @@ pub async fn search(
     // the entry has aged past the 15-minute TTL.
     if let Ok(Some(entry)) = cache.get_search_cache(&q_key, options.fresh.is_some()) {
         if let Ok(hits) = serde_json::from_str::<Vec<SearchHit>>(&entry.results_json) {
-            let hits: Vec<SearchHit> = cap_per_host(
-                rerank_and_filter_by_relevance(query, dedup_hits(hits)),
-                PER_HOST_CAP,
-            )
-            .into_iter()
-            .take(max)
-            .collect();
+            let hits = fuse_and_rank(query, &[hits], max);
             if !hits.is_empty() {
                 return Ok(SearchOutput {
                     results: hits,
@@ -1441,12 +2301,8 @@ pub async fn search(
     }
 
     let mut notes: Vec<String> = Vec::new();
-    let finalise = |mut hits: Vec<SearchHit>, provider: &str, cache: &WebCache| -> SearchOutput {
-        hits = cap_per_host(
-            rerank_and_filter_by_relevance(query, dedup_hits(hits)),
-            PER_HOST_CAP,
-        );
-        hits.truncate(max);
+    let finalise = |hits: Vec<SearchHit>, provider: &str, cache: &WebCache| -> SearchOutput {
+        let hits = fuse_and_rank(query, &[hits], max);
         if let Ok(json) = serde_json::to_string(&hits) {
             let _ = cache.put_search_cache(&q_key, provider, &json);
         }
@@ -1488,61 +2344,59 @@ pub async fn search(
         }
     }
 
-    // Tier 2: built-in keyless sources. DDG + Bing RSS run concurrently;
-    // intent-triggered sources are collected afterwards.
-    let mut lists: Vec<Vec<SearchHit>> = Vec::new();
-    let (ddg_result, bing_result) = tokio::join!(
+    // Tier 2: every keyless source that the router selects runs in ONE
+    // parallel batch. Specialist primary-source APIs are not an afterthought
+    // behind general results; they enter the same RRF fusion, so their rank
+    // reflects agreement with the general engines and their own authority.
+    let intent = primary_source_intents(query);
+    let no_hits = || Ok::<Vec<SearchHit>, String>(Vec::new());
+    let (
+        ddg_result,
+        bing_result,
+        hn_result,
+        wiki_result,
+        wikidata_result,
+        crossref_result,
+        openalex_result,
+        pubmed_result,
+        arxiv_result,
+        sec_result,
+        eurlex_result,
+        uklaw_result,
+    ) = tokio::join!(
         search_duckduckgo(client, options),
-        search_bing_rss(client, options)
+        search_bing_rss(client, options),
+        async { if intent.hn { search_hn(client, options).await } else { no_hits() } },
+        async { if intent.wikipedia { search_wiki(client, options).await } else { no_hits() } },
+        async { if intent.wikidata { search_wikidata(client, options).await } else { no_hits() } },
+        async { if intent.crossref { search_crossref(client, options).await } else { no_hits() } },
+        async { if intent.openalex { search_openalex(client, options).await } else { no_hits() } },
+        async { if intent.pubmed { search_pubmed(client, options).await } else { no_hits() } },
+        async { if intent.arxiv { search_arxiv(client, options).await } else { no_hits() } },
+        async { if intent.sec_edgar { search_sec_edgar(client, options).await } else { no_hits() } },
+        async { if intent.eurlex { search_eurlex(client, options).await } else { no_hits() } },
+        async { if intent.uk_legislation { search_legislation_gov_uk(client, options).await } else { no_hits() } },
     );
-    // DDG first (tracked separately so the Lite fallback can fire when the
-    // HTML endpoint bot-challenges us with 0 hits).
+
+    let mut lists: Vec<Vec<SearchHit>> = Vec::new();
     let mut ddg_empty = true;
-    match ddg_result {
-        Ok(hits) if !hits.is_empty() => {
-            ddg_empty = false;
-            lists.push(hits);
-        }
-        Ok(_) => notes.push("builtin: empty list".to_string()),
-        Err(e) => notes.push(e),
-    }
-    match bing_result {
-        Ok(hits) if !hits.is_empty() => lists.push(hits),
-        Ok(_) => notes.push("builtin: empty list".to_string()),
-        Err(e) => notes.push(e),
-    }
+    let mut ignored_empty = true;
+    collect_source_result("duckduckgo", ddg_result, &mut lists, &mut notes, &mut ddg_empty);
+    collect_source_result("bing", bing_result, &mut lists, &mut notes, &mut ignored_empty);
+    collect_source_result("hackernews", hn_result, &mut lists, &mut notes, &mut ignored_empty);
+    collect_source_result("wikipedia", wiki_result, &mut lists, &mut notes, &mut ignored_empty);
+    collect_source_result("wikidata", wikidata_result, &mut lists, &mut notes, &mut ignored_empty);
+    collect_source_result("crossref", crossref_result, &mut lists, &mut notes, &mut ignored_empty);
+    collect_source_result("openalex", openalex_result, &mut lists, &mut notes, &mut ignored_empty);
+    collect_source_result("pubmed", pubmed_result, &mut lists, &mut notes, &mut ignored_empty);
+    collect_source_result("arxiv", arxiv_result, &mut lists, &mut notes, &mut ignored_empty);
+    collect_source_result("sec-edgar", sec_result, &mut lists, &mut notes, &mut ignored_empty);
+    collect_source_result("eurlex", eurlex_result, &mut lists, &mut notes, &mut ignored_empty);
+    collect_source_result("legislation.gov.uk", uklaw_result, &mut lists, &mut notes, &mut ignored_empty);
     if ddg_empty {
         match search_ddg_lite(client, options).await {
             Ok(hits) if !hits.is_empty() => lists.push(hits),
             Ok(_) => notes.push("duckduckgo-lite: no results".to_string()),
-            Err(e) => notes.push(e),
-        }
-    }
-    if wants_hn(query) {
-        match search_hn(client, options).await {
-            Ok(hits) if !hits.is_empty() => lists.push(hits),
-            Ok(_) => notes.push("hackernews: no results".to_string()),
-            Err(e) => notes.push(e),
-        }
-    }
-    if wants_wiki(query) {
-        match search_wiki(client, options).await {
-            Ok(hits) if !hits.is_empty() => lists.push(hits),
-            Ok(_) => notes.push("wikipedia: no results".to_string()),
-            Err(e) => notes.push(e),
-        }
-    }
-    if wants_crossref(query) {
-        match search_crossref(client, options).await {
-            Ok(hits) if !hits.is_empty() => lists.push(hits),
-            Ok(_) => notes.push("crossref: no results".to_string()),
-            Err(e) => notes.push(e),
-        }
-    }
-    if wants_academic(query) || wants_crossref(query) {
-        match search_arxiv(client, options).await {
-            Ok(hits) if !hits.is_empty() => lists.push(hits),
-            Ok(_) => notes.push("arxiv: no results".to_string()),
             Err(e) => notes.push(e),
         }
     }
@@ -1555,13 +2409,7 @@ pub async fn search(
             note: Some(notes.join("; ")),
         });
     }
-    let merged: Vec<SearchHit> = cap_per_host(
-        rerank_and_filter_by_relevance(query, rrf_merge(&lists, RRF_K)),
-        PER_HOST_CAP,
-    )
-    .into_iter()
-    .take(max)
-    .collect();
+    let merged = fuse_and_rank(query, &lists, max);
     if let Ok(json) = serde_json::to_string(&merged) {
         let _ = cache.put_search_cache(&q_key, "builtin", &json);
     }
@@ -1828,5 +2676,175 @@ mod tests {
         assert_eq!(token_weight("semaglutide"), 2.0);
         assert_eq!(token_weight("nejm"), 1.0);
         assert_eq!(token_weight("2025"), 1.0);
+    }
+
+    #[test]
+    fn primary_intents_route_each_vertical() {
+        let academic = primary_source_intents("systematic review of semaglutide clinical trial outcomes");
+        assert!(academic.openalex && academic.crossref && academic.pubmed && academic.arxiv);
+        assert!(!academic.sec_edgar && !academic.eurlex);
+
+        let sec = primary_source_intents("Apple 10-K SEC EDGAR filing CIK 320193 revenue");
+        assert!(sec.sec_edgar);
+        assert!(!sec.openalex && !sec.pubmed);
+
+        let eu = primary_source_intents("GDPR Article 17 CELEX EUR-Lex right to erasure");
+        assert!(eu.eurlex);
+        assert!(!eu.sec_edgar);
+
+        let uk = primary_source_intents("Data Protection Act 2018 legislation.gov.uk UK statute");
+        assert!(uk.uk_legislation);
+
+        let wiki = primary_source_intents("wikidata Q42 entity id for Douglas Adams");
+        assert!(wiki.wikidata && wiki.wikipedia);
+
+        let plain = primary_source_intents("how to bake bread");
+        assert_eq!(plain, PrimaryIntent::default());
+    }
+
+    #[test]
+    fn openalex_abstract_inverted_index_reconstructs_in_order() {
+        let index = json!({
+            "models": [1], "sequence": [2], "dominant": [0],
+            "transduction": [3], "are": [4]
+        });
+        assert_eq!(
+            openalex_abstract(Some(&index)),
+            "dominant models sequence transduction are"
+        );
+        assert_eq!(openalex_abstract(None), "");
+        assert_eq!(openalex_abstract(Some(&json!(["bad"]))), "");
+    }
+
+    #[test]
+    fn ncbi_search_and_summary_parsers() {
+        let ids = ncbi_esearch_ids(&json!({"esearchresult":{"idlist":["37952131","123"]}}));
+        assert_eq!(ids, vec!["37952131", "123"]);
+        assert!(ncbi_esearch_ids(&json!({"esearchresult":{}})).is_empty());
+
+        let summary = json!({
+            "result": {
+                "uids": ["37952131"],
+                "37952131": {
+                    "title": "Semaglutide and Cardiovascular Outcomes",
+                    "pubdate": "2023 Nov 11",
+                    "fulljournalname": "The New England journal of medicine",
+                    "authors": [{"name": "Lincoff AM"}, {"name": "Brown-Frandsen K"}],
+                    "articleids": [
+                        {"idtype": "pmid", "value": "37952131"},
+                        {"idtype": "doi", "value": "10.1056/NEJMoa2307563"}
+                    ]
+                }
+            }
+        });
+        let hits = parse_ncbi_esummary(&summary, "pubmed", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source, "pubmed");
+        assert_eq!(hits[0].url, "https://pubmed.ncbi.nlm.nih.gov/37952131/");
+        assert_eq!(hits[0].date, "2023");
+        assert!(hits[0].content.as_deref().unwrap().contains("10.1056/NEJMoa2307563"));
+        let pmc = parse_ncbi_esummary(&summary, "pmc", 5);
+        assert_eq!(pmc[0].source, "pmc");
+        assert!(pmc[0].url.contains("PMC37952131"));
+    }
+
+    #[test]
+    fn sec_edgar_parser_builds_canonical_archive_url() {
+        let value = json!({
+            "hits": {"hits": [{
+                "_id": "320193,0000320193-24-000081",
+                "_source": {
+                    "display_names": ["Apple Inc."],
+                    "form_type": "10-K",
+                    "file_date": "2024-10-31",
+                    "period_of_report": "2024-09-28",
+                    "cik": "320193",
+                    "accession_number": "0000320193-24-000081",
+                    "primary_document": "aapl-20240928.htm"
+                }
+            }]}
+        });
+        let hits = parse_sec_edgar(&value, 8);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source, "sec-edgar");
+        assert_eq!(
+            hits[0].url,
+            "https://www.sec.gov/Archives/edgar/data/320193/000032019324000081/aapl-20240928.htm"
+        );
+        assert_eq!(hits[0].date, "2024-10-31");
+        assert!(hits[0].title.contains("Apple Inc."));
+    }
+
+    #[test]
+    fn eurlex_uk_and_wikidata_parsers_are_offline_safe() {
+        let eu_html = concat!(
+            "<html><body><ul>",
+            "<li><a href=\"/legal-content/EN/TXT/?uri=CELEX%3A32016R0679\">Regulation (EU) 2016/679 (GDPR)</a></li>",
+            "<li><a href=\"/legal-content/EN/TXT/?uri=CELEX%3A32011R0583\">Regulation (EU) No 583/2011</a></li>",
+            "</ul></body></html>"
+        );
+        let eu = parse_eurlex_html(eu_html, 5);
+        assert_eq!(eu.len(), 2);
+        assert_eq!(eu[0].source, "eurlex");
+        assert!(eu[0].url.contains("CELEX%3A32016R0679"));
+
+        let uk_html = concat!(
+            "<html><body><a href=\"/ukpga/2018/12/contents\">Data Protection Act 2018</a>",
+            "<a href=\"/uksi/2020/123/contents\">A statutory instrument</a></body></html>"
+        );
+        let uk = parse_legislation_gov_uk_html(uk_html, 5);
+        assert_eq!(uk.len(), 2);
+        assert_eq!(uk[0].source, "legislation.gov.uk");
+        assert!(uk[0].url.ends_with("/ukpga/2018/12/contents"));
+
+        let wd = parse_wikidata(
+            &json!({"search":[{"id":"Q42","label":"Douglas Adams","description":"English writer","concepturi":"http://www.wikidata.org/entity/Q42"}]}),
+            5,
+        );
+        assert_eq!(wd.len(), 1);
+        assert_eq!(wd[0].source, "wikidata");
+        assert!(wd[0].title.contains("Q42"));
+        assert_eq!(wd[0].url, "http://www.wikidata.org/entity/Q42");
+    }
+
+    #[test]
+    fn local_fusion_prefers_rich_primary_sources_and_fresh_dates() {
+        let url = "https://doi.org/10.1056/NEJMoa2307563";
+        let ddg = make_hit("Semaglutide trial".into(), url.into(), "short".into(), String::new(), "duckduckgo", None);
+        let crossref = make_hit(
+            "Semaglutide trial".into(), url.into(), "short".into(), "2023-11-11".into(),
+            "crossref", Some("full abstract with semaglutide cardiovascular outcomes".into()),
+        );
+        let deduped = dedup_hits_prefer_richest(vec![ddg, crossref]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].source, "crossref");
+        assert!(deduped[0].content.is_some());
+
+        let old = make_hit("sec filing revenue".into(), "https://www.sec.gov/a".into(), "revenue".into(), "2001-01-01".into(), "sec-edgar", None);
+        let fresh = make_hit("sec filing revenue".into(), "https://www.sec.gov/b".into(), "revenue".into(), "2025-01-01".into(), "sec-edgar", None);
+        let ranked = rerank_primary_sources_with(
+            "sec filing revenue",
+            vec![old, fresh],
+            RankingWeights::default(),
+            Some(chrono::Utc::now().timestamp()),
+        );
+        assert!(ranked[0].date == "2025-01-01", "fresh first: {:?}", ranked.iter().map(|h| &h.date).collect::<Vec<_>>());
+        assert!(authority_score("sec-edgar", "https://www.sec.gov/Archives/x") > authority_score("duckduckgo", "https://blog.example.com/x"));
+        assert_eq!(freshness_score("", 0), 0.0);
+    }
+
+    #[test]
+    fn fuse_and_rank_canonical_dedups_and_caps_per_host() {
+        let hits = vec![
+            make_hit("A".into(), "https://x.example/p?utm_source=news&id=1".into(), "semaglutide trial".into(), "2024-01-01".into(), "bing", None),
+            make_hit("A".into(), "https://x.example/p?id=1".into(), "semaglutide trial result".into(), "2024-01-01".into(), "openalex", Some("abstract".into())),
+            make_hit("B".into(), "https://x.example/other".into(), "semaglutide trial".into(), "2024-01-01".into(), "bing", None),
+            make_hit("C".into(), "https://www.nejm.org/doi/10.1056/x".into(), "semaglutide trial outcomes".into(), "2024-01-01".into(), "crossref", None),
+        ];
+        let ranked = fuse_and_rank("semaglutide trial outcomes", &[hits], 8);
+        let urls: Vec<&str> = ranked.iter().map(|h| h.url.as_str()).collect();
+        assert_eq!(urls.iter().filter(|u| u.contains("x.example/p?")).count(), 1, "canonical dedup: {urls:?}");
+        assert!(urls.iter().filter(|u| u.contains("x.example")).count() <= PER_HOST_CAP, "host cap: {urls:?}");
+        assert!(urls.iter().any(|u| u.contains("nejm.org")), "authority retained: {urls:?}");
     }
 }

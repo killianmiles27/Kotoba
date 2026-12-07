@@ -17,7 +17,6 @@ import {
   FileText,
   Presentation,
   FolderOpen,
-  Sparkles,
   Lock,
   Download,
   Power,
@@ -35,8 +34,6 @@ import {
   onLocalAiStatus,
 } from "../../lib/ipc";
 import type { MuseAuthStatus, LocalAiProgressEvent, LocalAiStatus } from "../../lib/types";
-import type { ThemeExtensionManifest } from "../../theme/themeSchema";
-import { BUILTIN_THEMES } from "../../theme/builtinThemes";
 import { KotobaLogo } from "../../theme/KotobaLogo";
 import { useDialogFocus } from "../../lib/useDialogFocus";
 
@@ -199,22 +196,16 @@ interface OnboardingModalProps {
   isFirstRun?: boolean;
 }
 
-type Step = "connect" | "style" | "done";
+type Step = "connect" | "done";
 type ConnectView = "pick" | "configure" | "local";
 
-const STEP_INDEX: Record<Step, number> = { connect: 0, style: 1, done: 2 };
+const STEP_INDEX: Record<Step, number> = { connect: 0, done: 1 };
 
-/** Display name for the orbital skin (built-in id stays `apsis`). */
-function friendlyThemeName(theme: ThemeExtensionManifest): string {
-  if (theme.id === "apsis") return "Kotoba Orbital";
-  return theme.name;
-}
-
-/** Hairline orbit progress rail: three nodes, one rule, zero decoration. */
-const StepOrbit: React.FC<{ step: Step; labels: [string, string, string] }> = ({ step, labels }) => {
+/** Hairline progress rail: two nodes, one rule, zero decoration. */
+const StepOrbit: React.FC<{ step: Step; labels: readonly string[] }> = ({ step, labels }) => {
   const current = STEP_INDEX[step];
   return (
-    <div className="flex items-center gap-[8px]" aria-label={`Step ${current + 1} of 3`}>
+    <div className="flex items-center gap-[8px]" aria-label={`Step ${current + 1} of ${labels.length}`}>
       {labels.map((label, i) => {
         const done = i < current;
         const active = i === current;
@@ -285,9 +276,10 @@ const STARTERS = [
 ];
 
 /**
- * Beginner-first onboarding in plain English: Connect an AI, pick a style,
- * then a one-click starter. No setup jargon and every step offers "Skip
- * setup" so returning users are never slowed down.
+ * Beginner-first onboarding in plain English: Connect an AI, then a one-click
+ * starter. Two steps, no setup jargon, and "Skip setup" is always offered so
+ * returning users are never slowed down. Appearance lives in Settings →
+ * Appearance (Light / Dark), so there is no skin gallery here.
  */
 const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
   open,
@@ -319,9 +311,8 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
       openPdfFile: s.openPdfFile,
     })),
   );
-  const theme = useKotobaStore((s) => s.theme);
-  const customThemes = useKotobaStore((s) => s.customThemes);
-  const setThemeAndMode = useKotobaStore((s) => s.setThemeAndMode);
+  const colorMode = useKotobaStore((s) => s.colorMode);
+  const setColorMode = useKotobaStore((s) => s.setColorMode);
 
   const [step, setStep] = useState<Step>("connect");
   const [connectView, setConnectView] = useState<ConnectView>("pick");
@@ -345,6 +336,8 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
   // duplicate row (even after detouring through another provider card).
   const pendingProvidersRef = useRef<Record<string, string>>({});
   const panelRef = useRef<HTMLDivElement | null>(null);
+  // Scrim dismiss only fires when the press and the click both land on the scrim.
+  const scrimMouseDownTargetRef = useRef<EventTarget | null>(null);
   // Set when the user taps Cancel so the stopped setup stays calm, not an error.
   const localAiCancelledRef = useRef(false);
 
@@ -460,7 +453,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
     }
     setSelectedModel(enabled[0].id);
     if (selected) delete pendingProvidersRef.current[selected.kind];
-    setStep("style");
+    setStep("done");
     return true;
   };
 
@@ -585,7 +578,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
     }
     setLocalAiProgress(null);
     setConnectView("pick");
-    setStep("style");
+    setStep("done");
   };
 
   const handleLocalAiSetup = async () => {
@@ -663,16 +656,12 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
     onClose();
   };
 
-  const allThemes = [...BUILTIN_THEMES, ...customThemes];
-
   const heading =
     step === "connect"
       ? isFirstRun
         ? "Welcome — let's get you set up"
         : "Connect an AI"
-      : step === "style"
-        ? "Pick your style"
-        : "You're all set";
+      : "You're all set";
 
   const subheading =
     step === "connect"
@@ -681,9 +670,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
         : connectView === "local"
           ? "Free and private — it runs on your PC, not in the cloud."
           : `Almost there — just a moment to connect ${selected?.name.replace(/^Sign in with /, "") ?? "your AI"}.`
-      : step === "style"
-        ? "Click any look to preview it instantly. Pick the one that feels like you."
-        : "Try one of these to see what Kotoba can do, or just dive in.";
+      : "Try one of these to see what Kotoba can do, or just dive in.";
 
   const museDetected = museStatus?.available ?? false;
 
@@ -855,7 +842,14 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
       className="fixed inset-0 z-[60] flex items-center justify-center p-[24px]"
       style={{ backgroundColor: "var(--modal-scrim)", animation: "kt-onboarding-in 140ms ease-out" }}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        // Record where the press started; dismissing on mousedown would kill
+        // an unsaved key/URL form when a drag starts inside the panel.
+        scrimMouseDownTargetRef.current = e.target;
+      }}
+      onClick={(e) => {
+        const startedOnScrim = scrimMouseDownTargetRef.current === e.currentTarget;
+        scrimMouseDownTargetRef.current = null;
+        if (startedOnScrim && e.target === e.currentTarget) onClose();
       }}
     >
       <style>{`@keyframes kt-onboarding-in{from{opacity:0}to{opacity:1}}@keyframes kt-onboarding-panel-in{from{opacity:0;transform:translateY(8px) scale(.99)}to{opacity:1;transform:none}}`}</style>
@@ -888,11 +882,8 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    if (step === "style") {
-                      setStep("connect");
-                      setConnectView("pick");
-                    } else if (step === "done") setStep("style");
-                    else setConnectView("pick");
+                    if (step === "done") setStep("connect");
+                    setConnectView("pick");
                     setErr(null);
                     setLocalAiError(null);
                   }}
@@ -941,7 +932,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
           </div>
 
           <div className="mt-[12px]">
-            <StepOrbit step={step} labels={["Connect", "Style", "Done"]} />
+            <StepOrbit step={step} labels={["Connect", "Ready"]} />
           </div>
         </div>
 
@@ -1453,64 +1444,48 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
               </div>
             )}
 
-            {step === "style" && (
-              <div className="flex flex-col gap-[12px]">
-                <div className="flex items-center gap-[7px]">
-                  <Sparkles className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} style={{ color: "var(--presence-cyan)" }} aria-hidden="true" />
-                  <p className="text-[12.5px] leading-[18px]" style={{ color: "var(--ink-secondary)" }}>
-                    Click any look — your workspace updates the moment you click.
-                  </p>
-                </div>
-                <div className="grid grid-cols-1 gap-[10px] sm:grid-cols-2">
-                  {allThemes.map((t) => {
-                    const active = t.id === theme;
-                    const isRaccoon = t.slots?.mascot === "raccoon-pet";
-                    return (
-                      <button
-                        key={t.id}
-                        type="button"
-                        onClick={() => void setThemeAndMode(t.id, t.recommendedMode)}
-                        data-testid={`theme-style-card-${t.id}`}
-                        aria-pressed={active}
-                        className="kt-transition flex flex-col gap-[8px] rounded-[10px] p-[12px] text-left hover:border-[var(--presence-cyan)] active:scale-[0.99]"
-                        style={{
-                          backgroundColor: "var(--bg-elevated)",
-                          border: active ? "1.5px solid var(--accent)" : "1px solid var(--border)",
-                        }}
-                      >
-                        <span className="flex items-center justify-between gap-[6px]">
-                          <span className="flex gap-[4px]" aria-hidden="true">
-                            {t.swatches.map((hex, idx) => (
-                              <span key={idx} className="h-[10px] w-[10px] rounded-full" style={{ backgroundColor: hex, border: "1px solid rgba(128,128,128,0.35)" }} />
-                            ))}
-                          </span>
-                          {active && (
-                            <span
-                              className="font-mono-code inline-flex shrink-0 items-center gap-[3px] rounded-[4px] px-[6px] py-[1px] text-[9.5px] font-semibold uppercase"
-                              style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
-                            >
-                              <Check className="h-[10px] w-[10px]" strokeWidth={2.5} />
-                              Current
-                            </span>
-                          )}
-                        </span>
-                        <span>
-                          <span className="block text-[13px] leading-[18px] font-semibold" style={{ color: "var(--ink)" }}>
-                            {friendlyThemeName(t)}
-                          </span>
-                          <span className="mt-[2px] block text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
-                            {isRaccoon ? "Comes with Bandit the raccoon, perched on the composer." : t.tagline || t.description}
-                          </span>
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
             {step === "done" && (
               <div className="flex flex-col gap-[12px]">
+                <div
+                  className="flex flex-wrap items-center justify-between gap-[10px] rounded-[10px] px-[12px] py-[10px]"
+                  style={{ backgroundColor: "var(--bg-elevated)", border: "1px solid var(--border)" }}
+                >
+                  <div className="min-w-0">
+                    <div className="text-[12.5px] leading-[18px] font-semibold" style={{ color: "var(--ink)" }}>
+                      Appearance
+                    </div>
+                    <div className="text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
+                      Warm ivory paper by day, nocturnal indigo at night. Change it any time in Settings.
+                    </div>
+                  </div>
+                  <div
+                    role="group"
+                    aria-label="Appearance mode"
+                    data-testid="onboarding-appearance-toggle"
+                    className="flex shrink-0 items-center gap-[1px] rounded-[5px] p-[2px]"
+                    style={{ backgroundColor: "var(--surface-2)", border: "1px solid var(--border)" }}
+                  >
+                    {(["light", "dark"] as const).map((mode) => {
+                      const active = colorMode === mode;
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => void setColorMode(mode)}
+                          className="kt-transition h-[24px] rounded-[3px] px-[10px] text-[11.5px] leading-[16px] font-medium"
+                          style={{
+                            backgroundColor: active ? "var(--bg-elevated)" : "transparent",
+                            border: active ? "1px solid var(--border-strong)" : "1px solid transparent",
+                            color: active ? "var(--ink)" : "var(--ink-secondary)",
+                          }}
+                        >
+                          {mode === "light" ? "Light" : "Dark"}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
                 <div className="grid grid-cols-1 gap-[10px]">
                   {STARTERS.map((starter) => (
                     <button
@@ -1571,27 +1546,17 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
 
           {step === "connect" && connectView !== "pick" && (
             <span className="font-mono-code tabular-nums shrink-0 text-[10px] leading-[14px] tracking-[0.16em] whitespace-nowrap uppercase" style={{ color: "var(--muted)" }}>
-              step 1 / 3
+              step 1 / 2
             </span>
           )}
           {step === "connect" && connectView === "pick" && (
             <span className="font-mono-code tabular-nums shrink-0 text-[10px] leading-[14px] tracking-[0.16em] whitespace-nowrap uppercase" style={{ color: "var(--muted)" }}>
-              step 1 / 3<span className="hidden sm:inline"> · pick one to continue</span>
+              step 1 / 2<span className="hidden sm:inline"> · pick one to continue</span>
             </span>
-          )}
-          {step === "style" && (
-            <button
-              type="button"
-              onClick={() => setStep("done")}
-              className="kt-btn-primary flex h-[30px] items-center gap-[6px] px-[12px] text-[12.5px] leading-[16px] font-semibold"
-            >
-              Looks good — continue
-              <ArrowRight className="h-[13px] w-[13px]" strokeWidth={2} aria-hidden="true" />
-            </button>
           )}
           {step === "done" && (
             <span className="font-mono-code tabular-nums text-[10px] leading-[14px] tracking-[0.16em] uppercase" style={{ color: "var(--muted)" }}>
-              step 3 / 3
+              step 2 / 2
             </span>
           )}
         </div>

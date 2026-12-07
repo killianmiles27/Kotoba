@@ -4,6 +4,30 @@ import { onToolApprovalNeeded, respondToolApproval } from "../lib/ipc";
 import { useDialogFocus } from "../lib/useDialogFocus";
 
 /**
+ * Approval payloads from `agent://approval_needed`. The four binding fields
+ * are optional: legacy events still render exactly as before, while
+ * policy-bound requests carry the artifact/scope/expiry commitment.
+ */
+export interface ApprovalRequestItem {
+  request_id: string;
+  tool_name: string;
+  summary: string;
+  args_preview: string;
+  target_path?: string;
+  diff_sha256?: string;
+  scope?: string;
+  expires_at_utc?: string;
+}
+
+function formatExpiry(value: string | undefined): string | null {
+  if (!value) return null;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime())
+    ? value.slice(0, 16)
+    : `${parsed.toISOString().slice(11, 16)}Z`;
+}
+
+/**
  * Fast, zero-blur, zero-framer-motion autonomy approval dialog.
  *
  * Subscribes to `agent://approval_needed` and queues pending tool calls.
@@ -13,16 +37,12 @@ import { useDialogFocus } from "../lib/useDialogFocus";
  *
  * Surfaces are opaque (`--surface-solid`) with no backdrop-filter, so the
  * dialog paints instantly over a native child WebView.
+ *
+ * Stacking: `z-[90]` sits above the Work Harness drawer (`z-[80]`) and every
+ * shell dialog, so a pending approval is never hidden behind another surface.
  */
 export const AutonomyApprovalModal: React.FC<{ onVisibilityChange: (visible: boolean) => void }> = ({ onVisibilityChange }) => {
-  const [pending, setPending] = useState<
-    {
-      request_id: string;
-      tool_name: string;
-      summary: string;
-      args_preview: string;
-    }[]
-  >([]);
+  const [pending, setPending] = useState<ApprovalRequestItem[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const busyRef = useRef(false);
@@ -32,8 +52,11 @@ export const AutonomyApprovalModal: React.FC<{ onVisibilityChange: (visible: boo
 
   useEffect(() => {
     let cancelled = false;
-    void onToolApprovalNeeded((ev) => {
+    void onToolApprovalNeeded((event) => {
       if (cancelled) return;
+      // `ipc.ts` keeps the legacy four-field public type; the runtime
+      // payload may also carry the optional cryptographic binding fields.
+      const ev = event as ApprovalRequestItem;
       setPending((prev) => {
         if (prev.some((p) => p.request_id === ev.request_id)) return prev;
         return [...prev, ev];
@@ -117,6 +140,8 @@ export const AutonomyApprovalModal: React.FC<{ onVisibilityChange: (visible: boo
 
   const current = pending[0];
   const queued = pending.length - 1;
+  const hasBinding = [current.target_path, current.diff_sha256, current.scope, current.expires_at_utc]
+    .some((field) => Boolean(field?.trim()));
 
   return (
     <div
@@ -125,7 +150,7 @@ export const AutonomyApprovalModal: React.FC<{ onVisibilityChange: (visible: boo
       aria-label="Tool approval requested"
       aria-describedby="autonomy-approval-summary"
       data-testid="autonomy-approval-modal"
-      className="fixed inset-0 z-[70] flex items-center justify-center p-[24px]"
+      className="fixed inset-0 z-[90] flex items-center justify-center p-[24px]"
       style={{ backgroundColor: "var(--modal-scrim)" }}
     >
       <div
@@ -186,6 +211,68 @@ export const AutonomyApprovalModal: React.FC<{ onVisibilityChange: (visible: boo
           >
             {current.summary}
           </p>
+          {hasBinding && (
+            <>
+              <p
+                className="text-[11.5px] leading-[16px]"
+                style={{ color: "var(--muted)" }}
+              >
+                This request is bound to the artifact, scope, and time window recorded below.
+              </p>
+              <details
+                data-testid="approval-binding-details"
+                className="rounded-[6px]"
+                style={{
+                  backgroundColor: "var(--surface-2)",
+                  border: "1px solid var(--border)",
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                <summary
+                  className="font-mono-code flex cursor-pointer items-center gap-[6px] rounded-[6px] px-[8px] py-[6px] text-[10.5px] leading-[15px] font-semibold select-none"
+                  style={{ color: "var(--ink)" }}
+                >
+                  <ShieldCheck
+                    className="h-[11px] w-[11px] shrink-0"
+                    style={{ color: "var(--presence-mint)" }}
+                    strokeWidth={2}
+                    aria-hidden="true"
+                  />
+                  Cryptographic binding details
+                </summary>
+                <div
+                  className="space-y-[4px] border-t px-[10px] py-[8px] text-[10.5px] leading-[15px]"
+                  style={{ borderColor: "var(--border)" }}
+                >
+                  {current.target_path && (
+                    <div className="break-all">
+                      <span style={{ color: "var(--muted)" }}>Target: </span>
+                      <span style={{ color: "var(--ink-secondary)" }}>{current.target_path}</span>
+                    </div>
+                  )}
+                  {current.diff_sha256 && (
+                    <div className="break-all">
+                      <span style={{ color: "var(--muted)" }}>diff_sha256: </span>
+                      <code style={{ color: "var(--ink-secondary)" }}>{current.diff_sha256}</code>
+                    </div>
+                  )}
+                  {current.scope && (
+                    <div>
+                      <span style={{ color: "var(--muted)" }}>Scope: </span>
+                      <span style={{ color: "var(--ink-secondary)" }}>{current.scope}</span>
+                    </div>
+                  )}
+                  {current.expires_at_utc && (
+                    <div className="break-all">
+                      <span style={{ color: "var(--muted)" }}>expires_at_utc: </span>
+                      <code style={{ color: "var(--ink-secondary)" }}>{current.expires_at_utc}</code>
+                      {formatExpiry(current.expires_at_utc) ? ` (${formatExpiry(current.expires_at_utc)})` : ""}
+                    </div>
+                  )}
+                </div>
+              </details>
+            </>
+          )}
           {current.args_preview && (
             <pre
               data-testid="approval-args-preview"
@@ -221,7 +308,7 @@ export const AutonomyApprovalModal: React.FC<{ onVisibilityChange: (visible: boo
               disabled={busy}
               aria-label={`Deny ${current.tool_name}`}
               data-testid="approval-deny"
-              className="kt-btn-secondary h-[34px] px-[16px] text-[13px] leading-[18px] font-medium disabled:opacity-50"
+              className="kt-btn-secondary kt-press h-[34px] px-[16px] text-[13px] leading-[18px] font-medium disabled:opacity-50"
             >
               <span>Deny</span>
             </button>
@@ -231,7 +318,7 @@ export const AutonomyApprovalModal: React.FC<{ onVisibilityChange: (visible: boo
               disabled={busy}
               aria-label={`Approve ${current.tool_name}`}
               data-testid="approval-approve"
-              className="kt-btn-primary h-[34px] px-[16px] text-[13px] leading-[18px] font-semibold disabled:opacity-50"
+              className="kt-btn-primary kt-press h-[34px] px-[16px] text-[13px] leading-[18px] font-semibold disabled:opacity-50"
             >
               <span>Approve</span>
             </button>

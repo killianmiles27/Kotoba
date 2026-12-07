@@ -5,7 +5,6 @@ import {
   Globe,
   MessageSquare,
   Moon,
-  Orbit,
   Palette,
   PenTool,
   Presentation,
@@ -20,7 +19,7 @@ import { useKotobaStore } from "../lib/store";
 import type { SearchHit } from "../lib/types";
 import { useDialogFocus } from "../lib/useDialogFocus";
 
-type PaletteGroup = "Sessions" | "Artifacts" | "Studios" | "Quick Actions";
+type PaletteGroup = "Sessions" | "Files" | "Studios" | "Quick Actions";
 
 interface PaletteItem {
   id: string;
@@ -124,8 +123,6 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
     activeConversationId,
     colorMode,
     setColorMode,
-    asciiMode,
-    setAsciiMode,
     createNewArtifact,
     openBrowserPane,
     openPdfFile,
@@ -137,8 +134,6 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
       activeConversationId: s.activeConversationId,
       colorMode: s.colorMode,
       setColorMode: s.setColorMode,
-      asciiMode: s.asciiMode,
-      setAsciiMode: s.setAsciiMode,
       createNewArtifact: s.createNewArtifact,
       openBrowserPane: s.openBrowserPane,
       openPdfFile: s.openPdfFile,
@@ -266,10 +261,6 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
     ];
   });
 
-  const nextAscii = asciiMode === "on" ? "subtle" : asciiMode === "subtle" ? "off" : "on";
-  const asciiLabel = asciiMode === "on" ? "Vivid" : asciiMode === "subtle" ? "Subtle" : "Off";
-  const nextAsciiLabel = nextAscii === "on" ? "Vivid" : nextAscii === "subtle" ? "Subtle" : "Off";
-
   const quickActions: PaletteItem[] = [
     ...QUICK_STUDIOS.map((kind) => {
       const studio = studioMeta(kind);
@@ -312,17 +303,6 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
       },
     },
     {
-      id: "cycle-saturn",
-      label: "Cycle Saturn Field",
-      meta: `${asciiLabel} → ${nextAsciiLabel}`,
-      color: "var(--presence-cyan)",
-      icon: <Orbit className="h-[14px] w-[14px]" strokeWidth={1.75} aria-hidden="true" />,
-      run: () => {
-        void setAsciiMode(nextAscii);
-        onClose();
-      },
-    },
-    {
       id: "toggle-appearance",
       label: `Switch to ${colorMode === "dark" ? "Light" : "Dark"} mode`,
       meta: `Appearance · ${colorMode === "dark" ? "Dark" : "Light"}`,
@@ -342,7 +322,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
 
   const sections: PaletteSection[] = [
     { group: "Sessions", items: sessionItems },
-    { group: "Artifacts", items: artifactItems },
+    { group: "Files", items: artifactItems },
     { group: "Studios", items: studioItems },
     { group: "Quick Actions", items: quickActions },
   ].filter((section) => section.items.length > 0) as PaletteSection[];

@@ -1159,15 +1159,9 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
             }`}
             style={{
               backgroundColor: "var(--surface-solid)",
-              border: "1px solid var(--border)",
-              // Suggesting mode visual highlight: accent ring + tinted edge
-              // so suggested edits read as provisional, not committed.
-              boxShadow:
-                mode === "suggesting"
-                  ? "0 0 0 2px var(--accent), 0 0 24px var(--accent-soft)"
-                  : undefined,
-              outline: mode === "suggesting" ? "1px dashed var(--accent)" : undefined,
-              outlineOffset: mode === "suggesting" ? "4px" : undefined,
+              // Suggesting mode: crisp 1px dashed cobalt border so suggested
+              // edits read as provisional, not committed. No glow, no blur.
+              border: mode === "suggesting" ? "1px dashed #1B3B82" : "1px solid var(--border)",
             }}
           >
             {mode === "suggesting" && (
@@ -1191,7 +1185,6 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                   ? `Drafting ${docStream.activeHeading}…`
                   : agentActivity.label || "Drafting document…"
               }
-              variant="caret"
             />
             {isThisDocStreaming && docStream && (
               <div

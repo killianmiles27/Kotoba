@@ -64,9 +64,9 @@ const SwitchTab: React.FC<SwitchTabProps> = ({
     onClick={onClick}
     aria-current={active ? "page" : undefined}
     title={title}
-    className={`kt-transition group relative flex h-[26px] max-w-[180px] shrink-0 items-center gap-[6px] rounded-[4px] px-[8px] text-[12px] leading-[16px] font-medium ${
+    className={`kt-transition kt-press group relative flex h-[26px] max-w-[180px] shrink-0 items-center gap-[6px] rounded-[4px] px-[8px] text-[12px] leading-[16px] font-medium ${
       active
-        ? "bg-[var(--surface)] text-[var(--ink)]"
+        ? "text-[var(--ink)]"
         : "text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
     }`}
   >
@@ -80,21 +80,15 @@ const SwitchTab: React.FC<SwitchTabProps> = ({
     {live && (
       <span
         className="h-[5px] w-[5px] shrink-0 animate-pulse rounded-full"
-        style={{
-          backgroundColor: "var(--presence-mint)",
-          boxShadow: "0 0 6px rgba(92,229,168,0.6)",
-        }}
+        style={{ backgroundColor: "var(--presence-mint)" }}
         aria-hidden="true"
       />
     )}
     <span className="min-w-0 flex-1 truncate">{label}</span>
     {active && (
       <span
-        className="absolute inset-x-[8px] bottom-0 h-[2px] rounded-full"
-        style={{
-          backgroundColor: "var(--accent)",
-          boxShadow: "0 0 8px rgba(100,184,255,0.5)",
-        }}
+        className="absolute inset-x-[8px] bottom-0 h-[2px]"
+        style={{ backgroundColor: "var(--accent)" }}
         aria-hidden="true"
       />
     )}
@@ -121,6 +115,19 @@ export const RightPaneSwitcher: React.FC = () => {
   const openBrowserPane = useKotobaStore((s) => s.openBrowserPane);
   const openPdfFile = useKotobaStore((s) => s.openPdfFile);
   const openPdfPane = useKotobaStore((s) => s.openPdfPane);
+
+  // Same right-pane precedence as App / Titlebar:
+  // artifact > PDF > browser (a stale artifact id does not claim the pane).
+  const openArtifactRow = openArtifactId
+    ? artifacts.find((a) => a.id === openArtifactId) ?? null
+    : null;
+  const activeRightPane = openArtifactRow
+    ? "artifact"
+    : pdfOpen
+      ? "pdf"
+      : browserOpen
+        ? "browser"
+        : null;
 
   const convArtifacts = activeConversationId
     ? artifacts.filter((a) => a.conversation_id === activeConversationId)
@@ -156,7 +163,7 @@ export const RightPaneSwitcher: React.FC = () => {
       >
         {showPdfTab && (
           <SwitchTab
-            active={pdfOpen}
+            active={activeRightPane === "pdf"}
             onClick={() => {
               if (openPdf) openPdfPane();
               else void openPdfFile();
@@ -176,7 +183,7 @@ export const RightPaneSwitcher: React.FC = () => {
 
         {showBrowserTab && (
           <SwitchTab
-            active={browserOpen}
+            active={activeRightPane === "browser"}
             onClick={() => openBrowserPane()}
             title="Live browser"
             icon={
@@ -193,7 +200,7 @@ export const RightPaneSwitcher: React.FC = () => {
         )}
 
         {listedArtifacts.map((art) => {
-          const active = !browserOpen && !pdfOpen && openArtifactId === art.id;
+          const active = activeRightPane === "artifact" && openArtifactId === art.id;
           const { icon, color } = studioIcon(art.kind);
           return (
             <SwitchTab

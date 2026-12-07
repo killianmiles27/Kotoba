@@ -25,7 +25,10 @@ import type {
  *   modal behind the menu does not also close), Tab (not intercepted: the
  *   browser moves focus and the wrapper blur closes without stealing it).
  * - Outside `mousedown` closes without calling `focus()` on anything, so
- *   the clicked element keeps the focus/click it was given.
+ *   the clicked element keeps the focus/click it was given — except inside a
+ *   small coyote window: the first 180ms after opening (click-origin grace)
+ *   and a 10px halo around the trigger+panel union (the visual gap the user
+ *   crosses on the way to an item). Those are slips, not dismissals.
  * - Every window listener is gated on `open` and the Escape fallback only
  *   acts when `document.activeElement` is inside the wrapper. Keys from the
  *   composer textarea, palette input, or any modal are therefore never
@@ -63,6 +66,21 @@ export interface UseMenuKeyboardResult {
 }
 
 const ITEM_SELECTOR = 'button[role="menuitem"], button[role="menuitemradio"]';
+const PANEL_SELECTOR = '[role="menu"], [role="menubar"]';
+
+/**
+ * Coyote time for menu dismissal.
+ *
+ * `OPEN_GUARD_MS`: an outside mousedown in the first frames after opening is
+ * a click-origin artefact (double click-through on the trigger), not intent to
+ * dismiss.
+ * `CORRIDOR_SLOP_PX`: the panel floats 4-8px below its 32px trigger, so the
+ * gap is a document-level dead zone. A click landing within this halo of the
+ * trigger+panel union is a pointer slip on the way to an item, so it must not
+ * close the menu.
+ */
+const OPEN_GUARD_MS = 180;
+const CORRIDOR_SLOP_PX = 10;
 
 export function useMenuKeyboard({
   open,
@@ -73,6 +91,27 @@ export function useMenuKeyboard({
 }: UseMenuKeyboardOptions): UseMenuKeyboardResult {
   const [activeIndex, setActiveIndex] = useState(0);
   const pendingFocusRef = useRef<OpenFocusTarget>(null);
+  const openedAtRef = useRef(0);
+
+  // Point-in-coyote-corridor test against the live trigger + panel rects.
+  // Read at event time (never cached): the panel can flip above/below and
+  // the trigger can move while the menu is open.
+  const isInCoyoteCorridor = useCallback(
+    (x: number, y: number): boolean => {
+      const root = containerRef.current;
+      const trigger = triggerRef.current;
+      if (!root || !trigger) return false;
+      const triggerRect = trigger.getBoundingClientRect();
+      const panel = root.querySelector(PANEL_SELECTOR) as HTMLElement | null;
+      const panelRect = panel?.getBoundingClientRect() ?? triggerRect;
+      const left = Math.min(triggerRect.left, panelRect.left) - CORRIDOR_SLOP_PX;
+      const right = Math.max(triggerRect.right, panelRect.right) + CORRIDOR_SLOP_PX;
+      const top = Math.min(triggerRect.top, panelRect.top) - CORRIDOR_SLOP_PX;
+      const bottom = Math.max(triggerRect.bottom, panelRect.bottom) + CORRIDOR_SLOP_PX;
+      return x >= left && x <= right && y >= top && y <= bottom;
+    },
+    [containerRef, triggerRef],
+  );
 
   const getItems = useCallback((): HTMLButtonElement[] => {
     const root = containerRef.current;
@@ -98,6 +137,7 @@ export function useMenuKeyboard({
     const wasOpen = wasOpenRef.current;
     wasOpenRef.current = open;
     if (open && !wasOpen) {
+      openedAtRef.current = performance.now();
       const items = getItems();
       if (items.length === 0) {
         setActiveIndex(0);
@@ -254,9 +294,14 @@ export function useMenuKeyboard({
     if (!open) return;
     const onDown = (e: MouseEvent) => {
       const root = containerRef.current;
-      if (root && !root.contains(e.target as Node)) {
-        closeWithoutFocus();
-      }
+      if (!root) return;
+      if (root.contains(e.target as Node)) return;
+      // Click-origin grace: a stray click in the first frames after the menu
+      // opens must not eat it.
+      if (performance.now() - openedAtRef.current < OPEN_GUARD_MS) return;
+      // Coyote time: a click in the trigger-panel gap is a slip, keep it open.
+      if (isInCoyoteCorridor(e.clientX, e.clientY)) return;
+      closeWithoutFocus();
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
@@ -274,7 +319,7 @@ export function useMenuKeyboard({
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey);
     };
-  }, [open, containerRef, closeWithFocusReturn, closeWithoutFocus]);
+  }, [open, containerRef, closeWithFocusReturn, closeWithoutFocus, isInCoyoteCorridor]);
 
   return {
     onTriggerClick,

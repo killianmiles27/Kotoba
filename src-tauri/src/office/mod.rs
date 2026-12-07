@@ -5,6 +5,14 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
+// Wave 1 office subsystems. These are additive: every pre-existing public
+// export in this module remains unchanged.
+pub mod docx_redline;
+pub mod safety;
+pub mod xlsx_engine;
+
+pub use safety::inspect_office_archive;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportResult {
     pub path: String,
@@ -35,7 +43,6 @@ pub fn officecli_available() -> bool {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Block {
-    Title(String),
     Heading1(String),
     Heading2(String),
     Heading3(String),
@@ -150,8 +157,7 @@ pub(crate) fn document_word_count(html: &str) -> usize {
     extract_blocks(html)
         .iter()
         .map(|block| match block {
-            Block::Title(text)
-            | Block::Heading1(text)
+            Block::Heading1(text)
             | Block::Heading2(text)
             | Block::Heading3(text)
             | Block::Paragraph(text)
@@ -385,7 +391,7 @@ fn document_xml(title: &str, blocks: &[Block]) -> String {
     let mut image_number = 0u32;
     for block in blocks {
         match block {
-            Block::Title(t) | Block::Heading1(t) => { body.push_str(&format!(r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, xml_escape(t))); }
+            Block::Heading1(t) => { body.push_str(&format!(r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, xml_escape(t))); }
             Block::Heading2(t) => { body.push_str(&format!(r#"<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, xml_escape(t))); }
             Block::Heading3(t) => { body.push_str(&format!(r#"<w:p><w:pPr><w:pStyle w:val="Heading3"/></w:pPr><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, xml_escape(t))); }
             Block::Quote(t) => { body.push_str(&format!(r#"<w:p><w:pPr><w:pStyle w:val="Quote"/></w:pPr><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, xml_escape(t))); }
@@ -416,7 +422,7 @@ fn blocks_to_markdown(title: &str, blocks: &[Block]) -> String {
     out.push_str(&format!("# {}\n\n", title));
     for block in blocks {
         match block {
-            Block::Title(t) | Block::Heading1(t) => out.push_str(&format!("# {}\n\n", t)),
+            Block::Heading1(t) => out.push_str(&format!("# {}\n\n", t)),
             Block::Heading2(t) => out.push_str(&format!("## {}\n\n", t)),
             Block::Heading3(t) => out.push_str(&format!("### {}\n\n", t)),
             Block::Quote(t) => out.push_str(&format!("> {}\n\n", t)),
@@ -777,7 +783,7 @@ fn parse_slides(title: &str, content_json: &str) -> Vec<ExportSlide> {
     let mut slide_images_found: Vec<(Vec<u8>, String, bool)> = Vec::new();
     for b in &blocks {
         match b {
-            Block::Title(t) | Block::Heading1(t) => {
+            Block::Heading1(t) => {
                 if slide_title == title && bullets.is_empty() {
                     slide_title = t.clone();
                     continue;
@@ -1093,7 +1099,7 @@ pub fn export_slides_to_pptx_bytes(title: &str, content_json: &str) -> Result<Ve
             next_rel_id = 3;
         }
         let mut pictures: Vec<(u32, u32, &[u8], &str)> = Vec::new();
-        for (bytes, alt, is_jpeg) in slide.images.iter().filter(|(_, _, is_jpeg)| !*is_jpeg) {
+    for (bytes, alt, _) in slide.images.iter().filter(|(_, _, is_jpeg)| !*is_jpeg) {
             let global = media.len() + 1;
             media.push((format!("ppt/media/image{global}.png"), bytes.clone()));
             pictures.push((global as u32, next_rel_id, bytes, alt));
@@ -1911,7 +1917,7 @@ fn layout_doc_pages(title: &str, blocks: &[Block]) -> Vec<PdfPageData> {
     };
     for block in slice {
         match block {
-            Block::Title(t) | Block::Heading1(t) => {
+            Block::Heading1(t) => {
                 if y - 34.0 < BOTTOM {
                     pdf_push_page(&mut pages, PAGE_W, PAGE_H);
                     y = TOP;

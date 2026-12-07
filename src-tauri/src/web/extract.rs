@@ -15,9 +15,14 @@
 //! blocks) are preserved explicitly; `meta` descriptions are the last
 //! resort when the body is still tiny.
 
-use std::net::IpAddr;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::fmt::Display;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use futures_util::{Stream, StreamExt};
+use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -32,7 +37,18 @@ pub const DEFAULT_TARGET_CHARS: usize = 1000;
 /// abstract; 600 catches that stub and similar thin Readability outputs.
 const READABILITY_MIN_CHARS: usize = 600;
 /// Body size cap for a single fetch (bytes, before lossy UTF-8 decode).
-const MAX_BODY_BYTES: usize = 4_000_000;
+/// The streaming reader enforces this on *decoded* bytes, so gzip/brotli
+/// decompression can never multiply the retained body past this ceiling.
+pub const MAX_BODY_BYTES: usize = 4_000_000;
+/// Minimum gap between two requests to the same host (politeness).
+const HOST_POLITENESS_MS: u64 = 600;
+/// Retry-After values are honoured but capped so one hostile host cannot
+/// park a worker indefinitely.
+const MAX_RETRY_AFTER_SECS: u64 = 30;
+/// Exponential 429 backoff ceiling.
+const MAX_BACKOFF_SECS: u64 = 120;
+/// Maximum characters kept from structured-data / table augmentation.
+const STRUCTURED_MD_MAX_CHARS: usize = 6000;
 /// How many passages `fetch_and_extract` returns for a focus query.
 const PASSAGE_TOP_K: usize = 3;
 /// Hard cap on total passage-body characters returned for one page.
@@ -61,6 +77,36 @@ pub struct ExtractedLink {
 pub struct ExtractedPassage {
     pub heading: String,
     pub body: String,
+}
+
+/// OpenGraph / Twitter card metadata found in `<meta>` tags.
+/// Additive type only: existing [`ExtractedMarkdown`] construction and
+/// field access are unchanged.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OpenGraphMeta {
+    pub title: String,
+    pub description: String,
+    pub site_name: String,
+    pub kind: String,
+    pub url: String,
+    pub published: String,
+    pub images: Vec<String>,
+}
+
+/// One HTML `<table>` reduced to a header row plus body rows.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExtractedTable {
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+/// All structured data extracted from one document. JSON-LD uses the
+/// existing [`JsonLdMeta`] representation; OpenGraph and tables are new.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StructuredExtraction {
+    pub json_ld: Option<JsonLdMeta>,
+    pub open_graph: OpenGraphMeta,
+    pub tables: Vec<ExtractedTable>,
 }
 
 /// Markdown extraction result for one HTML document.
@@ -365,11 +411,11 @@ pub fn check_url_ssrf_sync(url: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
-/// Resolve `host` and require *every* answer to be a public address. This is
-/// a best-effort SSRF rejection for caller-provided clients (which cannot
-/// be re-pinned per request) and is mirrored on every redirect hop.
-async fn check_host_public(host: &str, port: u16) -> Result<(), String> {
-    let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+/// Resolve `host` once and return every public answer. The caller must pin
+/// *these exact addresses* into the client used for the request; resolving
+/// again inside a different client would re-open the DNS-rebinding TOCTOU.
+async fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    let addrs: Vec<SocketAddr> = tokio::time::timeout(
         Duration::from_secs(3),
         tokio::net::lookup_host((host, port)),
     )
@@ -383,7 +429,161 @@ async fn check_host_public(host: &str, port: u16) -> Result<(), String> {
     if addrs.iter().any(|a| !is_public_ip(a.ip())) {
         return Err(format!("host {host} resolves to a non-public address"));
     }
-    Ok(())
+    Ok(addrs)
+}
+
+/// Build a client whose DNS is pinned to the addresses resolved by
+/// [`resolve_public_addrs`]. Redirects are disabled so every hop gets its
+/// own literal SSRF check and its own fresh DNS pin.
+fn build_pinned_client(host: &str, addrs: &[SocketAddr]) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("Kotoba-Research/1.0")
+        .gzip(true)
+        .brotli(true)
+        .deflate(true)
+        .resolve_to_addrs(host, addrs)
+        .build()
+        .map_err(|e| format!("could not build DNS-pinned client for {host}: {e}"))
+}
+
+/// Same as [`build_pinned_client`] for an already-public IP literal: no DNS
+/// resolution is involved, but redirects still need to be handled hop by hop.
+fn build_literal_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("Kotoba-Research/1.0")
+        .gzip(true)
+        .brotli(true)
+        .deflate(true)
+        .build()
+        .map_err(|e| format!("could not build client: {e}"))
+}
+
+/// Per-host pacing state. Only the gate timestamp and 429 failure count are
+/// shared; no response content or credential is ever stored here.
+#[derive(Debug, Clone, Copy)]
+struct HostGate {
+    next_at: Instant,
+    failures: u32,
+}
+
+fn host_gates() -> &'static Mutex<HashMap<String, HostGate>> {
+    static GATES: OnceLock<Mutex<HashMap<String, HostGate>>> = OnceLock::new();
+    GATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn host_gate_key(host: &str) -> String {
+    host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase()
+}
+
+/// Reserve a slot for `host`, returning how long the caller must wait.
+/// Pure apart from the gate map so the arithmetic can be unit-tested.
+fn reserve_host_slot(host: &str, now: Instant, politeness: Duration) -> Duration {
+    let mut gates = host_gates().lock().unwrap_or_else(|e| e.into_inner());
+    let gate = gates.entry(host_gate_key(host)).or_insert(HostGate {
+        next_at: now,
+        failures: 0,
+    });
+    let wait = gate.next_at.saturating_duration_since(now);
+    gate.next_at = gate
+        .next_at
+        .checked_add(politeness)
+        .unwrap_or(now + politeness);
+    wait
+}
+
+/// Record an HTTP 429 for `host` and set its next-allowed time. Returns the
+/// delay actually applied (Retry-After when present, else exponential
+/// backoff), always bounded by [`MAX_RETRY_AFTER_SECS`].
+pub fn note_host_rate_limit(host: &str, retry_after: Duration) -> Duration {
+    let mut gates = host_gates().lock().unwrap_or_else(|e| e.into_inner());
+    let gate = gates.entry(host_gate_key(host)).or_insert(HostGate {
+        next_at: Instant::now(),
+        failures: 0,
+    });
+    let exponential = Duration::from_secs(
+        1u64 << gate.failures.min(MAX_BACKOFF_SECS.ilog2() as u32),
+    );
+    gate.failures = gate.failures.saturating_add(1);
+    let delay = if !retry_after.is_zero() {
+        retry_after
+    } else {
+        exponential
+    };
+    let delay = delay.min(Duration::from_secs(MAX_RETRY_AFTER_SECS));
+    let now = Instant::now();
+    gate.next_at = gate.next_at.max(now + delay);
+    delay
+}
+
+/// Current remaining wait for `host` (0 when it is safe to request now).
+/// Exposed for tests and diagnostics; does not reserve a slot.
+pub fn host_gate_delay(host: &str) -> Duration {
+    let gates = host_gates().lock().unwrap_or_else(|e| e.into_inner());
+    gates
+        .get(&host_gate_key(host))
+        .map(|g| g.next_at.saturating_duration_since(Instant::now()))
+        .unwrap_or_default()
+}
+
+/// Parse `Retry-After` (delta-seconds; HTTP-date is intentionally ignored
+/// because a remote clock must never control local pacing) with a hard cap.
+pub fn retry_after_from_headers(headers: &HeaderMap) -> Duration {
+    let secs = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(MAX_RETRY_AFTER_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Politeness gate: sleep outside the lock so parallel calls to the same
+/// host serialise their network time but never hold a mutex across `.await`.
+async fn wait_for_host(host: &str) {
+    let wait = reserve_host_slot(host, Instant::now(), Duration::from_millis(HOST_POLITENESS_MS));
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// Collect at most `cap` decoded bytes from a streaming body. The cap is
+/// applied to the *decoded* stream (reqwest transparently decompresses
+/// gzip/brotli/deflate), so a compressed bomb cannot inflate past it.
+/// Generic over the byte container and error type so it is testable with an
+/// in-memory stream and zero network access.
+async fn collect_capped_bytes<S, B, E>(mut stream: S, cap: usize) -> Result<(Vec<u8>, bool), String>
+where
+    S: Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: Display,
+{
+    let mut out: Vec<u8> = Vec::with_capacity(cap.min(64 * 1024));
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("failed to read response body: {e}"))?;
+        let bytes = chunk.as_ref();
+        if out.len() + bytes.len() > cap {
+            let room = cap.saturating_sub(out.len());
+            out.extend_from_slice(&bytes[..room]);
+            return Ok((out, true));
+        }
+        out.extend_from_slice(bytes);
+    }
+    Ok((out, false))
+}
+
+/// Decode a capped byte buffer. Lossy decoding is safe here: the byte cap,
+/// not UTF-8 validity, is the security boundary.
+fn decode_capped_bytes(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+async fn read_body_capped(response: reqwest::Response) -> Result<(String, bool), String> {
+    let (bytes, truncated) = collect_capped_bytes(response.bytes_stream(), MAX_BODY_BYTES).await?;
+    Ok((decode_capped_bytes(&bytes), truncated))
 }
 
 // ---------------------------------------------------------------------------
@@ -406,7 +606,10 @@ pub fn extract_markdown(raw_html: &str, url: &str) -> ExtractedMarkdown {
         Err(_) => None,
     };
     let readability = read_with_readability(raw_html, url_arg);
-    let json_ld = extract_json_ld(raw_html);
+    // One structured-data pass feeds both the JSON-LD fallbacks below and
+    // the additive OpenGraph/table augmentation at the end.
+    let structured = extract_structured_data(raw_html);
+    let json_ld = structured.json_ld.clone();
 
     let mut best_md = String::new();
     let mut title = String::new();
@@ -518,6 +721,14 @@ pub fn extract_markdown(raw_html: &str, url: &str) -> ExtractedMarkdown {
                 published = meta.date_published.clone();
             }
         }
+    }
+
+    // Structured data that is *not* already in the article body is kept:
+    // JSON-LD article bodies, OpenGraph descriptions, and HTML tables are
+    // exactly the evidence that Readability most often drops.
+    let structured_extra = structured_markdown_excluding(&structured, &best_md, STRUCTURED_MD_MAX_CHARS);
+    if !structured_extra.is_empty() {
+        best_md = clean_markdown(&format!("{}\n\n{}", best_md.trim(), structured_extra));
     }
 
     let links = extract_links(raw_html, url);
@@ -797,7 +1008,6 @@ pub fn strip_ad_and_chrome(html: &str) -> String {
             .position(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
             .unwrap_or(name_part.len());
         let name = &name_part[..name_len];
-        let is_self_closing = inner.trim_end().ends_with('/');
         if !is_closing
             && !name.is_empty()
             && !SCAFFOLD.contains(&name)
@@ -948,7 +1158,7 @@ pub fn strip_tags(s: &str) -> String {
 /// Text of the first `<title>…</title>` element.
 pub fn extract_title(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
-    let (start, end) = find_open_tag(&lower, 0, "title")?;
+    let (_start, end) = find_open_tag(&lower, 0, "title")?;
     let close = lower[end..].find("</title>")? + end;
     let title = decode_entities(&html[end + 1..close]);
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -963,8 +1173,9 @@ pub fn extract_meta(html: &str, names: &[&str]) -> Option<String> {
         let tag_lower = &lower[start..=end];
         let tag_orig = &html[start..=end];
         for name in names {
-            let needle = format!("\"{name}\"");
-            if tag_lower.contains(&needle) {
+            let double = format!("\"{name}\"");
+            let single = format!("'{name}'");
+            if tag_lower.contains(&double) || tag_lower.contains(&single) {
                 if let Some(content) = extract_attr(tag_orig, tag_lower, "content") {
                     return Some(decode_entities(&content));
                 }
@@ -976,6 +1187,183 @@ pub fn extract_meta(html: &str, names: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+/// OpenGraph / Twitter card fields from `<meta>` tags. Every field is
+/// optional in practice; missing keys stay empty.
+pub fn extract_open_graph(html: &str) -> OpenGraphMeta {
+    let images = ["og:image", "og:image:secure_url", "twitter:image"]
+        .iter()
+        .filter_map(|name| extract_meta(html, &[name]))
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>();
+    OpenGraphMeta {
+        title: extract_meta(html, &["og:title", "twitter:title"]).unwrap_or_default(),
+        description: extract_meta(html, &["og:description", "twitter:description"]).unwrap_or_default(),
+        site_name: extract_meta(html, &["og:site_name"]).unwrap_or_default(),
+        kind: extract_meta(html, &["og:type"]).unwrap_or_default(),
+        url: extract_meta(html, &["og:url"]).unwrap_or_default(),
+        published: extract_meta(html, &["article:published_time"]).unwrap_or_default(),
+        images,
+    }
+}
+
+/// Collect all structured data present in one document. JSON-LD uses the
+/// existing extractor; OpenGraph and HTML tables are additive.
+pub fn extract_structured_data(html: &str) -> StructuredExtraction {
+    StructuredExtraction {
+        json_ld: extract_json_ld(html),
+        open_graph: extract_open_graph(html),
+        tables: extract_html_tables(html, 8),
+    }
+}
+
+/// Render structured data as compact Markdown. `exclude` is the already
+/// extracted body: fields repeated verbatim inside it are skipped so the
+/// augmentation never doubles article text.
+pub fn structured_markdown_excluding(data: &StructuredExtraction, exclude: &str, max_chars: usize) -> String {
+    let max = if max_chars == 0 { STRUCTURED_MD_MAX_CHARS } else { max_chars.min(STRUCTURED_MD_MAX_CHARS) };
+    let haystack = exclude.to_ascii_lowercase();
+    let contains = |s: &str| !s.trim().is_empty() && !haystack.contains(&s.trim().to_ascii_lowercase());
+    let mut sections: Vec<String> = Vec::new();
+
+    if let Some(meta) = &data.json_ld {
+        let md = json_ld_markdown(meta);
+        if !md.trim().is_empty() && contains(md.trim()) {
+            sections.push(md);
+        }
+    }
+    let og = &data.open_graph;
+    let mut og_lines: Vec<String> = Vec::new();
+    if contains(&og.title) {
+        og_lines.push(format!("**Title:** {}", og.title.trim()));
+    }
+    if contains(&og.description) {
+        og_lines.push(format!("**Description:** {}", decode_entities(og.description.trim())));
+    }
+    if contains(&og.site_name) {
+        og_lines.push(format!("**Publisher:** {}", og.site_name.trim()));
+    }
+    if !og.published.trim().is_empty() && !haystack.contains(&og.published.trim().to_ascii_lowercase()) {
+        og_lines.push(format!("**Published:** {}", og.published.trim()));
+    }
+    if !og_lines.is_empty() {
+        sections.push(format!("## OpenGraph metadata\n\n{}", og_lines.join("\n")));
+    }
+    let tables_md = tables_to_markdown(&data.tables);
+    if !tables_md.is_empty() && contains(&tables_md) {
+        sections.push(tables_md);
+    }
+    let joined = clean_markdown(&sections.join("\n\n"));
+    let (out, _) = truncate_chars(&joined, max);
+    out
+}
+
+/// Extract HTML tables as Markdown-friendly header/row records. Scripts and
+/// style blocks are skipped, nested cells are flattened to text, and each
+/// table is capped at 60 rows / 200 chars per cell to bound token cost.
+pub fn extract_html_tables(html: &str, max_tables: usize) -> Vec<ExtractedTable> {
+    if max_tables == 0 || html.is_empty() {
+        return Vec::new();
+    }
+    let lower = html.to_ascii_lowercase();
+    let mut tables = Vec::new();
+    let mut pos = 0;
+    while let Some((_start, end)) = find_open_tag(&lower, pos, "table") {
+        pos = end + 1;
+        let Some(inner) = inner_html_until_close(html, &lower, end + 1, "table") else { continue };
+        let table = parse_table_inner(&inner);
+        if !table.headers.is_empty() || !table.rows.is_empty() {
+            tables.push(table);
+        }
+        if tables.len() >= max_tables {
+            break;
+        }
+    }
+    tables
+}
+
+fn parse_table_inner(inner: &str) -> ExtractedTable {
+    let lower = inner.to_ascii_lowercase();
+    let mut table = ExtractedTable::default();
+    let mut pos = 0;
+    while let Some((_tr_start, tr_end)) = find_open_tag(&lower, pos, "tr") {
+        pos = tr_end + 1;
+        let Some(row_html) = inner_html_until_close(inner, &lower, tr_end + 1, "tr") else { continue };
+        let row_lower = row_html.to_ascii_lowercase();
+        let mut cells: Vec<String> = Vec::new();
+        let mut cell_pos = 0;
+        while let Some(found) = next_table_cell(&row_lower, cell_pos) {
+            let (tag, _start, end) = found;
+            cell_pos = end + 1;
+            let Some(cell_html) = inner_html_until_close(&row_html, row_lower.as_str(), end + 1, tag) else { continue };
+            let text = collapse_table_cell(&cell_html);
+            if !text.is_empty() {
+                cells.push(text);
+            }
+        }
+        if cells.is_empty() {
+            continue;
+        }
+        if row_lower.contains("<th") && table.headers.is_empty() {
+            table.headers = cells;
+        } else {
+            table.rows.push(cells);
+        }
+        if table.rows.len() >= 60 {
+            break;
+        }
+    }
+    table
+}
+
+/// Next `<th>` or `<td>` opening tag at or after `from`, in document order.
+fn next_table_cell(lower: &str, from: usize) -> Option<(&'static str, usize, usize)> {
+    let th = find_open_tag(lower, from, "th");
+    let td = find_open_tag(lower, from, "td");
+    match (th, td) {
+        (Some(a), Some(b)) if a.0 <= b.0 => Some(("th", a.0, a.1)),
+        (Some(_), Some(b)) => Some(("td", b.0, b.1)),
+        (Some(a), None) => Some(("th", a.0, a.1)),
+        (None, Some(b)) => Some(("td", b.0, b.1)),
+        (None, None) => None,
+    }
+}
+
+fn collapse_table_cell(cell: &str) -> String {
+    let text = strip_tags(&decode_entities(&cell.replace("<br>", " ").replace("<br/>", " ")));
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    text.chars().take(200).collect::<String>().trim().to_string()
+}
+
+/// Pipe-table Markdown for extracted tables (max 6000 chars).
+pub fn tables_to_markdown(tables: &[ExtractedTable]) -> String {
+    let mut out = String::new();
+    for (i, table) in tables.iter().enumerate() {
+        let mut headers: Vec<String> = table.headers.clone();
+        if headers.is_empty() {
+            headers = (0..table.rows.first().map(Vec::len).unwrap_or(0))
+                .map(|n| format!("Column {}", n + 1))
+                .collect();
+        }
+        if headers.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("## Table {}\n\n", i + 1));
+        out.push_str(&format!("| {} |\n", headers.join(" | ")));
+        out.push_str(&format!("| {} |\n", vec!["---"; headers.len()].join(" | ")));
+        for row in &table.rows {
+            let mut cells = row.clone();
+            cells.resize(headers.len(), String::new());
+            out.push_str(&format!("| {} |\n", cells.iter().take(headers.len()).map(|c| c.replace('|', "\\|")).collect::<Vec<_>>().join(" | ")));
+        }
+        out.push('\n');
+        if out.chars().count() >= STRUCTURED_MD_MAX_CHARS {
+            break;
+        }
+    }
+    let (truncated, _) = truncate_chars(&out, STRUCTURED_MD_MAX_CHARS);
+    truncated
 }
 
 /// Structured metadata pulled from `<script type="application/ld+json">`
@@ -1213,7 +1601,7 @@ pub fn extract_links(html: &str, base_url: &str) -> Vec<ExtractedLink> {
             continue;
         }
         let absolute = match (&base, Url::parse(href)) {
-            (Some(b), Ok(absolute)) => absolute.clone(),
+            (Some(_base), Ok(absolute)) => absolute.clone(),
             (Some(b), Err(_)) => match b.join(href) {
                 Ok(joined) => joined,
                 Err(_) => continue,
@@ -1267,7 +1655,7 @@ fn links_from_markdown(md: &str, base_url: &str) -> Vec<ExtractedLink> {
             let inner = tail[1..close].trim();
             let href = inner.split_whitespace().next().unwrap_or(inner);
             let resolved = match (&base, Url::parse(href)) {
-                (Some(b), Ok(a)) => Some(a),
+                (Some(_base), Ok(a)) => Some(a),
                 (Some(b), Err(_)) => b.join(href).ok(),
                 (None, Ok(a)) => Some(a),
                 (None, Err(_)) => None,
@@ -1509,18 +1897,20 @@ fn accept_header_for(host: &str) -> &'static str {
 ///   Markdown via [`json_to_markdown`] instead of failing readability.
 /// - Classifies the result with [`classify_page`]: real content (>= 2,500
 ///   extracted chars) is always `ok`, never a CAPTCHA gate.
-/// - Rejects private / loopback / link-local / internal addresses before
-///   every hop (including redirects) and requires DNS answers to all be
-///   public. Caller-supplied clients cannot be DNS-pinned per request, so
-///   the DNS check is best-effort; pass a no-redirect client to let every
-///   redirect hop be validated individually.
+/// - Resolves each hostname once, then pins those exact public addresses
+///   with `reqwest::ClientBuilder::resolve_to_addrs` for the request. This
+///   closes the DNS-rebinding TOCTOU: a second lookup inside the transport
+///   cannot swap in a private address. Redirects use a fresh pin per hop.
+/// - Streams the response body with a hard cap on *decoded* bytes (gzip /
+///   brotli inflation cannot exceed it), paces requests per host, and
+///   records `Retry-After` / exponential backoff on HTTP 429.
 /// - Never caches `human` / `live` / `err` outcomes; instead records a
 ///   7-day host route so the next fetch short-circuits to the Live Browser.
 ///
 /// Network and HTTP failures produce `Ok` pages with `status = "err"`;
 /// only invalid URLs and SSRF rejections return `Err`.
 pub async fn fetch_and_extract(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     cache: &WebCache,
     url: &str,
     focus: &str,
@@ -1540,14 +1930,32 @@ pub async fn fetch_and_extract(
                 let eutils_url = format!(
                     "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id={seg}&retmode=text&rettype=abstract"
                 );
-                if let Ok(resp) = client
-                    .get(&eutils_url)
-                    .timeout(std::time::Duration::from_secs(12))
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(text) = resp.text().await {
+                // The fast path is still a network fetch: pin its DNS too.
+                let fast_result = async {
+                    let addrs = resolve_public_addrs("eutils.ncbi.nlm.nih.gov", 443).await?;
+                    let pinned = build_pinned_client("eutils.ncbi.nlm.nih.gov", &addrs)?;
+                    wait_for_host("eutils.ncbi.nlm.nih.gov").await;
+                    let resp = pinned
+                        .get(&eutils_url)
+                        .timeout(Duration::from_secs(12))
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if resp.status().as_u16() == 429 {
+                        let delay = note_host_rate_limit(
+                            "eutils.ncbi.nlm.nih.gov",
+                            retry_after_from_headers(resp.headers()),
+                        );
+                        return Err(format!("NCBI E-Utilities rate limited; backed off {delay:?}"));
+                    }
+                    if !resp.status().is_success() {
+                        return Err(format!("NCBI E-Utilities HTTP {}", resp.status()));
+                    }
+                    read_body_capped(resp).await.map(|(text, _)| text)
+                }
+                .await;
+                if let Ok(text) = fast_result {
+                    {
                             let clean = clean_markdown(&text);
                             if clean.len() >= 120 {
                                 let title = clean
@@ -1585,7 +1993,6 @@ pub async fn fetch_and_extract(
                                     cached: false,
                                 });
                             }
-                        }
                     }
                 }
             }
@@ -1646,20 +2053,38 @@ pub async fn fetch_and_extract(
     let mut response_modified: Option<String> = None;
     let mut final_url = url.to_string();
     let mut http_error: Option<String> = None;
+    let mut body_truncated = false;
+    let mut pinned_client: Option<reqwest::Client> = None;
+    let mut pinned_host = String::new();
 
     for _hop in 0..6 {
-        // Validate (and DNS-check) every hop, including redirects.
+        // Validate every hop, including redirects. Hostnames are resolved
+        // once and the resulting addresses are pinned into a no-redirect
+        // client, so the transport never performs a second (rebinding-prone)
+        // lookup.
         let host = current
             .host_str()
             .map(|h| h.to_ascii_lowercase())
             .unwrap_or_default();
         let port = current.port_or_known_default().unwrap_or(80);
-        if host.parse::<IpAddr>().is_err() {
-            check_host_public(&host, port)
-                .await
-                .map_err(|e| WebError::Message(e))?;
+        if pinned_client.is_none() || pinned_host != host {
+            let hop_client = if let Ok(ip) = host.parse::<IpAddr>() {
+                if !is_public_ip(ip) {
+                    return Err(WebError::Message(format!("refusing non-public IP literal: {host}")));
+                }
+                build_literal_client().map_err(WebError::Message)?
+            } else {
+                let addrs = resolve_public_addrs(&host, port)
+                    .await
+                    .map_err(WebError::Message)?;
+                build_pinned_client(&host, &addrs).map_err(WebError::Message)?
+            };
+            pinned_client = Some(hop_client);
+            pinned_host = host.clone();
         }
-        let mut request = client
+        wait_for_host(&host).await;
+        let hop_client = pinned_client.as_ref().expect("pinned client");
+        let mut request = hop_client
             .get(current.clone())
             .header("Accept", accept_header_for(&host))
             .header("User-Agent", "Kotoba-Research/1.0");
@@ -1676,6 +2101,22 @@ pub async fn fetch_and_extract(
             .map_err(|_| WebError::Message(format!("request timed out for '{url}'")))?
             .map_err(|e| WebError::Message(format!("request failed for '{url}': {e}")))?;
         let status = response.status();
+        if status.as_u16() == 429 {
+            let retry_after = retry_after_from_headers(response.headers());
+            let waited = note_host_rate_limit(&host, retry_after);
+            return Ok(ExtractedPage {
+                url: url.to_string(),
+                title: String::new(),
+                byline: String::new(),
+                published: String::new(),
+                status: "err".to_string(),
+                markdown: format!("source returned HTTP 429 for '{url}'; backing off {waited:?}"),
+                passages: Vec::new(),
+                truncated: false,
+                links: Vec::new(),
+                cached: false,
+            });
+        }
         // The effective URL may differ when the caller's client follows
         // redirects itself; validate it too.
         let effective = response.url().clone();
@@ -1738,12 +2179,11 @@ pub async fn fetch_and_extract(
             .get("last-modified")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        let bytes = response
-            .bytes()
+        let (body, capped) = read_body_capped(response)
             .await
             .map_err(|e| WebError::Message(format!("failed to read body of '{url}': {e}")))?;
-        let len = bytes.len().min(MAX_BODY_BYTES);
-        response_body = Some(String::from_utf8_lossy(&bytes[..len]).into_owned());
+        body_truncated = capped;
+        response_body = Some(body);
         final_url = effective.to_string();
         break;
     }
@@ -1815,7 +2255,7 @@ pub async fn fetch_and_extract(
                 status: "ok".to_string(),
                 markdown,
                 passages,
-                truncated,
+                truncated: truncated || body_truncated,
                 links: Vec::new(),
                 cached: false,
             });
@@ -1886,7 +2326,7 @@ pub async fn fetch_and_extract(
         status: "ok".to_string(),
         markdown,
         passages,
-        truncated,
+        truncated: truncated || body_truncated,
         links: extracted.links,
         cached: false,
     })
@@ -2220,5 +2660,97 @@ mod tests {
         assert_eq!(accept_header_for("api.github.com"), accept_header_for("API.GitHub.com"));
         assert!(accept_header_for("api.github.com").starts_with("application/vnd.github+json"));
         assert!(accept_header_for("gist.api.github.com").starts_with("application/vnd.github+json"));
+    }
+
+    #[tokio::test]
+    async fn streaming_body_cap_counts_decoded_bytes() {
+        // Simulates a gzip-expanded stream: three chunks, cap of 10 bytes.
+        let chunks: Vec<Result<Vec<u8>, String>> = vec![
+            Ok(b"12345".to_vec()),
+            Ok(b"67890ABCDE".to_vec()),
+            Ok(b"MORE".to_vec()),
+        ];
+        let (bytes, truncated) = collect_capped_bytes(futures_util::stream::iter(chunks), 10)
+            .await
+            .expect("collect");
+        assert!(truncated);
+        assert_eq!(bytes, b"1234567890");
+        assert_eq!(decode_capped_bytes(&bytes), "1234567890");
+
+        let exact: Vec<Result<Vec<u8>, String>> = vec![Ok(b"1234567890".to_vec())];
+        let (bytes, truncated) = collect_capped_bytes(futures_util::stream::iter(exact), 10)
+            .await
+            .expect("collect exact");
+        assert!(!truncated);
+        assert_eq!(bytes.len(), 10);
+
+        let failing: Vec<Result<Vec<u8>, String>> = vec![Err("broken stream".to_string())];
+        assert!(collect_capped_bytes(futures_util::stream::iter(failing), 100).await.is_err());
+    }
+
+    #[test]
+    fn per_host_pacing_and_429_backoff_are_isolated_by_host() {
+        let now = Instant::now();
+        assert_eq!(reserve_host_slot("pace-a.example", now, Duration::from_millis(50)), Duration::ZERO);
+        let second = reserve_host_slot("PACE-A.example", now, Duration::from_millis(50));
+        assert!(second >= Duration::from_millis(49), "second slot delayed: {second:?}");
+        assert_eq!(reserve_host_slot("pace-b.example", now, Duration::from_millis(50)), Duration::ZERO);
+
+        let delay = note_host_rate_limit("rate-a.example", Duration::from_millis(120));
+        assert_eq!(delay, Duration::from_millis(120));
+        assert!(host_gate_delay("RATE-A.example") > Duration::from_millis(50));
+        assert_eq!(host_gate_delay("rate-b.example"), Duration::ZERO);
+        // Exponential backoff when Retry-After is absent.
+        let exponential = note_host_rate_limit("rate-b.example", Duration::ZERO);
+        assert_eq!(exponential, Duration::from_secs(1));
+        let exponential2 = note_host_rate_limit("rate-b.example", Duration::ZERO);
+        assert_eq!(exponential2, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn retry_after_header_is_capped_and_numeric_only() {
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "7".parse().unwrap());
+        assert_eq!(retry_after_from_headers(&headers), Duration::from_secs(7));
+        headers.insert(reqwest::header::RETRY_AFTER, "999999".parse().unwrap());
+        assert_eq!(retry_after_from_headers(&headers), Duration::from_secs(MAX_RETRY_AFTER_SECS));
+        headers.insert(reqwest::header::RETRY_AFTER, "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap());
+        assert_eq!(retry_after_from_headers(&headers), Duration::ZERO);
+    }
+
+    #[test]
+    fn open_graph_and_html_tables_are_extracted_additively() {
+        let html = concat!(
+            "<html><head>",
+            "<meta property='og:title' content='Quarterly Results'>",
+            "<meta name=\"og:description\" content='Revenue rose 12% year over year.'>",
+            "<meta property=\"og:site_name\" content='Example Investor Relations'>",
+            "<meta property=\"og:image\" content='https://example.com/chart.png'>",
+            "</head><body><article><p>The narrative body explains the quarter.</p>",
+            "<table><thead><tr><th>Metric</th><th>2024</th></tr></thead>",
+            "<tbody><tr><td>Revenue</td><td>1,240</td></tr><tr><td>Margin</td><td>18%</td></tr></tbody></table>",
+            "</article></body></html>"
+        );
+        let og = extract_open_graph(html);
+        assert_eq!(og.title, "Quarterly Results");
+        assert_eq!(og.description, "Revenue rose 12% year over year.");
+        assert_eq!(og.site_name, "Example Investor Relations");
+        assert_eq!(og.images, vec!["https://example.com/chart.png"]);
+
+        let tables = extract_html_tables(html, 4);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].headers, vec!["Metric", "2024"]);
+        assert_eq!(tables[0].rows.len(), 2);
+        assert_eq!(tables[0].rows[0], vec!["Revenue", "1,240"]);
+        let md = tables_to_markdown(&tables);
+        assert!(md.contains("| Metric | 2024 |"));
+        assert!(md.contains("| Revenue | 1,240 |"));
+
+        let structured = extract_structured_data(html);
+        assert_eq!(structured.open_graph.title, "Quarterly Results");
+        let extracted = extract_markdown(html, "https://example.com/q3");
+        assert!(extracted.markdown.contains("narrative body"), "body retained");
+        assert!(extracted.markdown.contains("Revenue") && extracted.markdown.contains("1,240"), "table retained: {}", extracted.markdown);
+        assert!(extracted.markdown.contains("Example Investor Relations"), "og retained");
     }
 }

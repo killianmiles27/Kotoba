@@ -3,6 +3,7 @@ dist/
 src-tauri/target/
 .qa/
 qa/
+.herdr-evidence/
 *.db
 *.db-wal
 *.db-shm

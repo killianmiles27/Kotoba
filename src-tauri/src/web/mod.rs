@@ -14,6 +14,7 @@
 
 pub mod cache;
 pub mod extract;
+pub mod research;
 pub mod search;
 
 pub use cache::{canonical_url_key, CachedPage, CachedSearch, HostRoute, PassageHit, WebCache, WebError};
@@ -26,6 +27,12 @@ pub use search::{
     cap_per_host, canonical_search_key, dedup_hits, hit_id, make_hit, percent_decode, rrf_merge,
     truncate_snippet, wants_crossref, wants_hn, wants_wiki, SearchHit, SearchKeys, SearchOptions,
     SearchOutput,
+};
+pub use research::{
+    anchor_findings, classify_identifier, decompose_query, detect_contradictions, evidence_gaps,
+    normalize_identifier, resolve_academic_and_regulatory_ids, Citation, Contradiction,
+    EvidenceLedger, EvidenceSpan, IdentifierKind, ResearchDossier, ResearchOptions, ResearchSession,
+    ResolvedIdentifier,
 };
 
 #[cfg(test)]

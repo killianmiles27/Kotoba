@@ -6,6 +6,15 @@
 //! after 5 minutes of inactivity to release 100% of VRAM, and shuts down
 //! cleanly when Kotoba exits.
 
+pub mod profiles;
+
+pub use profiles::{
+    select_dflash2_enabled, verify_offline_bundle, verify_startup_health, BundleFileRole,
+    DFlash2Mode, OfflineBundleError, OfflineBundleFile, OfflineBundleVerification,
+    OfflineModelBundle, RuntimeFormat, StartupHealthCheck, StartupHealthError,
+    StartupHealthReport, TaskKind, ThinkingEffort, VramProfile,
+};
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -49,6 +58,64 @@ const TOKENIZER_FILES: &[&str] = &[
     "merges.txt",
     "token_type.json",
 ];
+
+/// Env keys that can activate strict air-gap mode without requiring a change
+/// to the Tauri command surface. `defense_airgap` deployment profiles and any
+/// `KOTOBA_AIRGAP`/`KOTOBA_AIR_GAP` truthy flag both block every network fetch.
+const AIRGAP_PROFILE_ENV: &str = "KOTOBA_DEPLOYMENT_PROFILE";
+const AIRGAP_FLAG_ENV: &[&str] = &["KOTOBA_AIRGAP", "KOTOBA_AIR_GAP", "KOTOBA_OFFLINE_ONLY"];
+
+fn is_truthy_airgap_flag(value: Option<&str>) -> bool {
+    matches!(
+        value
+            .map(str::trim)
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on" | "defense_airgap")
+    )
+}
+
+fn air_gap_mode_from_values(profile: Option<&str>, flags: &[Option<&str>]) -> bool {
+    let profile_is_airgap = profile
+        .map(str::trim)
+        .map(|s| s.eq_ignore_ascii_case("defense_airgap"))
+        .unwrap_or(false);
+    profile_is_airgap || flags.iter().any(|flag| is_truthy_airgap_flag(*flag))
+}
+
+/// True when Kotoba is running in strict air-gap / local-only mode.
+///
+/// Two inputs are consulted so the answer is always at least as strict as any
+/// single subsystem: the process environment (legacy flags, kept for CLI and
+/// harness runs) and the process-wide [`AirGapGuard`], which is the single
+/// source of truth seeded from the persisted deployment profile on boot.
+pub fn is_air_gap_mode() -> bool {
+    let profile = std::env::var(AIRGAP_PROFILE_ENV).ok();
+    let flag_values: Vec<String> = AIRGAP_FLAG_ENV
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .collect();
+    let flags: Vec<Option<&str>> = flag_values.iter().map(|s| Some(s.as_str())).collect();
+    air_gap_mode_from_values(profile.as_deref(), &flags)
+        || crate::providers::airgap::AirGapGuard::profile().is_airgapped()
+}
+
+fn air_gap_download_error() -> String {
+    "Air-gap mode is active: downloading is blocked. Import a SHA-256-verified offline model bundle from a local folder or USB drive instead.".to_string()
+}
+
+fn downloads_allowed_when(air_gap: bool) -> Result<(), String> {
+    if air_gap {
+        Err(air_gap_download_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Fail-closed guard used by every download/fetch path in this module.
+fn ensure_downloads_allowed() -> Result<(), String> {
+    downloads_allowed_when(is_air_gap_mode())
+}
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -350,6 +417,10 @@ struct RuntimeState {
     last_used: Instant,
     download_cancel: Option<CancellationToken>,
     active_conversation: Option<String>,
+    /// Number of live guards reserving the slot for `active_conversation`.
+    /// Ref-counted so a duplicate guard dropping can never release the slot
+    /// while the real owner is still generating.
+    active_holds: u32,
 }
 
 /// RAII guard ensuring only one Local AI chat turn runs at a time on the
@@ -367,8 +438,14 @@ impl Drop for LocalAiTurnGuard {
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Only the last guard for this conversation releases the slot, and
+        // only if the slot is still ours (a slot taken over by another
+        // conversation must never be cleared by a stale guard).
         if st.active_conversation.as_deref() == Some(self.conversation_id.as_str()) {
-            st.active_conversation = None;
+            st.active_holds = st.active_holds.saturating_sub(1);
+            if st.active_holds == 0 {
+                st.active_conversation = None;
+            }
         }
         st.last_used = Instant::now();
     }
@@ -399,6 +476,7 @@ impl LocalAiManager {
                 last_used: Instant::now(),
                 download_cancel: None,
                 active_conversation: None,
+                active_holds: 0,
             }),
             start_lock: AsyncMutex::new(()),
             hardware_cache: Mutex::new(None),
@@ -452,20 +530,27 @@ impl LocalAiManager {
     }
 
     /// Acquire exclusive single-slot access for a Local AI chat turn.
-    /// Rejects a second concurrent chat with a clear, friendly message.
+    /// Rejects a second concurrent chat from a *different* conversation with a
+    /// clear, friendly message. A repeated acquire from the same conversation
+    /// ref-counts the reservation, so whichever guard drops first never frees
+    /// the slot while the other owner is still generating.
     pub fn try_acquire_turn(
         self: &Arc<Self>,
         conversation_id: &str,
     ) -> Result<LocalAiTurnGuard, String> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref active) = st.active_conversation {
-            if active != conversation_id {
+        match st.active_conversation.as_deref() {
+            Some(active) if active != conversation_id => {
                 return Err(format!(
                     "LOCAL_AI_BUSY:{active}:Local AI is finishing another chat — it answers one chat at a time on your PC. Wait a moment or stop the other chat first."
                 ));
             }
+            Some(_) => st.active_holds = st.active_holds.saturating_add(1),
+            None => {
+                st.active_conversation = Some(conversation_id.to_string());
+                st.active_holds = 1;
+            }
         }
-        st.active_conversation = Some(conversation_id.to_string());
         st.last_used = Instant::now();
         Ok(LocalAiTurnGuard {
             manager: Arc::clone(self),
@@ -480,15 +565,17 @@ impl LocalAiManager {
         }
     }
 
-    /// Synchronously kill the local AI process tree and release 100% of VRAM.
-    pub fn stop_sync(&self) {
-        let (pid, child, profile_path) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.running = false;
-            st.starting = false;
-            (st.child_pid.take(), st.child.take(), st.profile_path.take())
-        };
+    /// Take the live process handles out of the state under the state lock so
+    /// the (slow) kill can happen without holding it.
+    fn take_runtime(&self) -> (Option<u32>, Option<Child>, Option<PathBuf>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.running = false;
+        st.starting = false;
+        (st.child_pid.take(), st.child.take(), st.profile_path.take())
+    }
 
+    /// Kill one taken runtime (shared by `stop_sync` and the idle watchdog).
+    fn kill_runtime((pid, child, profile_path): (Option<u32>, Option<Child>, Option<PathBuf>)) {
         if let Some(pid) = pid {
             #[cfg(target_os = "windows")]
             {
@@ -508,6 +595,45 @@ impl LocalAiManager {
         }
         if let Some(p) = profile_path {
             let _ = fs::remove_file(p);
+        }
+    }
+
+    /// Synchronously kill the local AI process tree and release 100% of VRAM.
+    pub fn stop_sync(&self) {
+        Self::kill_runtime(self.take_runtime());
+    }
+
+    /// Sleep the server only when it is genuinely idle.
+    ///
+    /// The whole decision is made under the state lock: an active turn
+    /// reservation (`active_conversation`), a start in progress, or a
+    /// non-expired idle window all veto the stop. The watchdog therefore can
+    /// never kill the engine while a chat turn is streaming — the previous
+    /// check-then-kill window is closed, and taking the process handles under
+    /// the same lock means a turn that starts right after us calls
+    /// `ensure_running`, which spawns a fresh engine instead of inheriting a
+    /// half-killed one.
+    fn stop_if_idle(&self) -> bool {
+        let idle = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let expired = st.running
+                && !st.starting
+                && st.active_conversation.is_none()
+                && st.last_used.elapsed() >= Duration::from_secs(IDLE_TIMEOUT_SECS);
+            if expired {
+                st.running = false;
+                st.starting = false;
+                Some((st.child_pid.take(), st.child.take(), st.profile_path.take()))
+            } else {
+                None
+            }
+        };
+        match idle {
+            Some(runtime) => {
+                Self::kill_runtime(runtime);
+                true
+            }
+            None => false,
         }
     }
 
@@ -760,15 +886,22 @@ impl LocalAiManager {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
-                let should_stop = {
-                    let st = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if !st.running {
+                {
+                    // `running` is cleared by stop_sync/stop_if_idle, so this
+                    // read is only a fast exit for an already-stopped engine.
+                    let running = mgr
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .running;
+                    if !running {
                         return;
                     }
-                    st.last_used.elapsed() >= Duration::from_secs(IDLE_TIMEOUT_SECS)
-                };
-                if should_stop {
-                    mgr.stop_sync();
+                }
+                // Idle recheck happens under the state lock inside
+                // `stop_if_idle`, which also refuses to stop while a turn
+                // reservation is held.
+                if mgr.stop_if_idle() {
                     return;
                 }
             }
@@ -854,6 +987,9 @@ impl LocalAiManager {
             .map_err(|e| format!("Failed to create Local AI folder: {e}"))?;
 
         if !paths.is_complete() {
+            // Air-gap deployments may only adopt a verified offline bundle;
+            // never construct an HTTP client or issue a request.
+            ensure_downloads_allowed()?;
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(3600))
                 .user_agent("Kotoba-LocalAI/0.1")
@@ -1077,6 +1213,8 @@ async fn stream_download(
     app: Option<&AppHandle>,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
+    // Defense in depth: even a future caller cannot fetch in air-gap mode.
+    ensure_downloads_allowed()?;
     if dest.exists() {
         return Ok(());
     }
@@ -1291,6 +1429,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn air_gap_mode_blocks_all_download_paths() {
+        assert!(air_gap_mode_from_values(Some("defense_airgap"), &[]));
+        assert!(air_gap_mode_from_values(Some(" DEFENSE_AIRGAP "), &[]));
+        assert!(!air_gap_mode_from_values(Some("enterprise"), &[]));
+        assert!(air_gap_mode_from_values(None, &[Some("1")]));
+        assert!(air_gap_mode_from_values(None, &[Some("true"), None]));
+        assert!(air_gap_mode_from_values(None, &[None, Some("yes")]));
+        assert!(!air_gap_mode_from_values(None, &[Some("0"), Some("false")]));
+
+        let err = downloads_allowed_when(true).expect_err("air-gap must fail closed");
+        assert!(err.contains("Air-gap mode is active"));
+        assert!(err.contains("offline model bundle"));
+        assert!(downloads_allowed_when(false).is_ok());
+    }
+
+    #[test]
+    fn hardened_profile_types_are_reexported_from_local_ai() {
+        let profile: VramProfile = VramProfile::from_vram_mib(12_288);
+        assert_eq!(profile, VramProfile::Balanced64k);
+        assert_eq!(RuntimeFormat::Strata.extension(), ".strata");
+        assert_eq!(ThinkingEffort::parse("high"), Some(ThinkingEffort::High));
+        assert_eq!(DFlash2Mode::Auto, DFlash2Mode::default());
+        assert!(verify_startup_health(65_536, 65_536, 0).is_ok());
+        assert!(select_dflash2_enabled(DFlash2Mode::Auto, TaskKind::LongFormProse, 16.0) == false);
+    }
+
+    #[test]
     fn gpu_detection_parses_vram_and_enforces_10gb_threshold() {
         let rtx4060ti = parse_nvidia_smi_output("NVIDIA GeForce RTX 4060 Ti, 16380\n");
         assert!(rtx4060ti.has_nvidia_gpu);
@@ -1349,6 +1514,47 @@ mod tests {
         let _g2 = mgr
             .try_acquire_turn("conv-2")
             .expect("second chat acquires slot after first drops");
+    }
+
+    #[test]
+    fn duplicate_guard_for_same_conversation_refcounts_the_slot() {
+        let mgr = Arc::new(LocalAiManager::new());
+        let owner = mgr.try_acquire_turn("conv-1").expect("owner acquires slot");
+        let duplicate = mgr
+            .try_acquire_turn("conv-1")
+            .expect("same-conversation re-acquire is ref-counted, not a second slot");
+        drop(owner);
+        assert!(
+            mgr.try_acquire_turn("conv-2").is_err(),
+            "dropping a duplicate guard must not release the owner's live slot"
+        );
+        drop(duplicate);
+        assert!(
+            mgr.try_acquire_turn("conv-2").is_ok(),
+            "the slot frees once the last guard for the conversation drops"
+        );
+    }
+
+    #[test]
+    fn idle_watchdog_never_stops_a_server_with_a_live_turn_reservation() {
+        let mgr = Arc::new(LocalAiManager::new());
+        let guard = mgr.try_acquire_turn("conv-1").expect("turn reserves the slot");
+        let expire = |mgr: &LocalAiManager| {
+            let mut st = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.running = true;
+            st.last_used = Instant::now() - Duration::from_secs(IDLE_TIMEOUT_SECS + 60);
+        };
+        expire(&mgr);
+        assert!(
+            !mgr.stop_if_idle(),
+            "an active turn reservation must veto the idle stop"
+        );
+        drop(guard);
+        expire(&mgr);
+        assert!(
+            mgr.stop_if_idle(),
+            "an expired idle window with no reservation stops the engine"
+        );
     }
 
     /// Live 5-case multi-tool hillclimb against the local Inkling-2-Mini SQ-10
