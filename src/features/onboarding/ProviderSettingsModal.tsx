@@ -1288,6 +1288,42 @@ const GeneralPanel: React.FC = () => {
           </p>
         </div>
 
+        <div data-testid="update-check-card" className="mb-[18px] rounded-[10px] p-[16px]" style={{ backgroundColor: "var(--bg-elevated)", border: "1px solid var(--border)" }}>
+          <div className="flex flex-wrap items-start justify-between gap-x-[12px] gap-y-[8px]">
+            <div className="min-w-[220px] flex-1">
+              <div style={rowTitle}>App Updates (Stable)</div>
+              <div className="mt-[2px]" style={rowSub}>Your chats, logins, and settings stay put when you update.</div>
+              <div role="status" className="font-mono-code tabular-nums mt-[6px] text-[11px] leading-[15px]" style={{ color: "var(--muted)" }}>
+                {appVersionCaption(updateInfo)}
+                {updateStatus ? ` · ${updateStatus}` : ""}
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-[8px]">
+              <button
+                type="button"
+                data-testid="update-check-btn"
+                onClick={() => void checkForUpdates()}
+                disabled={checkingUpdate || installingUpdate}
+                className="kt-btn-secondary flex h-[30px] shrink-0 items-center px-[11px] text-[12px] leading-[16px] font-medium disabled:opacity-50"
+                style={{ border: "1px solid var(--border-strong)" }}
+              >
+                {checkingUpdate ? "Checking…" : "Check for updates"}
+              </button>
+              {updateInfo?.update_available && (
+                <button
+                  type="button"
+                  data-testid="update-install-btn"
+                  onClick={() => void installAvailableUpdate()}
+                  disabled={checkingUpdate || installingUpdate}
+                  className="kt-btn-primary flex h-[30px] shrink-0 items-center px-[11px] text-[12px] leading-[16px] font-semibold disabled:opacity-60"
+                >
+                  {installingUpdate ? "Updating…" : "Install update"}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
         <div className="flex flex-wrap items-start justify-between gap-x-[16px] gap-y-[10px] py-[18px]" style={{ borderTop: "1px solid var(--border)" }}>
           <div className="min-w-[220px] flex-1">
             <div style={rowTitle}>Appearance mode</div>
@@ -1349,42 +1385,6 @@ const GeneralPanel: React.FC = () => {
               {showTps ? "On" : "Off"}
             </span>
           </label>
-        </div>
-
-        <div data-testid="update-check-card" className="mt-[8px] rounded-[10px] p-[16px]" style={{ backgroundColor: "var(--bg-elevated)", border: "1px solid var(--border)" }}>
-          <div className="flex flex-wrap items-start justify-between gap-x-[12px] gap-y-[8px]">
-            <div className="min-w-[220px] flex-1">
-              <div style={rowTitle}>App Updates (Stable)</div>
-              <div className="mt-[2px]" style={rowSub}>Your chats, logins, and settings stay put when you update.</div>
-              <div className="font-mono-code tabular-nums mt-[6px] text-[11px] leading-[15px]" style={{ color: "var(--muted)" }}>
-                {appVersionCaption(updateInfo)}
-                {updateStatus ? ` · ${updateStatus}` : ""}
-              </div>
-            </div>
-            <div className="flex shrink-0 items-center gap-[8px]">
-              <button
-                type="button"
-                data-testid="update-check-btn"
-                onClick={() => void checkForUpdates(true)}
-                disabled={checkingUpdate}
-                className="kt-btn-secondary flex h-[30px] shrink-0 items-center px-[11px] text-[12px] leading-[16px] font-medium disabled:opacity-50"
-                style={{ border: "1px solid var(--border-strong)" }}
-              >
-                {checkingUpdate ? "Checking…" : "Check for updates"}
-              </button>
-              {updateInfo?.update_available && (
-                <button
-                  type="button"
-                  data-testid="update-install-btn"
-                  onClick={() => void installAvailableUpdate()}
-                  disabled={installingUpdate}
-                  className="kt-btn-primary flex h-[30px] shrink-0 items-center px-[11px] text-[12px] leading-[16px] font-semibold disabled:opacity-60"
-                >
-                  {installingUpdate ? "Updating…" : "Install update"}
-                </button>
-              )}
-            </div>
-          </div>
         </div>
       </div>
     </div>
@@ -1791,7 +1791,7 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                     );
                   })}
                 </nav>
-                <div className="flex min-w-0 flex-1 flex-col">
+                <div className="flex min-h-0 min-w-0 flex-1 flex-col">
 
               {activeTab === "general" && (
                 <div

@@ -189,6 +189,7 @@ export default function App() {
   const loadBootstrap = useKotobaStore((s) => s.loadBootstrap);
   const updateInfo = useKotobaStore((s) => s.updateInfo);
   const updateDismissed = useKotobaStore((s) => s.updateDismissed);
+  const checkingUpdate = useKotobaStore((s) => s.checkingUpdate);
   const installingUpdate = useKotobaStore((s) => s.installingUpdate);
   const updateStatus = useKotobaStore((s) => s.updateStatus);
   const checkForUpdates = useKotobaStore((s) => s.checkForUpdates);
@@ -198,7 +199,7 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<SidebarSection>("home");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<"providers" | "general" | null>(null);
   const [approvalOpen, setApprovalOpen] = useState(false);
   const [studioFullscreen, setStudioFullscreen] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
@@ -230,8 +231,13 @@ export default function App() {
   }, [captureShellInvoker]);
   const openSettings = useCallback(() => {
     captureShellInvoker();
-    setSettingsOpen(true);
+    setSettingsTab("providers");
   }, [captureShellInvoker]);
+  const openUpdateSettings = useCallback(() => {
+    captureShellInvoker();
+    setSettingsTab("general");
+    void checkForUpdates();
+  }, [captureShellInvoker, checkForUpdates]);
   const openOnboarding = useCallback(() => {
     captureShellInvoker();
     setOnboardingOpen(true);
@@ -245,7 +251,7 @@ export default function App() {
     setDeploymentProfile(profile);
   }, []);
   const toggleFocusMode = useCallback(() => setFocusMode((active) => !active), []);
-  const anyModalOpen = paletteOpen || onboardingOpen || settingsOpen;
+  const anyModalOpen = paletteOpen || onboardingOpen || settingsTab !== null;
   const workspaceObscured = anyModalOpen || approvalOpen || harnessOpen;
 
   const openArtifact = openArtifactId
@@ -307,8 +313,8 @@ export default function App() {
     };
   }, []);
 
-  // Quiet startup update check (stable builds only). Silent and
-  // non-blocking: network errors never surface and never block boot.
+  // The stable update check runs at startup without blocking boot.
+  // Settings shows the result when opened.
   useEffect(() => {
     void checkForUpdates();
   }, [checkForUpdates]);
@@ -498,6 +504,7 @@ export default function App() {
           onNewChat={handleNewChat}
           onOpenCommandPalette={openPalette}
           onOpenProviders={openSettings}
+          onCheckForUpdates={openUpdateSettings}
           onOpenOnboarding={openOnboarding}
         />
       )}
@@ -600,7 +607,7 @@ export default function App() {
       </div>
 
       {/* Sleek non-intrusive update pill (stable builds, silent when current) */}
-      {updateInfo?.update_available && !updateDismissed && (
+      {updateInfo?.update_available && !updateDismissed && !settingsTab && (
         <div
           data-testid="update-banner"
           role="status"
@@ -633,7 +640,7 @@ export default function App() {
           <button
             type="button"
             data-testid="update-banner-install-btn"
-            disabled={installingUpdate}
+            disabled={checkingUpdate || installingUpdate}
             onClick={() => void installAvailableUpdate()}
             className="kt-btn-primary flex h-[28px] shrink-0 items-center px-[10px] text-[12px] leading-[16px] font-semibold disabled:opacity-60"
           >
@@ -682,11 +689,12 @@ export default function App() {
           />
         </Suspense>
       )}
-      {settingsOpen && (
+      {settingsTab && (
         <Suspense fallback={null}>
           <ProviderSettingsModal
-            open={settingsOpen}
-            onClose={() => setSettingsOpen(false)}
+            open
+            initialTab={settingsTab}
+            onClose={() => setSettingsTab(null)}
             onAddProvider={openOnboarding}
           />
         </Suspense>
