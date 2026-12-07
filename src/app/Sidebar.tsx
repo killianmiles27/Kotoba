@@ -5,6 +5,7 @@ import {
   PanelLeft,
   Folder,
   Layers,
+  RefreshCw,
   Settings,
   Pin,
   Pencil,
@@ -364,6 +365,7 @@ interface SidebarProps {
   onNewChat: () => void;
   onOpenCommandPalette: () => void;
   onOpenProviders: () => void;
+  onCheckForUpdates: () => void;
   onOpenOnboarding: () => void;
 }
 
@@ -373,6 +375,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onNewChat,
   onOpenCommandPalette,
   onOpenProviders,
+  onCheckForUpdates,
   onOpenOnboarding: _onOpenOnboarding,
 }) => {
   // Granular selectors: no streaming / agent-activity subscription here, so
@@ -830,11 +833,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
       </div>
 
-      {/* Settings footer: one clean, unmistakable Settings row. */}
       <footer
-        className="flex shrink-0 px-[8px] py-[8px]"
+        className="flex shrink-0 flex-col gap-[2px] px-[8px] py-[8px]"
         style={{ borderTop: "1px solid var(--rail-border)" }}
       >
+        <button
+          type="button"
+          onClick={onCheckForUpdates}
+          aria-haspopup="dialog"
+          data-testid="sidebar-update-check-btn"
+          className="kt-rail-btn flex h-[36px] w-full items-center gap-[8px] px-[8px] text-left text-[12.5px] leading-[16px] font-medium"
+          style={{ color: "var(--rail-ink)" }}
+        >
+          <RefreshCw className="h-[14px] w-[14px] shrink-0" strokeWidth={1.65} aria-hidden="true" />
+          Check for updates
+        </button>
         <button
           type="button"
           onClick={onOpenProviders}

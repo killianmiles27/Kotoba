@@ -354,7 +354,7 @@ interface KotobaState {
   resolvePendingHumanHelp: (resumed: boolean, note?: string) => Promise<void>;
 
   // Stable updater
-  checkForUpdates: (manual?: boolean) => Promise<void>;
+  checkForUpdates: () => Promise<void>;
   installAvailableUpdate: () => Promise<void>;
   dismissUpdate: () => void;
 }
@@ -1684,8 +1684,9 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
 
   // --- Stable updater ---
 
-  checkForUpdates: async (manual = false) => {
-    set({ checkingUpdate: true, updateStatus: manual ? "Checking for updates…" : null });
+  checkForUpdates: async () => {
+    if (get().checkingUpdate || get().installingUpdate) return;
+    set({ checkingUpdate: true, updateStatus: "Checking for updates…" });
     try {
       const info = await ipcCheckForUpdate();
       set({
@@ -1695,17 +1696,16 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
         updateStatus: info.update_available ? null : "You're up to date.",
       });
     } catch {
-      // Automatic startup checks stay silent; manual clicks always show feedback.
       set({
         checkingUpdate: false,
-        updateStatus: manual ? "Couldn't check for updates right now." : null,
+        updateStatus: "Couldn't check for updates right now.",
       });
     }
   },
 
   installAvailableUpdate: async () => {
-    const info = get().updateInfo;
-    if (!info) return;
+    const { updateInfo: info, checkingUpdate, installingUpdate } = get();
+    if (!info?.update_available || checkingUpdate || installingUpdate) return;
     if (info.download_url && info.asset_name) {
       set({ installingUpdate: true, updateStatus: "Downloading update…" });
       let unlisten: (() => void) | null = null;
