@@ -585,8 +585,21 @@ fn tool_exchange(
 }
 
 /// Tool round after which the agent gets a gentle "stop searching, synthesize"
-/// note on its tool results.
+/// note on its tool results for static/non-browser research loops.
 const SYNTHESIS_NUDGE_ROUND: usize = 6;
+
+/// Tool round after which an interactive live-browser session gets the pacing
+/// nudge. Multi-step UI flows (open -> consent -> filter -> inspect -> verify)
+/// legitimately need more rounds than parallel static `read_urls_batch` calls.
+const BROWSER_SYNTHESIS_NUDGE_ROUND: usize = 14;
+
+fn synthesis_nudge_threshold(used_live_browser: bool) -> usize {
+    if used_live_browser {
+        BROWSER_SYNTHESIS_NUDGE_ROUND
+    } else {
+        SYNTHESIS_NUDGE_ROUND
+    }
+}
 
 const SYNTHESIS_NUDGE: &str = "\n\n[Pacing note from Kotoba: you have used several tool rounds without giving a final answer. Stop searching now and synthesize the findings you already verified — create the requested artifact (create_doc/update_doc/create_slides) or answer — instead of chasing more minor details.]";
 
@@ -1508,14 +1521,15 @@ pub async fn send_chat_message(
                 }
                 let mut exchange: Vec<UnifiedMessage> =
                     tool_exchange(assistant, &records[start..]).collect();
-                if round >= SYNTHESIS_NUDGE_ROUND {
+                let used_live_browser = records.iter().any(|c| c.name.starts_with("browser_"));
+                if round >= synthesis_nudge_threshold(used_live_browser) {
                     append_synthesis_nudge(&mut exchange);
                 }
                 request.messages.extend(exchange);
                 // Vision-guided self-verification: when browser_screenshot succeeds, feed the
                 // captured PNG back to multimodal models so they can inspect the live page visually.
                 let mut screenshot_images = Vec::new();
-                let mut screenshot_ids = Vec::new();
+                let mut screenshot_notes = Vec::new();
                 for call in &records[start..] {
                     if call.name == "browser_screenshot" {
                         if let Some(cap_id) = call
@@ -1530,7 +1544,13 @@ pub async fn send_chat_message(
                                     mime_type: "image/png".to_string(),
                                     data_base64: base64::engine::general_purpose::STANDARD.encode(&png),
                                 });
-                                screenshot_ids.push(cap_id.to_string());
+                                let vw = call.output.as_ref().and_then(|v| v.get("viewport_width")).and_then(|v| v.as_u64());
+                                let vh = call.output.as_ref().and_then(|v| v.get("viewport_height")).and_then(|v| v.as_u64());
+                                let dims = match (vw, vh) {
+                                    (Some(w), Some(h)) => format!("{cap_id}, viewport {w}x{h} CSS px"),
+                                    _ => cap_id.to_string(),
+                                };
+                                screenshot_notes.push(dims);
                             }
                         }
                     }
@@ -1551,8 +1571,8 @@ pub async fn send_chat_message(
                     let mut vision_msg = UnifiedMessage::text(
                         "user",
                         format!(
-                            "Visual inspection of your live browser screenshot ({}). Verify that the page shows the desired state cleanly (no obstructing dialogs/popups, animations finished). If anything is incomplete, continue interacting and capture a fresh screenshot before embedding it.",
-                            screenshot_ids.join(", ")
+                            "Visual inspection of your live browser screenshot ({}). Read any visual content shown (canvases, charts, maps, iframes, layouts, availability grids, dialogs). If you need to click a visual element, pass CSS viewport coordinates (0..viewport_width, 0..viewport_height) to browser_click_at(x, y). If anything is incomplete or obstructed, continue interacting before answering or embedding.",
+                            screenshot_notes.join("; ")
                         ),
                     );
                     vision_msg.images = screenshot_images;
@@ -1869,7 +1889,8 @@ pub async fn run_chat_turn_headless(
             }
             let mut exchange: Vec<UnifiedMessage> =
                 tool_exchange(assistant, &records[start..]).collect();
-            if round >= SYNTHESIS_NUDGE_ROUND {
+            let used_live_browser = records.iter().any(|c| c.name.starts_with("browser_"));
+            if round >= synthesis_nudge_threshold(used_live_browser) {
                 append_synthesis_nudge(&mut exchange);
             }
             request.messages.extend(exchange);
@@ -2036,6 +2057,9 @@ fn synthesis_nudge_appends_to_the_last_tool_result_only() {
     assert!(exchange[2].content.starts_with("{\"ok\":2}"), "{}", exchange[2].content);
     assert!(exchange[2].content.contains("Stop searching now"), "{}", exchange[2].content);
     assert_eq!(SYNTHESIS_NUDGE_ROUND, 6);
+    assert_eq!(synthesis_nudge_threshold(false), SYNTHESIS_NUDGE_ROUND);
+    assert_eq!(synthesis_nudge_threshold(true), BROWSER_SYNTHESIS_NUDGE_ROUND);
+    assert!(BROWSER_SYNTHESIS_NUDGE_ROUND > SYNTHESIS_NUDGE_ROUND);
 
     // No tool message in the batch: nothing to append to, nothing changes.
     let mut no_tools = vec![UnifiedMessage::text("assistant", "answer")];
