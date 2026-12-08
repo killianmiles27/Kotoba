@@ -132,6 +132,9 @@ pub(super) fn is_plan_mode_blocked_tool(tool_name: &str) -> bool {
             | "browser_click"
             | "browser_click_at"
             | "browser_type"
+            | "browser_select"
+            | "browser_press_key"
+            | "browser_back"
             | "export_artifact"
     ) || (tool_name.starts_with("mcp__") && !is_readonly_mcp_tool(tool_name))
 }
@@ -253,6 +256,7 @@ fn tool_policy_hook(name: &str) -> HookPoint {
         | "browser_open_and_read" | "browser_open_tab" | "browser_switch_tab"
         | "browser_close_tab" | "browser_list_tabs" | "browser_scroll"
         | "browser_click" | "browser_click_at" | "browser_type"
+        | "browser_select" | "browser_press_key" | "browser_back"
         | "browser_highlight" | "browser_wait" | "browser_screenshot"
         | "browser_request_human_help" | "resolve_academic_and_regulatory_ids" => HookPoint::PreNetwork,
         name if name.starts_with("mcp__") => {

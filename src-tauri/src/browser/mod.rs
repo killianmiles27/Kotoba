@@ -223,6 +223,24 @@ pub fn update_tab(id: &str, url: &str, title: &str) {
     }
 }
 
+/// Update the stored URL/title for whichever tracked tab is currently active
+/// (e.g. after an in-page click, form submit, or history.back() navigates).
+pub fn sync_active_tab(url: &str, title: &str) {
+    if url.is_empty() && title.is_empty() {
+        return;
+    }
+    if let Ok(mut tabs) = browser_tabs().lock() {
+        if let Some(tab) = tabs.iter_mut().find(|t| t.active) {
+            if !url.is_empty() {
+                tab.url = url.to_string();
+            }
+            if !title.is_empty() {
+                tab.title = title.to_string();
+            }
+        }
+    }
+}
+
 /// True when `url` points at a `.pdf` (ignoring query/fragment).
 pub fn is_pdf_url(url: &str) -> bool {
     let normalized = normalize_url(url).to_ascii_lowercase();
@@ -451,6 +469,24 @@ async fn eval_json(app: &AppHandle, script: &str) -> Result<Value, String> {
 
 async fn document_state(app: &AppHandle) -> Result<Value, String> {
     eval_json(app, "({url: location.href, ready: document.readyState, started: performance.timeOrigin})").await
+}
+
+/// Best-effort CSS viewport dimensions and devicePixelRatio for mapping
+/// screenshot pixels back to CSS viewport coordinates in `browser_click_at`.
+pub(crate) async fn viewport_metrics(app: &AppHandle) -> Option<(u32, u32, f64)> {
+    let value = eval_json(
+        app,
+        "({w: Math.round(window.innerWidth || 0), h: Math.round(window.innerHeight || 0), dpr: Number(window.devicePixelRatio || 1)})",
+    )
+    .await
+    .ok()?;
+    let w = value["w"].as_u64()? as u32;
+    let h = value["h"].as_u64()? as u32;
+    let dpr = value["dpr"].as_f64().unwrap_or(1.0);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h, dpr))
 }
 
 /// Capture the live browser WebView as a PNG screenshot.
@@ -1026,7 +1062,7 @@ pub(crate) async fn live_action(
     let before_url = url.as_str().to_string();
     let result = live_action_on(app, action, args, &url).await;
 
-    if action == "click" || action == "type" || action == "clickAt" {
+    if matches!(action, "click" | "type" | "clickAt" | "select" | "pressKey" | "goBack") {
         let navigated = match &result {
             Err(e) if e.contains("navigated") => true,
             Ok(val) if !val.get("page").is_some_and(|page| page.is_object()) => true,
@@ -1060,7 +1096,7 @@ pub(crate) async fn live_action(
                 }
             };
             let new_document = settled_url.as_str() != before_url || generation != before_generation;
-            if !new_document && !settle_confirmed {
+            if !new_document && !settle_confirmed && action != "goBack" {
                 return Err(
                     "The live page did not settle after the action, so the result could not be confirmed. Read the page again before continuing."
                         .to_string(),
@@ -1069,6 +1105,9 @@ pub(crate) async fn live_action(
             return Ok(serde_json::json!({
                 "clicked": action == "click" || action == "clickAt",
                 "typed": action == "type",
+                "selected": action == "select",
+                "pressed": action == "pressKey",
+                "backed": action == "goBack",
                 "navigated": new_document,
                 "page": page,
             }));

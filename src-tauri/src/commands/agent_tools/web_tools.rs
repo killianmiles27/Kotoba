@@ -113,9 +113,17 @@ pub(super) async fn execute_browser_tool(app: &AppHandle, name: &str, args_json:
             let target = required("target")?;
             let result = browser::live_action(app, "click", &[json!(target)]).await?;
             let label = result["label"].as_str().unwrap_or(target);
+            sync_page_tab(&result["page"]);
+            let mut out = json!({"ok": true, "clicked": result["clicked"], "label": label});
+            if let Some(nav) = result.get("navigated") {
+                out["navigated"] = nav.clone();
+            }
+            if result.get("page").is_some_and(Value::is_object) {
+                out["page"] = result["page"].clone();
+            }
             Ok(ToolResult {
                 summary: format!("Clicked '{label}'"),
-                output: json!({"ok": true, "clicked": result["clicked"], "label": label}),
+                output: out,
             })
         }
         "browser_click_at" => {
@@ -123,9 +131,17 @@ pub(super) async fn execute_browser_tool(app: &AppHandle, name: &str, args_json:
             let y = args.get("y").and_then(Value::as_i64).ok_or_else(|| "Expected y to be an integer".to_string())?;
             let result = browser::live_action(app, "clickAt", &[json!(x), json!(y)]).await?;
             let label = result["label"].as_str().unwrap_or("");
+            sync_page_tab(&result["page"]);
+            let mut out = json!({"ok": true, "clicked": result["clicked"], "x": x, "y": y, "label": label});
+            if let Some(nav) = result.get("navigated") {
+                out["navigated"] = nav.clone();
+            }
+            if result.get("page").is_some_and(Value::is_object) {
+                out["page"] = result["page"].clone();
+            }
             Ok(ToolResult {
                 summary: if label.is_empty() { format!("Clicked ({x}, {y})") } else { format!("Clicked '{label}' at ({x}, {y})") },
-                output: json!({"ok": true, "clicked": result["clicked"], "x": x, "y": y, "label": label}),
+                output: out,
             })
         }
         "browser_type" => {
@@ -137,9 +153,72 @@ pub(super) async fn execute_browser_tool(app: &AppHandle, name: &str, args_json:
             }).transpose()?.unwrap_or(false);
             let result = browser::live_action(app, "type", &[json!(target), json!(text), json!(submit)]).await?;
             let label = result["label"].as_str().unwrap_or(target);
+            sync_page_tab(&result["page"]);
+            let mut out = json!({"ok": true, "typed": result["typed"], "label": label});
+            if let Some(nav) = result.get("navigated") {
+                out["navigated"] = nav.clone();
+            }
+            if result.get("page").is_some_and(Value::is_object) {
+                out["page"] = result["page"].clone();
+            }
             Ok(ToolResult {
                 summary: format!("Typed into '{label}'"),
-                output: json!({"ok": true, "typed": result["typed"], "label": label}),
+                output: out,
+            })
+        }
+        "browser_select" => {
+            let target = required("target")?;
+            let value = required("value")?;
+            let result = browser::live_action(app, "select", &[json!(target), json!(value)]).await?;
+            let label = result["label"].as_str().unwrap_or(target);
+            let selected_text = result["text"].as_str().unwrap_or(value);
+            sync_page_tab(&result["page"]);
+            let mut out = json!({
+                "ok": true,
+                "selected": result["selected"],
+                "label": label,
+                "value": result["value"],
+                "text": selected_text,
+            });
+            if let Some(nav) = result.get("navigated") {
+                out["navigated"] = nav.clone();
+            }
+            if result.get("page").is_some_and(Value::is_object) {
+                out["page"] = result["page"].clone();
+            }
+            Ok(ToolResult {
+                summary: format!("Selected '{selected_text}' in '{label}'"),
+                output: out,
+            })
+        }
+        "browser_press_key" => {
+            let key = required("key")?;
+            let result = browser::live_action(app, "pressKey", &[json!(key)]).await?;
+            sync_page_tab(&result["page"]);
+            let mut out = json!({"ok": true, "pressed": result["pressed"], "key": key});
+            if let Some(nav) = result.get("navigated") {
+                out["navigated"] = nav.clone();
+            }
+            if result.get("page").is_some_and(Value::is_object) {
+                out["page"] = result["page"].clone();
+            }
+            Ok(ToolResult {
+                summary: format!("Pressed '{key}' in the live browser"),
+                output: out,
+            })
+        }
+        "browser_back" => {
+            let result = browser::live_action(app, "goBack", &[]).await?;
+            sync_page_tab(&result["page"]);
+            let title = result["page"]["title"].as_str().unwrap_or("previous page");
+            Ok(ToolResult {
+                summary: format!("Navigated back to {title}"),
+                output: json!({
+                    "ok": true,
+                    "backed": true,
+                    "navigated": result["navigated"],
+                    "page": result["page"],
+                }),
             })
         }
         "browser_highlight" => {
@@ -166,13 +245,19 @@ pub(super) async fn execute_browser_tool(app: &AppHandle, name: &str, args_json:
         }
         "browser_screenshot" => {
             let (capture_id, _path, width, height) = browser::capture_screenshot(app).await?;
+            let metrics = browser::viewport_metrics(app).await;
+            let (viewport_width, viewport_height, dpr) = metrics.unwrap_or((width, height, 1.0));
             Ok(ToolResult {
-                summary: format!("Captured the live browser viewport ({width} × {height})"),
+                summary: format!("Captured the live browser viewport ({viewport_width} × {viewport_height} CSS px; PNG {width} × {height})"),
                 output: json!({
                     "ok": true,
                     "capture_id": capture_id,
                     "width": width,
                     "height": height,
+                    "viewport_width": viewport_width,
+                    "viewport_height": viewport_height,
+                    "device_pixel_ratio": dpr,
+                    "visual_inspection": "The captured PNG is attached directly to your next turn so you can inspect canvases, charts, maps, iframes, and layout visually. Use CSS viewport coordinates (0..viewport_width, 0..viewport_height) with browser_click_at(x, y).",
                     "embed_hint": format!(
                         "<img src=\"capture://{capture_id}\" alt=\"describe the screenshot\">"
                     ),
@@ -189,6 +274,15 @@ pub(super) async fn execute_browser_tool(app: &AppHandle, name: &str, args_json:
     }
 }
 
+
+fn sync_page_tab(page: &Value) {
+    if !page.is_object() {
+        return;
+    }
+    let url = page.get("url").and_then(Value::as_str).unwrap_or("");
+    let title = page.get("title").and_then(Value::as_str).unwrap_or("");
+    browser::sync_active_tab(url, title);
+}
 
 /// If `page` came from a `.pdf` URL (or carries <120 chars of text for one),
 /// fetch the PDF bytes and replace the empty snapshot with extracted text.

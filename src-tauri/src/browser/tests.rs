@@ -98,6 +98,25 @@ mod tests {
     }
 
     #[test]
+    fn live_runtime_filters_wrapper_divs_and_surfaces_visual_widgets_and_controls() {
+        // Real interactive controls are collected via interactiveElements, not raw wrapper divs.
+        assert!(LIVE_BROWSER_RUNTIME.contains("function interactiveElements("));
+        assert!(LIVE_BROWSER_RUNTIME.contains("const isWrapperNoise ="));
+        assert!(LIVE_BROWSER_RUNTIME.contains("ranked.slice(0, 80)"));
+        // Select options, visual surfaces (canvas/cross-origin iframe), and new actions are exposed.
+        assert!(LIVE_BROWSER_RUNTIME.contains("visual_surfaces"));
+        assert!(LIVE_BROWSER_RUNTIME.contains("visual_hint"));
+        assert!(LIVE_BROWSER_RUNTIME.contains("cross_origin: crossOrigin"));
+        assert!(LIVE_BROWSER_RUNTIME.contains("async function select("));
+        assert!(LIVE_BROWSER_RUNTIME.contains("async function pressKey("));
+        assert!(LIVE_BROWSER_RUNTIME.contains("async function goBack("));
+        assert!(LIVE_BROWSER_RUNTIME.contains("viewportWidth: innerWidth"));
+        assert!(LIVE_BROWSER_RUNTIME.contains("devicePixelRatio:"));
+        // Empty <main> fallback keeps visible UI text on web apps.
+        assert!(LIVE_BROWSER_RUNTIME.contains("if (collected.total < 180 && document.body)"));
+    }
+
+    #[test]
     fn normalize_url_prepends_https_when_missing_scheme() {
         assert_eq!(normalize_url("example.com"), "https://example.com");
         assert_eq!(normalize_url("http://example.com"), "http://example.com");

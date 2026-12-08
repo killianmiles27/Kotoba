@@ -52,10 +52,11 @@ pub(crate) fn ref_invalidation_script(reason: &str) -> String {
 pub(super) const LIVE_BROWSER_RUNTIME: &str = r###"
 if (!window.__kotobaAgent) {
   window.__kotobaAgent = (() => {
-    const interactive = 'a[href], button, input:not([type="hidden"]), textarea, select, [role="button"], [role="tab"], [role="checkbox"], [role="option"], [role="menuitem"], [role="listbox"], [role="switch"], [role="slider"], [role="combobox"], summary, [tabindex]:not([tabindex="-1"]), [data-testid], [aria-label]';
+    const interactive = 'a[href], button, input:not([type="hidden"]), textarea, select, [role="button"], [role="link"], [role="tab"], [role="checkbox"], [role="radio"], [role="option"], [role="menuitem"], [role="listbox"], [role="switch"], [role="slider"], [role="combobox"], summary, [contenteditable="true"], [tabindex]:not([tabindex="-1"]), [onclick]';
     // Cookie/consent walls are REAL page controls, not ads. They stay visible
     // and are surfaced as explicit @e accept/reject refs below.
     const skip = 'nav, header, footer, aside, script, style, noscript, svg, iframe, [hidden], [aria-hidden="true"], [id*="ad-slot"], [class*="ad-slot"], [id*="ad-container"], [class*="ad-container"], [id*="ad-banner"], [class*="ad-banner"], [id*="advert"], [class*="advert"], [id*="sponsored"], [class*="sponsored"], [id*="taboola"], [class*="taboola"], [id*="outbrain"], [class*="outbrain"], [id*="criteo"], [class*="criteo"], [id*="newsletter"], [class*="newsletter"]';
+    const skipMinimal = 'script, style, noscript, svg, iframe, [hidden], [aria-hidden="true"], [id*="ad-slot"], [class*="ad-slot"], [id*="ad-container"], [class*="ad-container"], [id*="ad-banner"], [class*="ad-banner"], [id*="advert"], [class*="advert"], [id*="sponsored"], [class*="sponsored"], [id*="taboola"], [class*="taboola"], [id*="outbrain"], [class*="outbrain"], [id*="criteo"], [class*="criteo"]';
     const textInput = 'textarea, input:not([type]), input:is([type="text"], [type="search"], [type="email"], [type="url"], [type="tel"], [type="number"])';
     const SETTLE_BUDGET_MS = 1200;
     const clean = text => String(text || '').replace(/\s+/g, ' ').trim();
@@ -321,6 +322,18 @@ if (!window.__kotobaAgent) {
         } catch (_) {}
       }
     }
+    function interactiveElements(root = document) {
+      const seen = new Set();
+      const elements = [];
+      for (const docRoot of documentRoots(root)) {
+        let found = [];
+        try { found = Array.from(docRoot.querySelectorAll(interactive)); } catch (_) {}
+        for (const el of found) {
+          if (!seen.has(el)) { seen.add(el); elements.push(el); }
+        }
+      }
+      return elements;
+    }
     function allElements(root = document) {
       const seen = new Set();
       const elements = [];
@@ -333,12 +346,13 @@ if (!window.__kotobaAgent) {
       }
       return elements;
     }
-    function* textNodes(root) {
+    function* textNodes(root, includeChrome = false) {
+      const skipSelector = includeChrome ? skipMinimal : skip;
       for (const docRoot of documentRoots(root)) {
         const walker = document.createTreeWalker(docRoot, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
           acceptNode(node) {
             if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
-            if (node.matches?.(skip) || getComputedStyle(node).display === 'none') return NodeFilter.FILTER_REJECT;
+            if (node.matches?.(skipSelector) || getComputedStyle(node).display === 'none') return NodeFilter.FILTER_REJECT;
             return NodeFilter.FILTER_SKIP;
           }
         });
@@ -384,37 +398,63 @@ if (!window.__kotobaAgent) {
         lastObservedUrl = location.href;
         invalidateRefs('url-change');
       }
-      const viewport = [];
-      const body = [];
-      let visibleLength = 0;
-      let bodyLength = 0;
-      const range = document.createRange();
-      for (const node of textNodes(content())) {
-        const text = clean(node.data);
-        range.selectNodeContents(node);
-        if (Array.from(range.getClientRects()).some(inViewport)) {
-          if (visibleLength < 10000) {
-            viewport.push(text);
-            visibleLength += text.length + 1;
+      const collectText = (rootEl, includeChrome) => {
+        const vp = [];
+        const bd = [];
+        let vpLen = 0;
+        let bdLen = 0;
+        const range = document.createRange();
+        for (const node of textNodes(rootEl, includeChrome)) {
+          const text = clean(node.data);
+          range.selectNodeContents(node);
+          if (Array.from(range.getClientRects()).some(inViewport)) {
+            if (vpLen < 10000) {
+              vp.push(text);
+              vpLen += text.length + 1;
+            }
+          } else if (bdLen < 10000) {
+            bd.push(text);
+            bdLen += text.length + 1;
           }
-        } else if (bodyLength < 10000) {
-          body.push(text);
-          bodyLength += text.length + 1;
         }
+        return { vp, bd, total: vpLen + bdLen };
+      };
+      let collected = collectText(content(), false);
+      if (collected.total < 180 && document.body) {
+        const fallback = collectText(document.body, true);
+        if (fallback.total > collected.total) collected = fallback;
       }
+      const viewport = collected.vp;
+      const body = collected.bd;
       const visibleText = viewport.join(' ').slice(0, 10000);
       const candidates = [];
       const seenElements = new Set();
-      for (const el of allElements(document)) {
+      const viewportArea = Math.max(1, innerWidth * innerHeight);
+      const isWrapperNoise = el => {
+        if (el.matches('a[href], button, input, textarea, select, summary, [role="button"], [role="link"], [role="tab"], [role="checkbox"], [role="radio"], [role="option"], [role="menuitem"], [role="switch"], [role="combobox"], [role="slider"]')) {
+          return false;
+        }
+        const rect = el.getBoundingClientRect();
+        if (rect.width * rect.height > viewportArea * 0.55) return true;
+        if (el.querySelector(interactive)) return true;
+        const txt = clean(el.innerText);
+        if (txt.length > 180) return true;
+        return false;
+      };
+      for (const el of interactiveElements(document)) {
         if (seenElements.has(el) || !enabled(el)) continue;
+        if (isWrapperNoise(el)) continue;
         seenElements.add(el);
         candidates.push(el);
       }
-      // Visible clickable elements that only signal via computed cursor.
+      // Visible clickable leaf controls that only signal via computed cursor.
       for (const el of allElements(document)) {
         if (seenElements.has(el) || !enabled(el)) continue;
+        if (isWrapperNoise(el)) continue;
         try {
           if (getComputedStyle(el).cursor === 'pointer') {
+            const lbl = labels(el)[0];
+            if (!lbl) continue;
             seenElements.add(el);
             candidates.push(el);
           }
@@ -424,17 +464,21 @@ if (!window.__kotobaAgent) {
       }
       const rank = el => {
         if (consentKind(el)) return -1; // consent accept/reject first
-        if (!inViewport(el.getBoundingClientRect())) return 2;
-        if (el.matches(textInput)) return 0;
+        const rect = el.getBoundingClientRect();
+        if (!inViewport(rect)) return 2;
+        if (el.matches(textInput + ', select')) return 0;
         return el.closest('dialog, [role="dialog"], [aria-modal="true"]') ? 0 : 1;
       };
-      const ranked = candidates.map(el => ({ el, rank: rank(el) }));
-      ranked.sort((a, b) => a.rank - b.rank);
+      const ranked = candidates.map(el => {
+        const rect = el.getBoundingClientRect();
+        return { el, rank: rank(el), top: Math.round(rect.top), left: Math.round(rect.left) };
+      });
+      ranked.sort((a, b) => (a.rank - b.rank) || (a.top - b.top) || (a.left - b.left));
       const bindingSnapshot = nextSnapshotId();
       for (const binding of references) {
         try { binding.el.removeAttribute('data-kotoba-ref'); } catch (_) {}
       }
-      references = ranked.slice(0, 50).map(({ el }) => ({
+      references = ranked.slice(0, 80).map(({ el }) => ({
         el, generation: docGeneration, snapshot: bindingSnapshot
       }));
       const elements = references.map((binding, index) => {
@@ -442,9 +486,11 @@ if (!window.__kotobaAgent) {
         const ref = '@e' + (index + 1);
         el.setAttribute('data-kotoba-ref', String(index + 1));
         const consent = consentKind(el);
-        return {
-          ref, tag: el.localName, text: labelFor(el).slice(0, 160), href: el.href || null,
+        const rect = el.getBoundingClientRect();
+        const item = {
+          ref, tag: el.localName, text: labelFor(el).slice(0, 140), href: el.href || null,
           role: el.getAttribute('role') || null, consent,
+          in_viewport: inViewport(rect),
           checked: el.getAttribute('aria-checked')
             ?? (typeof el.checked === 'boolean' ? String(el.checked) : null),
           pressed: el.getAttribute('aria-pressed')
@@ -452,7 +498,77 @@ if (!window.__kotobaAgent) {
           expanded: el.getAttribute('aria-expanded')
             ?? (typeof el.expanded === 'boolean' ? String(el.expanded) : null)
         };
+        if (item.in_viewport) {
+          item.rect = {
+            x: Math.round(rect.left), y: Math.round(rect.top),
+            w: Math.round(rect.width), h: Math.round(rect.height)
+          };
+        }
+        if (el instanceof HTMLSelectElement) {
+          const selectedOpt = el.options[el.selectedIndex];
+          item.value = selectedOpt ? clean(selectedOpt.text || selectedOpt.value) : el.value;
+          item.options = Array.from(el.options).slice(0, 16).map(opt => clean(opt.text || opt.value)).filter(Boolean);
+        } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+          if (el.type !== 'password' && el.value) {
+            item.value = String(el.value).slice(0, 120);
+          }
+        }
+        return item;
       });
+      // Detect visual/embedded surfaces (canvases, cross-origin iframes, large SVGs)
+      // so the agent knows when to call browser_screenshot() or open an iframe URL.
+      const visual_surfaces = [];
+      for (const docRoot of documentRoots(document)) {
+        try {
+          for (const canvas of docRoot.querySelectorAll('canvas')) {
+            if (!visible(canvas)) continue;
+            const r = canvas.getBoundingClientRect();
+            if (r.width >= 80 && r.height >= 80) {
+              visual_surfaces.push({
+                kind: 'canvas',
+                aria_label: clean(canvas.getAttribute('aria-label') || canvas.getAttribute('title') || ''),
+                in_viewport: inViewport(r),
+                rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+              });
+            }
+          }
+          for (const frame of docRoot.querySelectorAll('iframe')) {
+            if (!visible(frame)) continue;
+            const r = frame.getBoundingClientRect();
+            if (r.width < 80 || r.height < 80) continue;
+            let crossOrigin = false;
+            try { crossOrigin = Boolean(frame.src && !frame.src.startsWith('about:') && !frame.contentDocument); } catch (_) { crossOrigin = true; }
+            visual_surfaces.push({
+              kind: 'iframe',
+              src: frame.src || null,
+              title: clean(frame.getAttribute('title') || frame.getAttribute('aria-label') || ''),
+              cross_origin: crossOrigin,
+              in_viewport: inViewport(r),
+              rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+            });
+          }
+          for (const svgEl of docRoot.querySelectorAll('svg')) {
+            if (!visible(svgEl)) continue;
+            const r = svgEl.getBoundingClientRect();
+            if (r.width >= 180 && r.height >= 140) {
+              visual_surfaces.push({
+                kind: 'svg',
+                aria_label: clean(svgEl.getAttribute('aria-label') || svgEl.querySelector('title')?.textContent || ''),
+                in_viewport: inViewport(r),
+                rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+              });
+            }
+          }
+        } catch (_) {}
+        if (visual_surfaces.length >= 12) break;
+      }
+      const visualHints = [];
+      if (visual_surfaces.some(s => s.kind === 'canvas' || s.kind === 'svg')) {
+        visualHints.push('Visual widget (<canvas>/SVG) detected — call browser_screenshot() to inspect it visually, and browser_click_at(x, y) in CSS viewport coordinates if you need to click inside it.');
+      }
+      if (visual_surfaces.some(s => s.kind === 'iframe' && s.cross_origin)) {
+        visualHints.push('Cross-origin iframe detected — open its src URL directly with browser_open_and_read(src) when public, or inspect visually with browser_screenshot() + browser_click_at(x, y).');
+      }
       const consentRefs = elements.filter(item => item.consent);
       const consentNode = consentRefs.length
         ? consentContainer(references[Number(consentRefs[0].ref.slice(2)) - 1].el)
@@ -475,15 +591,24 @@ if (!window.__kotobaAgent) {
         hint: 'Call browser_request_human_help(reason, url), pause AI and let the user finish in this pane. Never solve or bypass a CAPTCHA.'
       } : null;
       const needs_live_browser = !requires_human_verification && fullText.length < 180;
-      return {
+      const scrollHeight = document.scrollingElement?.scrollHeight || 0;
+      const pageOut = {
         url: location.href, title: document.title || location.href,
-        scrollY, scrollHeight: document.scrollingElement?.scrollHeight || 0,
-        viewportHeight: innerHeight, viewportText: visibleText,
+        scrollY, scrollHeight,
+        viewportWidth: innerWidth, viewportHeight: innerHeight,
+        devicePixelRatio: Number(window.devicePixelRatio || 1),
+        at_bottom: (scrollY + innerHeight) >= (scrollHeight - 8),
+        viewportText: visibleText,
         text: fullText, elements, consent_banner, human_help,
         doc_generation: docGeneration, snapshot_id: bindingSnapshot,
         ref_binding: { format: '@eN', doc_generation: docGeneration, snapshot_id: bindingSnapshot },
         needs_live_browser, requires_human_verification
       };
+      if (visual_surfaces.length) {
+        pageOut.visual_surfaces = visual_surfaces.slice(0, 12);
+        if (visualHints.length) pageOut.visual_hint = visualHints.join(' ');
+      }
+      return pageOut;
     }
 
     function find(target, selector) {
@@ -631,9 +756,18 @@ if (!window.__kotobaAgent) {
       ripple();
       await cosmetic(85);
       const commit = () => {
-        const el = document.elementFromPoint(x, y);
+        let el = document.elementFromPoint(x, y);
+        let cx = x, cy = y;
+        if (el instanceof HTMLIFrameElement) {
+          try {
+            const fr = el.getBoundingClientRect();
+            const fx = x - fr.left, fy = y - fr.top;
+            const inner = el.contentDocument?.elementFromPoint(fx, fy);
+            if (inner) { el = inner; cx = fx; cy = fy; }
+          } catch (_) {}
+        }
         if (!el) throw new Error('No element at click coordinates');
-        const init = { bubbles: true, cancelable: true, clientX: x, clientY: y };
+        const init = { bubbles: true, cancelable: true, clientX: cx, clientY: cy };
         el.dispatchEvent(new PointerEvent('pointerdown', init));
         el.dispatchEvent(new MouseEvent('mousedown', init));
         el.dispatchEvent(new PointerEvent('pointerup', init));
@@ -723,7 +857,84 @@ if (!window.__kotobaAgent) {
       throw new Error('The phrase was not found in the visible article text');
     }
 
-    const actions = { read, scroll, click, clickAt, type, highlight, wait };
+    async function select(target, optionValue, defer = false) {
+      const el = find(target, 'select') || find(target);
+      if (!el) throw new Error('No matching select element on this page');
+      await aim(el, 'Selecting');
+      const commit = () => {
+        if (!enabled(el)) throw new Error('The select control is no longer available');
+        const label = labelFor(el).slice(0, 160);
+        const wanted = clean(String(optionValue ?? ''));
+        const wantedLower = wanted.toLowerCase();
+        if (el instanceof HTMLSelectElement) {
+          const opts = Array.from(el.options);
+          const match = opts.find(o => o.value === wanted || clean(o.text) === wanted)
+            || opts.find(o => o.value.toLowerCase() === wantedLower || clean(o.text).toLowerCase() === wantedLower)
+            || opts.find(o => clean(o.text).toLowerCase().includes(wantedLower) || o.value.toLowerCase().includes(wantedLower));
+          if (!match) {
+            const available = opts.slice(0, 12).map(o => clean(o.text || o.value)).join(', ');
+            throw new Error(`Option '${wanted}' not found in '${label}'. Available: ${available}`);
+          }
+          el.focus({ preventScroll: true });
+          el.value = match.value;
+          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+          return { selected: true, label, value: match.value, text: clean(match.text), __settle: true };
+        }
+        el.click();
+        return { selected: true, label, value: wanted, text: wanted, __settle: true };
+      };
+      if (!defer) {
+        const result = commit();
+        if (!result.__settle) return result;
+        const { __settle, ...rest } = result;
+        await settleAndObserve(SETTLE_BUDGET_MS);
+        return { ...rest, page: extractPage() };
+      }
+      return commit;
+    }
+
+    async function pressKey(key, defer = false) {
+      const k = String(key || '').trim();
+      if (!k) throw new Error('Expected a non-empty key name');
+      const commit = () => {
+        const targetEl = (document.activeElement && document.activeElement !== document.body)
+          ? document.activeElement
+          : document.body;
+        const init = { key: k, code: k.length === 1 ? 'Key' + k.toUpperCase() : k, bubbles: true, cancelable: true, composed: true };
+        const shouldDefault = targetEl.dispatchEvent(new KeyboardEvent('keydown', init));
+        if (k.length === 1 || k === 'Enter') {
+          targetEl.dispatchEvent(new KeyboardEvent('keypress', init));
+        }
+        targetEl.dispatchEvent(new KeyboardEvent('keyup', init));
+        if (k === 'Enter' && shouldDefault && (targetEl instanceof HTMLInputElement || targetEl instanceof HTMLTextAreaElement)) {
+          targetEl.form?.requestSubmit();
+        } else if (k === 'Escape' && shouldDefault) {
+          const openDialog = document.querySelector('dialog[open]');
+          if (openDialog && typeof openDialog.close === 'function') openDialog.close();
+        }
+        return { pressed: true, key: k, __settle: true };
+      };
+      if (!defer) {
+        const result = commit();
+        if (!result.__settle) return result;
+        const { __settle, ...rest } = result;
+        await settleAndObserve(SETTLE_BUDGET_MS);
+        return { ...rest, page: extractPage() };
+      }
+      return commit;
+    }
+
+    async function goBack(defer = false) {
+      const commit = () => {
+        window.history.back();
+        return { backed: true };
+      };
+      if (!defer) return commit();
+      return commit;
+    }
+
+    const actions = { read, scroll, click, clickAt, type, select, pressKey, goBack, highlight, wait };
     const results = new Map();
     function failure(error) {
       return { state: 'error', error: String(error?.message || error) };
@@ -731,7 +942,7 @@ if (!window.__kotobaAgent) {
     function start(id, action, args) {
       if (!Object.hasOwn(actions, action)) return false;
       results.set(id, { state: 'pending' });
-      const actionArgs = action === 'click' || action === 'type' || action === 'clickAt' ? [...args, true] : args;
+      const actionArgs = ['click', 'type', 'clickAt', 'select', 'pressKey', 'goBack'].includes(action) ? [...args, true] : args;
       Promise.resolve().then(() => actions[action](...actionArgs)).then(
         value => results.set(id, { state: 'done', value }),
         error => results.set(id, failure(error))
@@ -773,7 +984,7 @@ if (!window.__kotobaAgent) {
       }
     }
     return {
-      moveTo, extractPage, scroll, click, clickAt, type, highlight, wait, start, take,
+      moveTo, extractPage, scroll, click, clickAt, type, select, pressKey, goBack, highlight, wait, start, take,
       invalidateRefs, settleAndObserve,
       docGeneration: () => docGeneration, snapshotId: () => snapshotId
     };

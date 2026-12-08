@@ -483,6 +483,9 @@ fn browser_tool_definitions_expose_live_actions() {
     assert_eq!(scroll["properties"]["direction"]["enum"], json!(["down", "up", "top", "bottom"]));
     assert_eq!(scroll["properties"]["amount"]["type"], "integer");
     assert_eq!(schema("browser_click")["required"], json!(["target"]));
+    assert_eq!(schema("browser_select")["required"], json!(["target", "value"]));
+    assert_eq!(schema("browser_press_key")["required"], json!(["key"]));
+    assert_eq!(schema("browser_back")["required"], json!([]));
     let typing = schema("browser_type");
     assert_eq!(typing["required"], json!(["target", "text"]));
     assert_eq!(typing["properties"]["submit"]["type"], "boolean");
