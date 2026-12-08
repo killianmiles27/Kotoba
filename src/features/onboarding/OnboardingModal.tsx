@@ -35,6 +35,7 @@ import {
   onLocalAiStatus,
 } from "../../lib/ipc";
 import type { MuseAuthStatus, LocalAiProgressEvent, LocalAiStatus } from "../../lib/types";
+import { formatLocalAiGb, localAiSetupMessage, localAiTransferText } from "./localAiSetup";
 import { KotobaLogo } from "../../theme/KotobaLogo";
 import { useDialogFocus } from "../../lib/useDialogFocus";
 
@@ -202,33 +203,14 @@ function templateId(tpl: Pick<ProviderTemplate, "kind" | "cardId">): string {
   return tpl.cardId ?? tpl.kind;
 }
 
-/** One honest line about what Local AI needs on this PC. */
-const LOCAL_AI_DOWNLOAD_GB = 23.5;
-
-/** One decimal only when the size needs it: 23.5 GB stays 23.5, 30 GB stays 30. */
-function formatDownloadGb(gb: number): string {
-  const size = Number.isFinite(gb) && gb > 0 ? gb : LOCAL_AI_DOWNLOAD_GB;
-  return Number.isInteger(size) ? String(size) : size.toFixed(1);
-}
-
 function localAiCostLine(status: LocalAiStatus | null): string {
   if (!status) return "Checks your PC in a moment";
   if (status.hardware.eligible) {
     return status.installed
       ? "Ready on this PC — instant one-click setup"
-      : `Free & offline — one-click download (~${formatDownloadGb(LOCAL_AI_DOWNLOAD_GB)} GB)`;
+      : `Free & offline — one-click download (~${formatLocalAiGb(status.total_size_gb)} GB)`;
   }
-  return "Needs an NVIDIA RTX graphics card with 8+ GB memory";
-}
-
-function formatGb(bytes: number): string {
-  return (bytes / 1024 ** 3).toFixed(1);
-}
-
-/** Plain-English failure copy — the technical detail only goes to the console. */
-function localAiSetupMessage(error: unknown): string {
-  console.warn("[local-ai] setup failed", error);
-  return "Setup didn't finish. Please try again — nothing on your PC was changed.";
+  return status.hardware.reason ?? "Needs a compatible NVIDIA graphics card with 8+ GB memory";
 }
 
 interface OnboardingModalProps {
@@ -637,7 +619,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
         setLocalAiError("Setup stopped before it finished. You can try again whenever you're ready.");
       }
     } catch (e) {
-      setLocalAiError(localAiSetupMessage(e));
+      if (!localAiCancelledRef.current) setLocalAiError(localAiSetupMessage(e));
       const latest = await getLocalAiStatus().catch(() => null);
       if (latest) setLocalAiStatus(latest);
     } finally {
@@ -725,15 +707,10 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
     0,
     Math.min(100, Math.round(localAiProgress?.percent ?? 0)),
   );
-  const localAiTotalGb = localAiStatus?.total_size_gb || LOCAL_AI_DOWNLOAD_GB;
-  const localAiDownloadedGb = formatGb(
-    localAiProgress && localAiProgress.total_bytes > 0
-      ? localAiProgress.downloaded_bytes
-      : ((localAiTotalGb * localAiPercent) / 100) * 1024 ** 3,
-  );
+  const localAiSizeLabel = formatLocalAiGb(localAiStatus?.total_size_gb ?? 0);
+  const localAiTransfer = localAiTransferText(localAiProgress);
   const localAiStageLabel =
     localAiProgress?.label ?? (localAiWorking ? "Getting started…" : "Downloading your AI model…");
-  const localAiSpeed = localAiProgress?.speed_mbps ?? 0;
 
   if (!open) return null;
 
@@ -1088,7 +1065,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                       }}
                     >
                       <p className="text-[12.5px] leading-[18px]" style={{ color: "var(--ink-secondary)" }}>
-                        Local AI needs an NVIDIA RTX graphics card with 8+ GB of memory. This PC can't run it, so it stays off here.
+                        {localAiStatus.hardware.reason ?? "Local AI needs a compatible NVIDIA graphics card with 8+ GB of memory."}
                       </p>
                       <p className="mt-[6px] text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
                         {localAiStatus.hardware.gpu_name
@@ -1160,8 +1137,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                         className="font-mono-code tabular-nums text-[10.5px] leading-[15px]"
                         style={{ color: "var(--muted)" }}
                       >
-                        {localAiDownloadedGb} of {formatDownloadGb(localAiTotalGb)} GB
-                        {localAiSpeed > 0 ? ` · ${Math.round(localAiSpeed)} MB/s` : ""}
+                        {localAiTransfer}
                       </span>
                       <button
                         type="button"
@@ -1199,7 +1175,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                     </ul>
                     {!localAiReady && (
                       <p className="text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
-                        One-time download of about {formatDownloadGb(localAiTotalGb)} GB. Kotoba stays usable while it downloads.
+                        About {localAiSizeLabel} GB to download. Kotoba stays usable during setup.
                       </p>
                     )}
                     <button

@@ -13,6 +13,56 @@ pub struct UpdateInfo {
     pub download_url: Option<String>,
     pub asset_name: Option<String>,
     pub published_at: Option<String>,
+    /// Outcome of the last unattended install, reported once on the first
+    /// successful update check after the installer ran. `None` when there is
+    /// nothing to report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_install: Option<InstallResult>,
+}
+
+/// How an unattended installer finished. `Succeeded` is the only outcome that
+/// relaunches the app; every other outcome leaves the app closed so the old
+/// binary is never presented as an updated build.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallOutcome {
+    Succeeded,
+    RebootRequired,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallerKind {
+    Msi,
+    Nsis,
+}
+
+impl InstallerKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            InstallerKind::Msi => "msi",
+            InstallerKind::Nsis => "nsis",
+        }
+    }
+}
+
+/// Persistent record of the last unattended install attempt. The installer
+/// wrapper writes it after the app process exits, so the next launch can
+/// report what happened instead of pretending the update worked.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct InstallResult {
+    pub outcome: InstallOutcome,
+    pub installer: InstallerKind,
+    pub asset_name: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub message: String,
+    pub finished_at: String,
 }
 
 pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
@@ -85,6 +135,99 @@ fn is_per_machine_windows_path(exe_path: &Path) -> bool {
     roots
         .iter()
         .any(|root| normalized == *root || normalized.starts_with(&format!("{root}\\")))
+}
+
+/// Windows Installer service exit codes that matter for unattended updates.
+pub const MSI_EXIT_SUCCESS: i32 = 0;
+pub const MSI_EXIT_SUCCESS_REBOOT_REQUIRED: i32 = 3010;
+pub const MSI_EXIT_REBOOT_INITIATED: i32 = 1641;
+pub const MSI_EXIT_USER_CANCELLED: i32 = 1602;
+/// `ERROR_CANCELLED` surfaced when the user declines the elevation prompt.
+pub const MSI_EXIT_ELEVATION_CANCELLED: i32 = 1223;
+
+/// Map a Windows installer exit status to a user-facing outcome. MSI has
+/// well-known success/reboot/cancel codes; NSIS only defines 0 as success, so
+/// any NSIS code other than 0 (and the reboot codes Windows may pass through)
+/// is a hard failure rather than a false success.
+#[allow(dead_code)]
+fn classify_windows_installer_exit(kind: InstallerKind, exit_code: i32) -> InstallOutcome {
+    match exit_code {
+        MSI_EXIT_SUCCESS => InstallOutcome::Succeeded,
+        MSI_EXIT_SUCCESS_REBOOT_REQUIRED | MSI_EXIT_REBOOT_INITIATED => {
+            InstallOutcome::RebootRequired
+        }
+        MSI_EXIT_USER_CANCELLED | MSI_EXIT_ELEVATION_CANCELLED if kind == InstallerKind::Msi => {
+            InstallOutcome::Cancelled
+        }
+        _ => InstallOutcome::Failed,
+    }
+}
+
+/// Only a clean installer exit may relaunch Kotoba. A reboot-pending install
+/// must not relaunch (Windows still has files to replace), and failures must
+/// stay closed so the unchanged binary is not mistaken for the new version.
+#[allow(dead_code)]
+fn should_relaunch_after_install(outcome: InstallOutcome) -> bool {
+    outcome == InstallOutcome::Succeeded
+}
+
+/// Stable location shared with the detached installer wrapper. It lives in the
+/// per-user Local AppData folder (not the OS temp folder) so the report still
+/// exists after the reboot that a 3010/1641 install may require.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn install_result_path() -> std::path::PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed)
+                .join("Kotoba")
+                .join("updates")
+                .join("install-result.json");
+        }
+    }
+    std::env::temp_dir()
+        .join("kotoba-updates")
+        .join("install-result.json")
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn parse_install_result(raw: &str) -> Option<InstallResult> {
+    serde_json::from_str(raw.trim_start_matches('\u{feff}').trim()).ok()
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn read_install_result_from(path: &Path) -> Option<InstallResult> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| parse_install_result(&raw))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn take_install_result_from(path: &Path) -> Option<InstallResult> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let _ = std::fs::remove_file(path);
+    parse_install_result(&raw)
+}
+
+/// Read (without consuming) the persisted outcome of the last install.
+pub fn read_last_install_result() -> Option<InstallResult> {
+    read_install_result_from(&install_result_path())
+}
+
+/// Consume the persisted outcome so it is reported exactly once.
+pub fn take_last_install_result() -> Option<InstallResult> {
+    take_install_result_from(&install_result_path())
+}
+
+/// Best-effort version extraction from a release asset name (for example
+/// `Kotoba_0.1.7_x64-setup.exe`), so the persisted result can say which build
+/// was installed.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn version_from_asset_name(asset_name: &str) -> Option<String> {
+    asset_name
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .find(|token| parse_semver(token).is_some())
+        .map(str::to_owned)
 }
 
 fn current_install_prefers_msi() -> bool {
@@ -206,6 +349,31 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
         std::env::consts::OS,
         current_install_prefers_msi(),
     );
+    // Report the previous unattended install exactly once. This runs only
+    // after the release feed was read successfully, so a transient network
+    // failure never swallows the persisted result.
+    let last_install = take_last_install_result();
+    if let Some(result) = last_install.as_ref() {
+        match result.outcome {
+            InstallOutcome::Failed => tracing::warn!(
+                asset = %result.asset_name,
+                exit_code = ?result.exit_code,
+                "previous update installer failed"
+            ),
+            InstallOutcome::Cancelled => tracing::info!(
+                asset = %result.asset_name,
+                "previous update installer was cancelled"
+            ),
+            InstallOutcome::RebootRequired => tracing::info!(
+                asset = %result.asset_name,
+                "previous update installed and requires a restart"
+            ),
+            InstallOutcome::Succeeded => tracing::info!(
+                asset = %result.asset_name,
+                "previous update installed successfully"
+            ),
+        }
+    }
     Ok(UpdateInfo {
         update_available: is_newer_stable(&current_version, &release.tag_name),
         current_version,
@@ -215,6 +383,7 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
         download_url: asset.map(|a| a.browser_download_url.clone()),
         asset_name: asset.map(|a| a.name.clone()),
         published_at: release.published_at,
+        last_install,
     })
 }
 
@@ -224,6 +393,103 @@ pub struct UpdateProgressEvent {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub status: String,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn ps_single_quote(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+/// Build the detached PowerShell wrapper that waits for this process to exit,
+/// runs the silent installer, persists the real installer exit status, shows a
+/// native notice when the app must not be relaunched, and relaunches Kotoba
+/// only after a clean install. A reboot-pending install deliberately does not
+/// relaunch because Windows still has files to replace.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn build_windows_installer_script(
+    installer_path: &Path,
+    asset_name: &str,
+    kind: InstallerKind,
+    relaunch_path: Option<&Path>,
+    current_pid: u32,
+    result_path: &Path,
+    version: Option<&str>,
+) -> String {
+    let installer = ps_single_quote(&installer_path.to_string_lossy());
+    let result_path = ps_single_quote(&result_path.to_string_lossy());
+    let asset_name = ps_single_quote(asset_name);
+    let version_label = version
+        .map(|v| format!("Kotoba {}", ps_single_quote(v)))
+        .unwrap_or_else(|| "Kotoba".to_string());
+    let version_json = version
+        .map(|v| format!("'{}'", ps_single_quote(v)))
+        .unwrap_or_else(|| "$null".to_string());
+    let installer_line = match kind {
+        InstallerKind::Msi => format!(
+            "$installer = '{installer}'\n  $installerArgs = '/i \"' + $installer + '\" /passive /norestart'\n  $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $installerArgs -Wait -PassThru"
+        ),
+        InstallerKind::Nsis => format!(
+            "$proc = Start-Process -FilePath '{installer}' -ArgumentList '/S' -Wait -PassThru"
+        ),
+    };
+    let cancel_condition = match kind {
+        InstallerKind::Msi => "$code -eq 1602 -or $code -eq 1223",
+        InstallerKind::Nsis => "$false",
+    };
+    let relaunch = relaunch_path
+        .map(|p| {
+            let s = ps_single_quote(&p.to_string_lossy());
+            format!(
+                "if ($outcome -eq 'succeeded' -and (Test-Path -LiteralPath '{s}')) {{\n  Start-Process -FilePath '{s}'\n}}\n"
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"$ErrorActionPreference = 'Continue'
+Wait-Process -Id {current_pid} -Timeout 15 -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+$code = -1
+try {{
+  {installer_line}
+  $code = [int]$proc.ExitCode
+}} catch {{
+  $code = -1
+}}
+$outcome = if ($code -eq 0) {{ 'succeeded' }} elseif ($code -eq 3010 -or $code -eq 1641) {{ 'reboot_required' }} elseif ({cancel_condition}) {{ 'cancelled' }} else {{ 'failed' }}
+$message = if ($outcome -eq 'succeeded') {{
+  '{version_label} installed successfully.'
+}} elseif ($outcome -eq 'reboot_required') {{
+  '{version_label} was installed, but Windows must restart to finish the update. Kotoba was not relaunched; open it again after the restart.'
+}} elseif ($outcome -eq 'cancelled') {{
+  'Kotoba update was cancelled. Your installed version is unchanged. Open Kotoba again or retry the update.'
+}} else {{
+  "Kotoba update failed (installer exit code $code). Your installed version is unchanged. Open Kotoba again or retry the update."
+}}
+$result = [pscustomobject]@{{
+  outcome = $outcome
+  installer = '{kind}'
+  asset_name = '{asset_name}'
+  version = {version_json}
+  exit_code = $code
+  message = $message
+  finished_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+}}
+try {{
+  $resultDir = Split-Path -Parent '{result_path}'
+  if ($resultDir -and -not (Test-Path -LiteralPath $resultDir)) {{ New-Item -ItemType Directory -Force -Path $resultDir | Out-Null }}
+  $json = $result | ConvertTo-Json -Compress
+  [System.IO.File]::WriteAllText('{result_path}', $json, (New-Object System.Text.UTF8Encoding($false)))
+}} catch {{}}
+if ($outcome -ne 'succeeded') {{
+  try {{
+    Add-Type -AssemblyName System.Windows.Forms
+    $icon = if ($outcome -eq 'reboot_required') {{ 'Information' }} else {{ 'Warning' }}
+    [System.Windows.Forms.MessageBox]::Show($message, 'Kotoba update', 'OK', $icon) | Out-Null
+  }} catch {{}}
+}}
+{relaunch}"#,
+        kind = kind.as_str(),
+    )
 }
 
 pub async fn download_and_launch_update(
@@ -350,32 +616,31 @@ pub async fn download_and_launch_update(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let current_exe = std::env::current_exe().ok();
         let current_pid = std::process::id();
-        let installer_str = path.to_string_lossy().replace('\'', "''");
-        let is_msi = asset_name.to_ascii_lowercase().ends_with(".msi");
+        let kind = if asset_name.to_ascii_lowercase().ends_with(".msi") {
+            InstallerKind::Msi
+        } else {
+            InstallerKind::Nsis
+        };
         // Match the relaunch target to where the chosen installer actually writes:
         // MSI updates Program Files; NSIS (.exe) installs per-user under %LOCALAPPDATA%\Kotoba.
-        let relaunch_path = resolve_windows_relaunch_path(current_exe.as_deref(), is_msi);
-        let relaunch = relaunch_path
-            .as_ref()
-            .map(|p| {
-                let s = p.to_string_lossy().replace('\'', "''");
-                format!("; if (Test-Path '{s}') {{ Start-Process -FilePath '{s}' }}")
-            })
-            .unwrap_or_default();
+        let relaunch_path =
+            resolve_windows_relaunch_path(current_exe.as_deref(), kind == InstallerKind::Msi);
+        let result_path = install_result_path();
+        // A result from an older attempt must never be reported for this run.
+        let _ = std::fs::remove_file(&result_path);
+        let version = version_from_asset_name(asset_name);
         // Wait for the running Kotoba process to exit cleanly so the binary isn't locked,
-        // run the matching installer silently in-place, then relaunch the updated binary.
-        let wait_exit = format!(
-            "Wait-Process -Id {current_pid} -Timeout 15 -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300"
+        // run the matching installer silently in-place, persist the real exit status,
+        // and relaunch only when the installer actually replaced this build.
+        let ps_cmd = build_windows_installer_script(
+            &path,
+            asset_name,
+            kind,
+            relaunch_path.as_deref(),
+            current_pid,
+            &result_path,
+            version.as_deref(),
         );
-        let ps_cmd = if is_msi {
-            format!(
-                "{wait_exit}; Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','{installer_str}','/passive','/norestart' -Wait{relaunch}"
-            )
-        } else {
-            format!(
-                "{wait_exit}; Start-Process -FilePath '{installer_str}' -ArgumentList '/S' -Wait{relaunch}"
-            )
-        };
         std::process::Command::new("powershell")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
             .creation_flags(CREATE_NO_WINDOW)
@@ -498,5 +763,305 @@ mod tests {
         assert!(!valid_download_url("https://github.com.evil.test/a"));
         assert!(!valid_download_url("https://github.com@evil.test/a"));
         assert!(!valid_download_url("http://github.com/a"));
+    }
+
+    #[test]
+    fn installer_exit_status_classification() {
+        assert_eq!(
+            classify_windows_installer_exit(InstallerKind::Msi, 0),
+            InstallOutcome::Succeeded
+        );
+        assert_eq!(
+            classify_windows_installer_exit(InstallerKind::Nsis, 0),
+            InstallOutcome::Succeeded
+        );
+        // 3010/1641 are successful installs that still need a restart.
+        for code in [3010, 1641] {
+            assert_eq!(
+                classify_windows_installer_exit(InstallerKind::Msi, code),
+                InstallOutcome::RebootRequired
+            );
+            assert_eq!(
+                classify_windows_installer_exit(InstallerKind::Nsis, code),
+                InstallOutcome::RebootRequired
+            );
+        }
+        assert_eq!(
+            classify_windows_installer_exit(InstallerKind::Msi, 1602),
+            InstallOutcome::Cancelled
+        );
+        // Declining the UAC prompt is a cancel, not a crash.
+        assert_eq!(
+            classify_windows_installer_exit(InstallerKind::Msi, 1223),
+            InstallOutcome::Cancelled
+        );
+        // NSIS has no MSI cancel code: 1602 must not be treated as a clean exit.
+        assert_eq!(
+            classify_windows_installer_exit(InstallerKind::Nsis, 1602),
+            InstallOutcome::Failed
+        );
+        assert_eq!(
+            classify_windows_installer_exit(InstallerKind::Nsis, 1223),
+            InstallOutcome::Failed
+        );
+        for code in [1603, 1618, 1, 2, -1, 3009] {
+            assert_eq!(
+                classify_windows_installer_exit(InstallerKind::Msi, code),
+                InstallOutcome::Failed,
+                "MSI {code} must be a failure"
+            );
+            assert_eq!(
+                classify_windows_installer_exit(InstallerKind::Nsis, code),
+                InstallOutcome::Failed,
+                "NSIS {code} must be a failure"
+            );
+        }
+    }
+
+    #[test]
+    fn only_clean_installs_relaunch_kotoba() {
+        assert!(should_relaunch_after_install(InstallOutcome::Succeeded));
+        for outcome in [
+            InstallOutcome::RebootRequired,
+            InstallOutcome::Cancelled,
+            InstallOutcome::Failed,
+        ] {
+            assert!(
+                !should_relaunch_after_install(outcome),
+                "{outcome:?} must not relaunch the old app"
+            );
+        }
+        assert!(!should_relaunch_after_install(
+            classify_windows_installer_exit(InstallerKind::Msi, 1603)
+        ));
+        assert!(!should_relaunch_after_install(
+            classify_windows_installer_exit(InstallerKind::Msi, 3010)
+        ));
+        assert!(!should_relaunch_after_install(
+            classify_windows_installer_exit(InstallerKind::Msi, 1641)
+        ));
+        assert!(should_relaunch_after_install(
+            classify_windows_installer_exit(InstallerKind::Msi, 0)
+        ));
+        assert!(should_relaunch_after_install(
+            classify_windows_installer_exit(InstallerKind::Nsis, 0)
+        ));
+    }
+
+    fn sample_installer_script(kind: InstallerKind, with_relaunch: bool) -> String {
+        let asset_name = match kind {
+            InstallerKind::Msi => "Kotoba_0.1.7_x64_en-US.msi",
+            InstallerKind::Nsis => "Kotoba_0.1.7_x64-setup.exe",
+        };
+        let installer = std::path::PathBuf::from(
+            r"C:\Users\Thepr\AppData\Local\Temp\kotoba-updates",
+        )
+        .join(asset_name);
+        let relaunch = Path::new(r"C:\Program Files\Kotoba\kotoba.exe");
+        build_windows_installer_script(
+            installer.as_path(),
+            asset_name,
+            kind,
+            if with_relaunch { Some(relaunch) } else { None },
+            4242,
+            Path::new(
+                r"C:\Users\Thepr\AppData\Local\Temp\kotoba-updates\install-result.json",
+            ),
+            Some("0.1.7"),
+        )
+    }
+
+    #[test]
+    fn installer_script_captures_exit_status_and_persists_result() {
+        for kind in [InstallerKind::Msi, InstallerKind::Nsis] {
+            let script = sample_installer_script(kind, true);
+            assert!(script.contains("Wait-Process -Id 4242 -Timeout 15"));
+            assert!(
+                script.contains("$code = [int]$proc.ExitCode"),
+                "{kind:?} script must capture the real installer exit code"
+            );
+            assert!(script.contains("'succeeded'"));
+            assert!(script.contains("'reboot_required'"));
+            assert!(script.contains("'cancelled'"));
+            assert!(script.contains("else { 'failed' }"));
+            assert!(script.contains("ConvertTo-Json -Compress"));
+            assert!(script.contains("install-result.json"));
+            assert!(script.contains("'yyyy-MM-ddTHH:mm:ssZ'") || script.contains("yyyy-MM-dd"));
+        }
+        let msi = sample_installer_script(InstallerKind::Msi, true);
+        assert!(msi.contains("msiexec.exe"));
+        assert!(msi.contains("/passive"));
+        assert!(msi.contains("/norestart"));
+        assert!(msi.contains("$code -eq 1602 -or $code -eq 1223"));
+        let nsis = sample_installer_script(InstallerKind::Nsis, true);
+        assert!(nsis.contains("-ArgumentList '/S' -Wait -PassThru"));
+        assert!(nsis.contains("elseif ($false)"));
+    }
+
+    #[test]
+    fn installer_script_relaunches_only_on_success() {
+        let script = sample_installer_script(InstallerKind::Nsis, true);
+        let guard = "if ($outcome -eq 'succeeded' -and (Test-Path -LiteralPath 'C:\\Program Files\\Kotoba\\kotoba.exe'))";
+        assert!(script.contains(guard), "relaunch must be guarded by a clean exit");
+        assert!(!script.contains("; if (Test-Path"));
+        let guard_pos = script.find(guard).unwrap();
+        let relaunch_pos = script
+            .find("Start-Process -FilePath 'C:\\Program Files\\Kotoba\\kotoba.exe'")
+            .unwrap();
+        assert!(relaunch_pos > guard_pos);
+        // Reboot-required and failed outcomes show a native notice instead of
+        // silently relaunching the old binary.
+        assert!(script.contains("if ($outcome -ne 'succeeded')"));
+        assert!(script.contains("System.Windows.Forms.MessageBox"));
+        // No relaunch path means no Start-Process of the app at all.
+        let no_relaunch = sample_installer_script(InstallerKind::Nsis, false);
+        assert!(!no_relaunch.contains("Start-Process -FilePath 'C:\\Program Files\\Kotoba\\kotoba.exe'"));
+    }
+
+    #[test]
+    fn installer_script_escapes_single_quotes_and_spaces() {
+        let script = build_windows_installer_script(
+            Path::new(r"C:\Temp\Bob's files\Kotoba_0.1.7_x64-setup.exe"),
+            "Kotoba_0.1.7_x64-setup.exe",
+            InstallerKind::Nsis,
+            Some(Path::new(r"C:\Temp\Bob's files\kotoba.exe")),
+            7,
+            Path::new(r"C:\Temp\Bob's files\install-result.json"),
+            None,
+        );
+        assert!(script.contains(r"C:\Temp\Bob''s files\Kotoba_0.1.7_x64-setup.exe"));
+        assert!(script.contains(r"C:\Temp\Bob''s files\install-result.json"));
+        assert!(script.contains(r"C:\Temp\Bob''s files\kotoba.exe"));
+        assert!(!script.contains(r"Bob's files"));
+    }
+
+    fn unique_temp_result_path(tag: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        std::env::temp_dir().join(format!(
+            "kotoba-updater-test-{}-{tag}-{nonce}.json",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn persisted_install_result_roundtrips_and_is_consumed_once() {
+        let path = unique_temp_result_path("roundtrip");
+        let result = InstallResult {
+            outcome: InstallOutcome::Failed,
+            installer: InstallerKind::Msi,
+            asset_name: "Kotoba_0.1.7_x64_en-US.msi".to_string(),
+            version: Some("0.1.7".to_string()),
+            exit_code: Some(1603),
+            message: "Kotoba update failed (installer exit code 1603).".to_string(),
+            finished_at: "2026-12-08T12:00:00Z".to_string(),
+        };
+        std::fs::write(&path, serde_json::to_vec(&result).unwrap()).unwrap();
+        assert_eq!(read_install_result_from(&path), Some(result.clone()));
+        assert_eq!(take_install_result_from(&path), Some(result));
+        assert!(!path.exists(), "consumed result must be removed");
+        assert_eq!(read_install_result_from(&path), None);
+    }
+
+    #[test]
+    fn persisted_install_result_tolerates_bom_and_ignores_corruption() {
+        let path = unique_temp_result_path("bom");
+        std::fs::write(&path, b"{not json").unwrap();
+        assert_eq!(read_install_result_from(&path), None);
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(
+            br#"{"outcome":"succeeded","installer":"nsis","asset_name":"Kotoba_0.1.7_x64-setup.exe","version":"0.1.7","exit_code":0,"message":"ok","finished_at":"2026-12-08T12:00:00Z"}"#,
+        );
+        std::fs::write(&path, bytes).unwrap();
+        let parsed = read_install_result_from(&path).expect("BOM-prefixed result must parse");
+        assert_eq!(parsed.outcome, InstallOutcome::Succeeded);
+        assert_eq!(parsed.installer, InstallerKind::Nsis);
+        assert_eq!(parsed.exit_code, Some(0));
+        assert_eq!(parsed.version.as_deref(), Some("0.1.7"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn install_result_json_contract_matches_frontend_dto() {
+        let result = InstallResult {
+            outcome: InstallOutcome::RebootRequired,
+            installer: InstallerKind::Msi,
+            asset_name: "Kotoba_0.1.7_x64_en-US.msi".to_string(),
+            version: Some("0.1.7".to_string()),
+            exit_code: Some(3010),
+            message: "restart needed".to_string(),
+            finished_at: "2026-12-08T12:00:00Z".to_string(),
+        };
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["outcome"], "reboot_required");
+        assert_eq!(value["installer"], "msi");
+        assert_eq!(value["exit_code"], 3010);
+        assert_eq!(value["asset_name"], "Kotoba_0.1.7_x64_en-US.msi");
+        let none = UpdateInfo {
+            current_version: "0.1.7".into(),
+            latest_version: "0.1.7".into(),
+            update_available: false,
+            release_notes: String::new(),
+            release_url: String::new(),
+            download_url: None,
+            asset_name: None,
+            published_at: None,
+            last_install: None,
+        };
+        let serialized = serde_json::to_value(&none).unwrap();
+        assert!(
+            serialized.get("last_install").is_none(),
+            "absent results must not serialize a null field"
+        );
+        let reported = UpdateInfo {
+            current_version: "0.1.7".into(),
+            latest_version: "0.1.7".into(),
+            update_available: false,
+            release_notes: String::new(),
+            release_url: String::new(),
+            download_url: None,
+            asset_name: None,
+            published_at: None,
+            last_install: Some(result),
+        };
+        let serialized = serde_json::to_value(&reported).unwrap();
+        assert_eq!(serialized["last_install"]["outcome"], "reboot_required");
+        assert_eq!(serialized["last_install"]["installer"], "msi");
+        // Older payloads (and the browser-preview fallback) omit the field.
+        let legacy = serde_json::json!({
+            "current_version": "0.1.7",
+            "latest_version": "0.1.7",
+            "update_available": false,
+            "release_notes": "",
+            "release_url": "",
+            "download_url": null,
+            "asset_name": null,
+            "published_at": null
+        });
+        let parsed: UpdateInfo = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.last_install.is_none());
+    }
+
+    #[test]
+    fn version_from_installer_asset_names() {
+        assert_eq!(
+            version_from_asset_name("Kotoba_0.1.7_x64-setup.exe").as_deref(),
+            Some("0.1.7")
+        );
+        assert_eq!(
+            version_from_asset_name("Kotoba_0.1.7_x64_en-US.msi").as_deref(),
+            Some("0.1.7")
+        );
+        assert_eq!(
+            version_from_asset_name("Kotoba-0.1.7-x86_64.dmg").as_deref(),
+            Some("0.1.7")
+        );
+        assert_eq!(
+            version_from_asset_name("kotoba_0.1.7_amd64.AppImage").as_deref(),
+            Some("0.1.7")
+        );
+        assert_eq!(version_from_asset_name("Kotoba_x64-setup.exe"), None);
     }
 }

@@ -843,10 +843,9 @@ impl LlmProvider for OpenAiCompatProvider {
         // Mistral Vibe + deepseek-v4-1-flash-1017: map reasoning_effort
         // (medium -> low, low -> low, high -> high, auto/none -> omit)
         // so Mistral never rejects code 3051.
-        // Local AI / Strata (Inkling-2-Mini): ALWAYS send an explicit
-        // reasoning_effort (defaulting Auto or unset to "high") and a
-        // bounded max_tokens + tuned temperature/top_p so it
-        // never gets stuck in unbounded thinking loops.
+        // Local AI uses explicit reasoning effort and bounded output.
+        // Auto follows Qwen's High default. Strata applies Qwen's distinct
+        // thinking and non-thinking sampling profiles when fields are absent.
         let is_strata = self.kind == Kind::Strata;
         let mapped_reasoning_effort: Option<String> = if is_vibe_deepseek {
             match req.effort.as_deref() {
@@ -886,7 +885,11 @@ impl LlmProvider for OpenAiCompatProvider {
         } else {
             None
         };
-        let (temperature, top_p) = if is_strata {
+        let is_qwen4 = is_strata && req.model_id == crate::local_ai::LOCAL_AI_MODEL_ID;
+        let (temperature, top_p) = if is_qwen4 {
+            // Strata recommends a lower temperature for reliable tool calls.
+            ((!req.tools.is_empty()).then_some(0.3_f32), None)
+        } else if is_strata {
             (Some(0.6_f32), Some(0.95_f32))
         } else {
             (None, None)

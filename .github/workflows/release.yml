@@ -1,4 +1,4 @@
-﻿name: Release
+name: Release
 
 on:
   push:
@@ -8,8 +8,18 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  # Typecheck, test, and build on Linux and Windows before any installer is
+  # uploaded. A tag can never publish without this gate passing.
+  verify:
+    uses: ./.github/workflows/verify.yml
+
   release:
+    needs: [verify]
     strategy:
       fail-fast: false
       matrix:
@@ -49,10 +59,37 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }}
 
+  # Publish only when verify and every platform's draft upload succeeded, and
+  # only after the draft actually contains the expected installer assets.
   publish:
-    needs: [release]
+    needs: [verify, release]
+    if: ${{ needs.verify.result == 'success' && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
+      - name: Validate draft release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          repo="${GITHUB_REPOSITORY}"
+          assets="$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name')"
+          echo "$assets"
+          require_asset() {
+            label="$1"
+            pattern="$2"
+            minimum="$3"
+            count="$(printf '%s\n' "$assets" | grep -ciE -- "$pattern" || true)"
+            if [ "$count" -lt "$minimum" ]; then
+              echo "::error::Draft release $tag is missing $label (found $count, need $minimum matching /$pattern/)"
+              exit 1
+            fi
+          }
+          require_asset "Windows MSI installer" '\.msi$' 1
+          require_asset "Windows NSIS installer" '-setup\.exe$' 1
+          require_asset "macOS disk images (aarch64 + x64)" '\.dmg$' 2
+          require_asset "Linux AppImage" '\.AppImage$' 1
+          require_asset "Linux Debian package" '\.deb$' 1
       - name: Publish release atomically after all platform installers succeed
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -386,6 +386,9 @@ pub async fn delete_provider(state: State<'_, AppState>, id: String) -> Result<(
 #[tauri::command]
 pub async fn validate_and_sync_models(state: State<'_, AppState>, provider_id: String) -> Result<Vec<Model>, String> {
     let provider = state.db.list_providers().map_err(|e| e.to_string())?.into_iter().find(|p| p.id == provider_id).ok_or_else(|| format!("provider not found: {provider_id}"))?;
+    if provider.kind == crate::local_ai::LOCAL_AI_PROVIDER_KIND {
+        return state.db.list_models_for_provider(Some(&provider_id)).map_err(|e| e.to_string());
+    }
     let api_key = state.load_api_key(&provider_id);
     let llm = providers::build_provider(&provider, api_key).map_err(|e| e.to_string())?;
     let discovered = llm.validate_and_list_models().await.map_err(|e| e.to_string())?;
@@ -2770,6 +2773,151 @@ pub async fn open_path_in_default_app(path: String) -> Result<(), String> {
     open_file_in_os_default(&path)
 }
 
+/// Validate an external link before it is handed to the OS opener. Only plain
+/// http(s) URLs without embedded credentials or whitespace/control characters
+/// are accepted, so a model-produced answer can never launch `file:`, `cmd:`,
+/// `javascript:` or a shell-metacharacter payload through the desktop shell.
+fn sanitize_external_url(raw: &str) -> Result<url::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("external url is empty".to_string());
+    }
+    if trimmed.len() > 4096 {
+        return Err("external url is too long".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("external url must not contain whitespace or control characters".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid external url: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("refusing non-http(s) external url: {trimmed}"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("refusing external url with embedded credentials".to_string());
+    }
+    if parsed.host_str().map(str::is_empty).unwrap_or(true) {
+        return Err("external url has no host".to_string());
+    }
+    Ok(parsed)
+}
+
+#[cfg(target_os = "windows")]
+fn open_url_in_os_default(url: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    // ShellExecuteW takes the URL as a single argument, so shell metacharacters
+    // inside a valid URL are never interpreted by cmd.exe.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) <= 32 {
+        Err(format!(
+            "could not open external url in the default browser (ShellExecuteW code {})",
+            result as isize
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_url_in_os_default(url: &str) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn open_url_in_os_default(url: &str) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let parsed = sanitize_external_url(&url)?;
+    crate::providers::airgap::check_egress_allowed(parsed.as_str()).map_err(|error| error.to_string())?;
+    let target = parsed.to_string();
+    #[cfg(target_os = "windows")]
+    {
+        // ShellExecuteW requires an STA COM-initialized thread for modern
+        // Windows default-browser protocol activation; the Tauri main thread
+        // already runs in an STA apartment.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let _ = tx.send(open_url_in_os_default(&target));
+        })
+        .map_err(|e| e.to_string())?;
+        rx.await.map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        open_url_in_os_default(&target)
+    }
+}
+
+#[cfg(test)]
+mod external_url_tests {
+    use super::sanitize_external_url;
+
+    #[test]
+    fn accepts_plain_http_and_https_urls() {
+        assert_eq!(
+            sanitize_external_url("https://example.com/a?b=1").unwrap().as_str(),
+            "https://example.com/a?b=1"
+        );
+        assert_eq!(
+            sanitize_external_url("  http://example.com/path  ").unwrap().as_str(),
+            "http://example.com/path"
+        );
+    }
+
+    #[test]
+    fn rejects_non_http_schemes_and_credentials() {
+        for raw in [
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+            "cmd:calc.exe",
+            "https://user:pass@example.com/private",
+            "https://user@example.com/private",
+        ] {
+            assert!(sanitize_external_url(raw).is_err(), "accepted {raw}");
+        }
+    }
+
+    #[test]
+    fn rejects_whitespace_control_and_oversized_inputs() {
+        assert!(sanitize_external_url("").is_err());
+        assert!(sanitize_external_url("https://example.com/a b").is_err());
+        assert!(sanitize_external_url("https://example.com/a\nb").is_err());
+        assert!(sanitize_external_url("https://example.com/a\u{7}").is_err());
+        assert!(sanitize_external_url(&format!(
+            "https://example.com/{}",
+            "a".repeat(4096)
+        ))
+        .is_err());
+    }
+}
+
 /// Export an artifact and immediately open the produced file with the OS
 /// default application (native "Open in Word / Excel / PowerPoint").
 #[tauri::command]
@@ -4225,6 +4373,14 @@ pub async fn setup_local_ai(
 pub async fn cancel_local_ai_setup(state: State<'_, AppState>) -> Result<(), String> {
     state.local_ai.cancel_setup();
     Ok(())
+}
+
+#[tauri::command]
+pub async fn rollback_local_ai(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::local_ai::LocalAiStatus, String> {
+    state.local_ai.rollback_runtime(Some(&app), &state.db, &state.secrets)
 }
 
 #[tauri::command]

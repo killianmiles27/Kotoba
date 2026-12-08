@@ -42,6 +42,7 @@ import { AutonomyApprovalModal } from "./components/AutonomyApprovalModal";
 import { getDeploymentProfile } from "./lib/harnessIpc";
 import type { DeploymentProfile, DeploymentProfileView } from "./lib/harnessTypes";
 import { useKotobaStore } from "./lib/store";
+import { onLocalAiStatus } from "./lib/ipc";
 import { hasOpenDialog, isTopDialog } from "./lib/useDialogFocus";
 import { ThemeRuntime } from "./theme/ThemeRuntime";
 import { Titlebar } from "./app/Titlebar";
@@ -195,6 +196,9 @@ export default function App() {
   const checkForUpdates = useKotobaStore((s) => s.checkForUpdates);
   const installAvailableUpdate = useKotobaStore((s) => s.installAvailableUpdate);
   const dismissUpdate = useKotobaStore((s) => s.dismissUpdate);
+  const installOutcome = updateInfo?.last_install?.outcome;
+  const updateNeedsRestart = installOutcome === "reboot_required";
+  const showInstallResult = Boolean(installOutcome && installOutcome !== "succeeded");
 
   const [activeSection, setActiveSection] = useState<SidebarSection>("home");
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -293,6 +297,22 @@ export default function App() {
   useEffect(() => {
     void loadBootstrap();
   }, [loadBootstrap]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unsubscribe: (() => void) | undefined;
+    void onLocalAiStatus((status) => {
+      if (disposed || !status.installed || !status.provider_id || status.downloading || status.starting) return;
+      void useKotobaStore.getState().syncProviderModels(status.provider_id).catch(() => undefined);
+    }).then((off) => {
+      if (disposed) off();
+      else unsubscribe = off;
+    }).catch(() => undefined);
+    return () => {
+      disposed = true;
+      unsubscribe?.();
+    };
+  }, []);
 
   // The titlebar pill reflects the live harness profile. Browser/Vite QA
   // uses the in-memory harness fallback; backend errors keep Standard.
@@ -601,7 +621,7 @@ export default function App() {
       </div>
 
       {/* Sleek non-intrusive update pill (stable builds, silent when current) */}
-      {updateInfo?.update_available && !updateDismissed && !settingsOpen && (
+      {updateInfo && (updateInfo.update_available || showInstallResult) && !updateDismissed && !settingsOpen && (
         <div
           data-testid="update-banner"
           role="status"
@@ -622,7 +642,9 @@ export default function App() {
               className="truncate text-[12.5px] leading-[17px] font-semibold"
               style={{ color: "var(--ink)" }}
             >
-              Kotoba v{updateInfo.latest_version.replace(/^v/, "")} is ready
+              {showInstallResult
+                ? (updateNeedsRestart ? "Restart required" : "Kotoba update interrupted")
+                : `Kotoba v${updateInfo.latest_version.replace(/^v/, "")} is ready`}
             </div>
             <div
               className="text-[11.5px] leading-[16px]"
@@ -631,7 +653,7 @@ export default function App() {
               {updateStatus ?? "Update without losing work"}
             </div>
           </div>
-          <button
+          {updateInfo.update_available && !updateNeedsRestart && <button
             type="button"
             data-testid="update-banner-install-btn"
             disabled={checkingUpdate || installingUpdate}
@@ -639,7 +661,7 @@ export default function App() {
             className="kt-btn-primary flex h-[28px] shrink-0 items-center px-[10px] text-[12px] leading-[16px] font-semibold disabled:opacity-60"
           >
             {installingUpdate ? "Updating…" : "Update"}
-          </button>
+          </button>}
           <button
             type="button"
             data-testid="update-banner-dismiss-btn"

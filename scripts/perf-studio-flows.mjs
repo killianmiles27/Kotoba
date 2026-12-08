@@ -306,6 +306,18 @@ const SEEDED_IPC_SOURCE = String.raw`
         return clone(state.artifacts);
       case "get_settings":
         return { ...state.settings };
+      case "get_deployment_profile":
+        return { profile: "standard", hard_zero_egress: false, dlp_required: false };
+      case "list_skills":
+        return [];
+      case "check_for_update":
+        return { current_version: "0.1.7", latest_version: "0.1.7", update_available: false };
+      case "get_usage_summary":
+        return {
+          conversation_id: p.conversationId, total_tokens_in: 0, total_tokens_out: 0,
+          event_count: 0, total_input_tokens: 0, total_output_tokens: 0,
+          total_calls: 0, estimated_cost_usd: 0,
+        };
       case "set_setting":
         state.settings[p.key] = p.value;
         return null;
@@ -1069,8 +1081,8 @@ async function runShellFlows(page) {
     return "seeded project card rendered";
   });
 
-  await check("shell.artifacts-view", "Artifacts nav renders the artifact index", async () => {
-    await clickLabel(page, "Artifacts", { exact: false });
+  await check("shell.artifacts-view", "Files nav renders the artifact index", async () => {
+    await clickLabel(page, "Files");
     await page.waitForTimeout(200);
     const body = await page.locator('[data-testid="kotoba-main"]').innerText();
     assert(body.length > 0, "artifacts view empty");
@@ -1166,13 +1178,15 @@ async function runDocFlows(page) {
     await visible(page, '[data-testid="docs-floating-toolbar"]');
     const editor = page.locator('[data-testid="docs-sheet"] [contenteditable="true"]').first();
     await editor.click();
-    await editor.pressSequentially("Bold test fixture.");
-    await editor.press("Home");
-    await editor.press("Shift+End");
+    const phrase = "Bold test fixture.";
+    await editor.pressSequentially(phrase);
+    // Select the inserted text independently of wrapping and preceding content.
+    for (const _ of phrase) await editor.press("Shift+ArrowLeft");
+    await page.waitForFunction((text) => window.getSelection()?.toString() === text, phrase);
     const bold = page.getByTestId("docs-floating-toolbar").getByRole("button", { name: "Bold", exact: true }).first();
     await bold.click({ timeout: ACTION_TIMEOUT });
     await page.waitForTimeout(150);
-    const boldText = page.locator('[data-testid="docs-sheet"] strong, [data-testid="docs-sheet"] b').filter({ hasText: "Bold test fixture." });
+    const boldText = page.locator('[data-testid="docs-sheet"] strong, [data-testid="docs-sheet"] b').filter({ hasText: phrase });
     await boldText.first().waitFor({ state: "visible", timeout: ACTION_TIMEOUT });
     return "selected fixture text rendered as bold";
   });
@@ -1448,7 +1462,7 @@ async function runSlidesFlows(page) {
     return "present → escape";
   });
 
-  await check("slides.export-menu", "export menu lists PowerPoint formats", async () => {
+  await check("slides.export-menu", "slides export produces a PowerPoint file", async () => {
     // SlidesStudio has no export-format menu: its header exports .pptx
     // directly. Assert the real action + its user-visible toast.
     await visible(page, '[data-testid="export-pptx-btn"]');
@@ -1461,7 +1475,7 @@ async function runSlidesFlows(page) {
       { timeout: ACTION_TIMEOUT * 2 },
     );
     await page.waitForFunction(
-      () => (document.querySelector('[data-testid="slides-studio"]')?.textContent || "").includes("Exported .pptx"),
+      () => (document.querySelector('[data-testid="slides-studio"]')?.textContent || "").includes("Exported artifact.pptx"),
       null,
       { timeout: ACTION_TIMEOUT * 2 },
     );
@@ -1567,6 +1581,7 @@ async function runBrowserFlows(page) {
   });
 
   await check("browser.reader", "reader renders the seeded snapshot for the demo page", async () => {
+    await clickLabel(page, "New browser tab");
     const viewport = page.locator('[data-testid="browser-viewport"]');
     await page.waitForFunction(
       (sel) => {

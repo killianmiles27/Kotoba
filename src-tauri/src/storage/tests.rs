@@ -2,6 +2,42 @@ use super::*;
 use crate::providers::DiscoveredModel;
 
 #[test]
+fn local_model_upgrade_preserves_conversation_selection_and_enabled_setting() {
+    let db = Database::open_in_memory().unwrap();
+    let provider = db.upsert_provider(UpsertProviderInput {
+        id: None,
+        name: "Local AI".into(),
+        kind: crate::local_ai::LOCAL_AI_PROVIDER_KIND.into(),
+        base_url: None,
+        enabled: None,
+    }).unwrap();
+    let previous = db.add_manual_model(&provider.id, "inkling-2-mini-sq-10", "Inkling").unwrap();
+    db.set_model_enabled(&previous.id, false).unwrap();
+    let conversation = db.create_conversation(CreateConversationInput {
+        title: None,
+        project_id: None,
+        model_id: Some(previous.id.clone()),
+    }).unwrap();
+    let model = DiscoveredModel {
+        model_id: crate::local_ai::LOCAL_AI_MODEL_ID.into(),
+        display_name: "Qwen Compact".into(),
+        context_window: Some(32_768),
+        capabilities: vec!["tools".into()],
+        is_recommended: true,
+    };
+
+    for _ in 0..2 {
+        assert_eq!(db.upsert_builtin_local_model(&provider.id, &model).unwrap(), previous.id);
+    }
+    let rows = db.list_models_for_provider(Some(&provider.id)).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].model_id, model.model_id);
+    assert_eq!(rows[0].context_window, model.context_window);
+    assert!(!rows[0].enabled);
+    assert_eq!(db.list_conversations().unwrap()[0].model_id, conversation.model_id);
+}
+
+#[test]
 fn migration_v2_provider_model_crud_and_bulk() {
     let db = Database::open_in_memory().expect("in-memory db");
     // Provider CRUD.

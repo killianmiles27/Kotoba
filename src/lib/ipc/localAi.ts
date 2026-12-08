@@ -357,6 +357,11 @@ export async function setupLocalAi(): Promise<LocalAiStatus> {
   return invoke<LocalAiStatus>("setup_local_ai");
 }
 
+export async function rollbackLocalAi(): Promise<LocalAiStatus> {
+  if (!isTauri()) return snapshotLocalAiStatus();
+  return invoke<LocalAiStatus>("rollback_local_ai");
+}
+
 /** Stop an in-flight download/install. Already-downloaded bytes are kept. */
 export async function cancelLocalAiSetup(): Promise<void> {
   if (!isTauri()) {

@@ -6,6 +6,7 @@ import {
   setSetting,
   getLocalAiStatus,
   setupLocalAi,
+  rollbackLocalAi,
   cancelLocalAiSetup,
   startLocalAi,
   stopLocalAi,
@@ -19,6 +20,7 @@ import { useActiveTheme } from "../../theme/useActiveTheme";
 import { ThemesPanel } from "./ThemesPanel";
 import { WebSearchPanel } from "./WebSearchPanel";
 import { useDialogFocus } from "../../lib/useDialogFocus";
+import { formatLocalAiGb, localAiSetupMessage, localAiTransferText } from "./localAiSetup";
 
 
 interface ProviderSettingsModalProps {
@@ -187,19 +189,6 @@ function errMsg(e: unknown): string {
 /* Built-in Local AI card (AI Models tab)                              */
 /* ------------------------------------------------------------------ */
 
-function formatLocalGb(bytes: number): string {
-  return (bytes / 1024 ** 3).toFixed(1);
-}
-
-/** Qwen 4 Compact + PLE-Q4 on Strata v0.2.29 is ~23.5 GB on disk. */
-const LOCAL_AI_DOWNLOAD_GB = 23.5;
-
-/** One decimal only when the size needs it: 23.5 GB stays 23.5, 30 GB stays 30. */
-function formatTotalGb(gb: number): string {
-  const size = Number.isFinite(gb) && gb > 0 ? gb : LOCAL_AI_DOWNLOAD_GB;
-  return Number.isInteger(size) ? String(size) : size.toFixed(1);
-}
-
 /**
  * One quiet card in the AI Models tab: download the built-in model, see its
  * live state, put it to sleep, or make it the default. No URLs, no keys.
@@ -226,7 +215,10 @@ const LocalAiCard: React.FC = () => {
       else offs.push(off);
     };
     void onLocalAiProgress((ev) => {
-      if (!disposed) setProgress(ev);
+      if (disposed) return;
+      setProgress(ev);
+      if (!cancelledRef.current && ev.error) setError(localAiSetupMessage(ev.error));
+      if (ev.stage === "ready") setError(null);
     }).then(keep);
     void onLocalAiStatus((next) => {
       if (!disposed) setStatus(next);
@@ -290,14 +282,13 @@ const LocalAiCard: React.FC = () => {
     try {
       const next = await setupLocalAi();
       setStatus(next);
-      if (next.installed) {
+      if (next.installed && !status?.provider_id) {
         await adoptModel(next);
-      } else if (!cancelledRef.current) {
+      } else if (!next.installed && !cancelledRef.current) {
         setError("Setup stopped before it finished. You can try again whenever you're ready.");
       }
     } catch (e) {
-      console.warn("[local-ai] setup failed", e);
-      setError("Setup didn't finish. Please try again — nothing on your PC was changed.");
+      if (!cancelledRef.current) setError(localAiSetupMessage(e));
       const latest = await getLocalAiStatus().catch(() => null);
       if (latest) setStatus(latest);
     } finally {
@@ -316,6 +307,19 @@ const LocalAiCard: React.FC = () => {
     setWorking(false);
     const latest = await getLocalAiStatus().catch(() => null);
     if (latest) setStatus(latest);
+  };
+
+  const handleRollback = async () => {
+    if (working) return;
+    setWorking(true);
+    setError(null);
+    try {
+      setStatus(await rollbackLocalAi());
+    } catch (e) {
+      setError(localAiSetupMessage(e));
+    } finally {
+      setWorking(false);
+    }
   };
 
   const handleSleep = async () => {
@@ -383,16 +387,11 @@ const LocalAiCard: React.FC = () => {
     Boolean(status?.downloading) ||
     (working && !installed);
   const percent = Math.max(0, Math.min(100, Math.round(progress?.percent ?? 0)));
-  const totalGb = status?.total_size_gb || LOCAL_AI_DOWNLOAD_GB;
-  const downloadedGb = formatLocalGb(
-    progress && progress.total_bytes > 0
-      ? progress.downloaded_bytes
-      : ((totalGb * percent) / 100) * 1024 ** 3,
-  );
-  const speed = progress?.speed_mbps ?? 0;
-  const stageLabel =
-    progress?.label ?? (working ? "Getting started…" : "Downloading your AI model…");
-  const pill = status?.starting
+  const transfer = localAiTransferText(progress);
+  const stageLabel = progress?.label ?? (status?.update_available ? "Updating Local AI…" : "Preparing Local AI…");
+  const pill = downloading
+    ? { label: status?.update_available ? "Updating" : "Setting up", color: "var(--presence-cyan)" }
+    : status?.starting
     ? { label: "Waking up…", color: "var(--presence-cyan)" }
     : status?.running
       ? { label: "Active", color: "var(--presence-mint)" }
@@ -417,7 +416,7 @@ const LocalAiCard: React.FC = () => {
             Built-in Local AI
           </div>
           <div className="mt-[2px] text-[11px] leading-[15px]" style={{ color: "var(--muted)" }}>
-            This PC doesn't have an NVIDIA RTX graphics card with 8+ GB of memory, so Local AI stays off. Everything else works normally.
+            {status.hardware.reason ?? "Local AI needs a compatible NVIDIA graphics card with 8+ GB of memory."}
           </div>
         </div>
       </div>
@@ -476,14 +475,39 @@ const LocalAiCard: React.FC = () => {
             )}
           </div>
           <div className="mt-[3px] text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
-            {installed
+            {status.legacy_inkling
+              ? "Your existing Inkling model is on this PC. Switch to Qwen 4 when you’re ready to download it."
+              : installed
               ? "Qwen 4 starts automatically when you chat and turns off after 5 minutes idle to save memory."
-              : `Free, private Qwen 4 on your own RTX GPU — one download (~${formatTotalGb(LOCAL_AI_DOWNLOAD_GB)} GB), then no account or key ever.`}
+              : `Run Qwen 4 offline after a download of about ${formatLocalAiGb(status.total_size_gb)} GB.`}
           </div>
 
           <div className="mt-[9px] flex flex-wrap items-center gap-[6px]">
-            {installed ? (
+            {installed && !downloading ? (
               <>
+                {(status.update_available || status.legacy_inkling) && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSetup()}
+                    disabled={working}
+                    data-testid="local-ai-upgrade-btn"
+                    className="kt-btn-primary flex h-[28px] items-center gap-[5px] px-[10px] text-[11.5px] leading-[15px] font-semibold disabled:opacity-50"
+                  >
+                    <RefreshCw className="h-[12px] w-[12px]" strokeWidth={1.85} aria-hidden="true" />
+                    <span>{status.legacy_inkling ? `Switch to Qwen 4 (~${formatLocalAiGb(status.total_size_gb)} GB)` : "Update Local AI"}</span>
+                  </button>
+                )}
+                {status.rollback_available && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRollback()}
+                    disabled={working}
+                    data-testid="local-ai-rollback-btn"
+                    className="kt-btn-secondary h-[28px] px-[9px] text-[11.5px] leading-[15px] font-medium disabled:opacity-50"
+                  >
+                    Use previous runtime
+                  </button>
+                )}
                 {status.running ? (
                   <button
                     type="button"
@@ -530,7 +554,7 @@ const LocalAiCard: React.FC = () => {
                       style={{ color: "var(--danger)", borderColor: "var(--danger)" }}
                     >
                       <Trash2 className="h-[12px] w-[12px]" strokeWidth={1.85} aria-hidden="true" />
-                      <span>{working ? "Removing…" : `Confirm remove (~${formatTotalGb(totalGb)} GB)`}</span>
+                      <span>{working ? "Removing…" : "Confirm removal"}</span>
                     </button>
                     <button
                       type="button"
@@ -600,7 +624,7 @@ const LocalAiCard: React.FC = () => {
               </div>
               <div className="flex items-center justify-between gap-[10px]">
                 <span className="font-mono-code tabular-nums text-[10px] leading-[14px]" style={{ color: "var(--muted)" }}>
-                  {downloadedGb} of {formatTotalGb(totalGb)} GB{speed > 0 ? ` · ${Math.round(speed)} MB/s` : ""}
+                  {transfer}
                 </span>
                 <button
                   type="button"
@@ -614,7 +638,7 @@ const LocalAiCard: React.FC = () => {
             </div>
           )}
 
-          {error && (
+          {(error || (status.last_error && !downloading)) && (
             <p
               role="alert"
               data-testid="local-ai-error"
@@ -625,7 +649,7 @@ const LocalAiCard: React.FC = () => {
                 borderLeft: "2px solid var(--danger)",
               }}
             >
-              {error}
+              {error ?? localAiSetupMessage(status.last_error)}
             </p>
           )}
         </div>

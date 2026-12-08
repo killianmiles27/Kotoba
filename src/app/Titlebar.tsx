@@ -238,7 +238,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
       </div>
 
       {/* Right side: settings entry + deployment profile + pane toggle + caption buttons */}
-      <div className="flex shrink-0 items-center">
+      <div className="flex h-full shrink-0 items-center">
         {onOpenHarness && deploymentProfile !== "standard" && (
           <div className="mr-[6px] flex items-center">
             <button

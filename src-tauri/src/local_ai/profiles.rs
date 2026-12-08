@@ -94,7 +94,9 @@ impl VramProfile {
     }
 
     /// Qwen4 uses int8 KV cache for every tier.
-    pub const fn kv_format(self) -> &'static str { "int8" }
+    pub const fn kv_format(self) -> &'static str {
+        "int8"
+    }
 
     /// KV offload is disabled in every supported tier: experts never spill to host.
     pub const fn kv_offload(self) -> &'static str {
@@ -316,7 +318,12 @@ impl TaskKind {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        match value
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' '], "_")
+            .as_str()
+        {
             "long_form_prose" | "prose" | "essay" | "writing" => Some(Self::LongFormProse),
             "structured_json" | "json" | "schema" => Some(Self::StructuredJson),
             "tool_burst" | "tools" | "tool" => Some(Self::ToolBurst),
@@ -328,10 +335,7 @@ impl TaskKind {
 
     /// True when DFlash2's draft-and-verify loop typically accelerates this task.
     pub const fn benefits_from_drafting(self) -> bool {
-        matches!(
-            self,
-            Self::StructuredJson | Self::ToolBurst | Self::Code
-        )
+        matches!(self, Self::StructuredJson | Self::ToolBurst | Self::Code)
     }
 }
 
@@ -491,7 +495,9 @@ impl OfflineModelBundle {
                 return Ok(candidate);
             }
         }
-        Err(OfflineBundleError::ManifestNotFound(dir.join(DEFAULT_BUNDLE_MANIFEST_FILE)))
+        Err(OfflineBundleError::ManifestNotFound(
+            dir.join(DEFAULT_BUNDLE_MANIFEST_FILE),
+        ))
     }
 
     /// Load and structurally validate a manifest from `dir`.
@@ -620,12 +626,7 @@ impl OfflineModelBundle {
                     }
                     continue;
                 }
-                Err(source) => {
-                    return Err(OfflineBundleError::Io {
-                        path: full,
-                        source,
-                    })
-                }
+                Err(source) => return Err(OfflineBundleError::Io { path: full, source }),
             };
             if metadata.file_type().is_symlink() {
                 return Err(OfflineBundleError::UnsafePath(format!(
@@ -832,10 +833,12 @@ fn sha256_file(path: &Path) -> Result<(String, u64), OfflineBundleError> {
     let mut buf = [0u8; 64 * 1024];
     let mut size = 0u64;
     loop {
-        let read = file.read(&mut buf).map_err(|source| OfflineBundleError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let read = file
+            .read(&mut buf)
+            .map_err(|source| OfflineBundleError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
         if read == 0 {
             break;
         }
@@ -872,13 +875,10 @@ fn reject_unlisted_artifacts(
                 path: dir.clone(),
                 source,
             })?;
-            let file_type =
-                entry
-                    .file_type()
-                    .map_err(|source| OfflineBundleError::Io {
-                        path: entry.path(),
-                        source,
-                    })?;
+            let file_type = entry.file_type().map_err(|source| OfflineBundleError::Io {
+                path: entry.path(),
+                source,
+            })?;
             if file_type.is_symlink() {
                 return Err(OfflineBundleError::UnsafePath(format!(
                     "symlink in offline bundle: {}",
@@ -930,11 +930,7 @@ pub type StartupHealthCheck = StartupHealthReport;
 
 impl StartupHealthReport {
     /// Compute a report without failing (useful for UI diagnostics).
-    pub fn evaluate(
-        reported_ctx: i64,
-        requested_ctx: i64,
-        host_offloaded_experts: u32,
-    ) -> Self {
+    pub fn evaluate(reported_ctx: i64, requested_ctx: i64, host_offloaded_experts: u32) -> Self {
         let mut violations = Vec::new();
         if requested_ctx <= 0 {
             violations.push(format!(
@@ -995,6 +991,108 @@ pub fn verify_startup_health(
     host_offloaded_experts: u32,
 ) -> Result<StartupHealthReport, StartupHealthError> {
     StartupHealthReport::verify(reported_ctx, requested_ctx, host_offloaded_experts)
+}
+
+// ---------------------------------------------------------------------------
+// Conservative serving settings + performance validation
+// ---------------------------------------------------------------------------
+
+/// Context used below 10 GB of VRAM.
+pub const CONSERVATIVE_CONTEXT_SMALL: i64 = 16_384;
+/// Context used by 10-12 GB cards.
+pub const CONSERVATIVE_CONTEXT_MEDIUM: i64 = 32_768;
+/// Context used by 12 GB+ cards (a validated RTX 4060 Ti 16 GB runs plain 64K at ~70 tok/s).
+pub const CONSERVATIVE_CONTEXT_LARGE: i64 = 65_536;
+
+/// Hard floor/ceiling for any measured recommendation.
+pub const SERVING_CONTEXT_FLOOR: i64 = 8_192;
+pub const SERVING_CONTEXT_CEILING: i64 = 65_536;
+
+/// A benchmark below this is not a usable Local AI answer speed.
+pub const PERFORMANCE_MIN_TOKENS_PER_SECOND: f64 = 1.0;
+/// A first token slower than this is not a usable interactive experience.
+pub const PERFORMANCE_MAX_FIRST_TOKEN_MS: f64 = 30_000.0;
+
+/// Runtime settings for one engine start. The conservative default is plain
+/// decoding (no MTP) at a context the card holds; a cached real measurement may
+/// raise the context or turn MTP on (never both without evidence).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServeSettings {
+    pub max_context: i64,
+    pub kv_format: &'static str,
+    pub parallel: u32,
+    pub mtp_enabled: bool,
+}
+
+impl ServeSettings {
+    /// Plain decoding, no speculative drafter, at the card's conservative context.
+    pub fn conservative(vram_mib: u64, _mtp_available: bool) -> Self {
+        let max_context = if vram_mib < 10_000 {
+            CONSERVATIVE_CONTEXT_SMALL
+        } else if vram_mib < 11_800 {
+            CONSERVATIVE_CONTEXT_MEDIUM
+        } else {
+            CONSERVATIVE_CONTEXT_LARGE
+        };
+        Self {
+            max_context,
+            kv_format: "int8",
+            parallel: 1,
+            mtp_enabled: false,
+        }
+    }
+
+    /// Clamp an arbitrary (e.g. measured) setting into the supported envelope.
+    pub fn clamped(mut self, mtp_available: bool) -> Self {
+        self.max_context = self
+            .max_context
+            .clamp(SERVING_CONTEXT_FLOOR, SERVING_CONTEXT_CEILING);
+        self.parallel = 1;
+        self.mtp_enabled = self.mtp_enabled && mtp_available;
+        self
+    }
+}
+
+/// Result of a real generation measurement (readiness or benchmark).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PerformanceReport {
+    pub tokens: u32,
+    pub seconds: f64,
+    pub tokens_per_second: f64,
+    pub first_token_ms: f64,
+    pub sampled_at: String,
+}
+
+impl PerformanceReport {
+    pub fn from_measurement(tokens: u32, seconds: f64, first_token_ms: f64) -> Self {
+        let seconds = if seconds.is_finite() && seconds > 0.0 {
+            seconds
+        } else {
+            0.001
+        };
+        let first_token_ms = if first_token_ms.is_finite() && first_token_ms >= 0.0 {
+            first_token_ms
+        } else {
+            seconds * 1000.0
+        };
+        Self {
+            tokens,
+            seconds,
+            tokens_per_second: f64::from(tokens) / seconds,
+            first_token_ms,
+            sampled_at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+
+    /// Safe performance gate for a validation hook: never fatal, never
+    /// reconfigures anything by itself.
+    pub fn meets_floor(&self) -> bool {
+        self.tokens >= 1
+            && self.tokens_per_second.is_finite()
+            && self.tokens_per_second >= PERFORMANCE_MIN_TOKENS_PER_SECOND
+            && self.first_token_ms.is_finite()
+            && self.first_token_ms <= PERFORMANCE_MAX_FIRST_TOKEN_MS
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,7 +1226,10 @@ mod tests {
             (VramProfile::Balanced64k, "balanced_64k"),
             (VramProfile::Fast112k, "fast_112k"),
         ] {
-            assert_eq!(serde_json::to_string(&profile).unwrap(), format!("\"{wire}\""));
+            assert_eq!(
+                serde_json::to_string(&profile).unwrap(),
+                format!("\"{wire}\"")
+            );
             assert_eq!(
                 serde_json::from_str::<VramProfile>(&format!("\"{wire}\"")).unwrap(),
                 profile
@@ -1147,8 +1248,14 @@ mod tests {
         assert_eq!(ThinkingEffort::parse(" LOW "), Some(ThinkingEffort::Low));
         assert_eq!(ThinkingEffort::parse("max"), Some(ThinkingEffort::High));
         assert_eq!(ThinkingEffort::parse("nonsense"), None);
-        assert!(ThinkingEffort::Low.thinking_token_budget() < ThinkingEffort::Medium.thinking_token_budget());
-        assert!(ThinkingEffort::Medium.thinking_token_budget() < ThinkingEffort::High.thinking_token_budget());
+        assert!(
+            ThinkingEffort::Low.thinking_token_budget()
+                < ThinkingEffort::Medium.thinking_token_budget()
+        );
+        assert!(
+            ThinkingEffort::Medium.thinking_token_budget()
+                < ThinkingEffort::High.thinking_token_budget()
+        );
         assert_eq!(
             serde_json::to_string(&ThinkingEffort::Medium).unwrap(),
             "\"medium\""
@@ -1168,7 +1275,11 @@ mod tests {
             TaskKind::General,
             16.0
         ));
-        for kind in [TaskKind::StructuredJson, TaskKind::ToolBurst, TaskKind::Code] {
+        for kind in [
+            TaskKind::StructuredJson,
+            TaskKind::ToolBurst,
+            TaskKind::Code,
+        ] {
             assert!(select_dflash2_enabled(DFlash2Mode::Auto, kind, 12.0));
             // Small or invalid VRAM never enables auto drafting.
             assert!(!select_dflash2_enabled(DFlash2Mode::Auto, kind, 8.0));
@@ -1192,7 +1303,10 @@ mod tests {
         ));
         assert_eq!(DFlash2Mode::parse("force-off"), Some(DFlash2Mode::ForceOff));
         assert_eq!(TaskKind::parse("tool burst"), Some(TaskKind::ToolBurst));
-        assert_eq!(serde_json::to_string(&DFlash2Mode::ForceOn).unwrap(), "\"force_on\"");
+        assert_eq!(
+            serde_json::to_string(&DFlash2Mode::ForceOn).unwrap(),
+            "\"force_on\""
+        );
     }
 
     #[test]
@@ -1210,7 +1324,8 @@ mod tests {
         assert_eq!(report.runtime_format, RuntimeFormat::Strata);
         assert_eq!(report.manifest_sha256.len(), 64);
         assert_eq!(
-            report.verified_digests
+            report
+                .verified_digests
                 .get("weights/Inkling-2-Mini-SQ-10.strata")
                 .map(String::as_str),
             Some(bundle.files[0].sha256.as_str())
@@ -1258,7 +1373,11 @@ mod tests {
         let dir2 = TempBundleDir::new("unlisted");
         let bundle2 = sample_bundle(&dir2);
         bundle2.write_manifest(dir2.path()).unwrap();
-        fs::write(dir2.path().join("weights/extra-unverified.gguf"), b"smuggled").unwrap();
+        fs::write(
+            dir2.path().join("weights/extra-unverified.gguf"),
+            b"smuggled",
+        )
+        .unwrap();
         assert!(matches!(
             verify_offline_bundle(dir2.path()),
             Err(OfflineBundleError::UnlistedRuntimeArtifact(_))
@@ -1325,7 +1444,10 @@ mod tests {
             .expect("offline import succeeds");
         assert_eq!(report.verified_files, 4);
         assert!(!report.network_used);
-        assert!(target.path().join("weights/Inkling-2-Mini-SQ-10.strata").is_file());
+        assert!(target
+            .path()
+            .join("weights/Inkling-2-Mini-SQ-10.strata")
+            .is_file());
         assert!(target.path().join(DEFAULT_BUNDLE_MANIFEST_FILE).is_file());
         assert_eq!(verify_offline_bundle(target.path()).unwrap(), report);
 
@@ -1368,8 +1490,67 @@ mod tests {
         assert!(verify_startup_health(0, 65_536, 0).is_err());
         assert!(verify_startup_health(65_536, 0, 0).is_err());
 
-        let checked: StartupHealthCheck =
-            StartupHealthReport::evaluate(65_536, 65_536, 0);
+        let checked: StartupHealthCheck = StartupHealthReport::evaluate(65_536, 65_536, 0);
         assert!(checked.healthy);
+    }
+
+    #[test]
+    fn conservative_serving_is_plain_and_scales_with_vram() {
+        let small = ServeSettings::conservative(8_192, true);
+        assert_eq!(small.max_context, 16_384);
+        assert!(
+            !small.mtp_enabled,
+            "plain decoding is the conservative default"
+        );
+        assert_eq!(small.kv_format, "int8");
+        assert_eq!(small.parallel, 1);
+
+        let medium = ServeSettings::conservative(10_240, true);
+        assert_eq!(medium.max_context, 32_768);
+        let large = ServeSettings::conservative(16_380, true);
+        assert_eq!(
+            large.max_context, 65_536,
+            "validated RTX 4060 Ti 16 GB: plain 64K ~70 tok/s"
+        );
+
+        // A measured setting is clamped; MTP requires the sidecar to exist.
+        let measured = ServeSettings {
+            max_context: 4_096,
+            kv_format: "int8",
+            parallel: 8,
+            mtp_enabled: true,
+        }
+        .clamped(false);
+        assert_eq!(measured.max_context, SERVING_CONTEXT_FLOOR);
+        assert_eq!(measured.parallel, 1);
+        assert!(!measured.mtp_enabled);
+        assert!(
+            ServeSettings {
+                max_context: 1_048_576,
+                kv_format: "int8",
+                parallel: 1,
+                mtp_enabled: false,
+            }
+            .clamped(true)
+            .max_context
+                == SERVING_CONTEXT_CEILING
+        );
+    }
+
+    #[test]
+    fn performance_reports_are_bounded_and_have_a_safe_floor() {
+        let report = PerformanceReport::from_measurement(700, 10.0, 169.0);
+        assert!((report.tokens_per_second - 70.0).abs() < 1e-9);
+        assert_eq!(report.first_token_ms, 169.0);
+        assert!(report.meets_floor());
+
+        // Degenerate measurements never divide by zero or declare success.
+        let empty = PerformanceReport::from_measurement(0, 0.0, -1.0);
+        assert!(!empty.meets_floor());
+        assert!(empty.seconds > 0.0);
+        assert!(empty.first_token_ms >= 0.0);
+
+        let slow = PerformanceReport::from_measurement(5, 10.0, 60_000.0);
+        assert!(!slow.meets_floor());
     }
 }

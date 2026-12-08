@@ -1,6 +1,4 @@
-//! OfficeCLI sidecar detection + native OOXML `.docx` / Markdown export.
-//! The native writer is pure-Rust OOXML (zip crate) so export ALWAYS
-//! succeeds even when `officecli` is not on PATH.
+//! Native OOXML `.docx` and Markdown export.
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
@@ -19,26 +17,6 @@ pub struct ExportResult {
     pub format: String,
     pub bytes_written: usize,
     pub engine: String,
-}
-
-/// True when an `officecli` executable resolves on PATH, next to the
-/// running binary, or in CWD. (Part 1 of 3; OOXML writer is appended below)
-pub fn officecli_available() -> bool {
-    fn on_path(name: &str) -> bool {
-        if let Ok(paths) = std::env::var("PATH") {
-            for dir in std::env::split_paths(&paths) {
-                if dir.join(name).exists() { return true; }
-            }
-        }
-        false
-    }
-    if on_path("officecli") || on_path("officecli.exe") { return true; }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if dir.join("officecli").exists() || dir.join("officecli.exe").exists() { return true; }
-        }
-    }
-    PathBuf::from("officecli").exists() || PathBuf::from("officecli.exe").exists()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2555,7 +2533,7 @@ pub(crate) fn export_agent_artifact_to_file(
 pub fn export_artifact_to_file(title: &str, content_json: &str, format: &str, output_path: Option<String>) -> Result<ExportResult, String> {
     let fmt = format.trim().to_lowercase();
     let (bytes, ext, engine): (Vec<u8>, &str, String) = match fmt.as_str() {
-        "docx" => { let b = export_doc_to_docx_bytes(title, content_json)?; let engine = if officecli_available() { "officecli+native-ooxml".to_string() } else { "native-ooxml".to_string() }; (b, "docx", engine) }
+        "docx" => (export_doc_to_docx_bytes(title, content_json)?, "docx", "native-ooxml".to_string()),
         "md" | "markdown" => { let blocks = extract_blocks(content_json); (blocks_to_markdown(title, &blocks).into_bytes(), "md", "native-markdown".to_string()) }
         "pptx" => { let b = export_slides_to_pptx_bytes(title, content_json)?; (b, "pptx", "native-ooxml".to_string()) }
         "pdf" => { let b = export_artifact_bytes(title, content_json, "pdf")?; (b, "pdf", "native-pdf".to_string()) }

@@ -216,6 +216,19 @@ export async function openPathInDefaultApp(path: string): Promise<void> {
   return invoke<void>("open_path_in_default_app", { path });
 }
 
+/**
+ * Hand a sanitized http(s) URL to the OS default browser. The native command
+ * re-validates the scheme and rejects embedded credentials; the browser
+ * fallback keeps the Vite preview usable.
+ */
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauri()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  return invoke<void>("open_external_url", { url });
+}
+
 export async function streamDocDraft(artifact_id: string, prompt: string): Promise<void> {
   if (!isTauri()) throw new Error("doc streaming requires the desktop backend");
   return invoke<void>("stream_doc_draft", { artifactId: artifact_id, prompt });

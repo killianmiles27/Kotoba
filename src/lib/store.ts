@@ -73,6 +73,7 @@ import {
   checkForUpdate as ipcCheckForUpdate,
   installUpdate as ipcInstallUpdate,
   onUpdateProgress as ipcOnUpdateProgress,
+  openExternalUrl,
   onHumanHelpNeeded,
   resolveHumanHelp as ipcResolveHumanHelp,
   type Attachment,
@@ -1710,7 +1711,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
         updateInfo: info,
         checkingUpdate: false,
         updateDismissed: false,
-        updateStatus: info.update_available ? null : "You're up to date.",
+        updateStatus: info.last_install?.message || (info.update_available ? null : "You're up to date."),
       });
     } catch {
       set({
@@ -1747,11 +1748,11 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
     }
     if (info.release_url) {
       try {
-        window.open(info.release_url, "_blank", "noopener,noreferrer");
-      } catch {
-        // Opening the releases page is best-effort.
+        await openExternalUrl(info.release_url);
+        set({ updateStatus: "Opened the releases page. Download the latest build to update." });
+      } catch (e) {
+        set({ updateStatus: e instanceof Error ? e.message : String(e) });
       }
-      set({ updateStatus: "Opened the releases page — download the latest build to update." });
     }
   },
 

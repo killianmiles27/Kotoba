@@ -6,7 +6,7 @@ Kotoba is a fast, local-first desktop AI workspace built with **Tauri v2, Rust, 
 
 ## What you can do
 
-- **Built-in Local AI (Windows x64 + 8+ GB NVIDIA RTX GPU):** One-click download (~23.5 GB for Qwen 4 Compact + PLE-Q4 on Strata v0.2.29) with a live progress bar, automatically tuned for 8 GB, 10 GB, 12 GB, and 16 GB+ cards. Starts automatically when you chat, sleeps after 5 minutes idle to free VRAM, and closes cleanly with the app.
+- **Built-in Local AI (Windows x64 + compatible NVIDIA GPU with 8+ GB):** One-click setup for Qwen 4 Compact with Strata v0.2.29 (~24 GB). Kotoba picks a preset for your graphics card, resumes interrupted downloads, and updates existing Qwen installations alongside the app. Local AI wakes when you chat and sleeps after five idle minutes to free VRAM.
 - **Six built-in studios:** Docs (`.docx`, `.pdf`, `.md`), Slides (`.pptx`, `.pdf`), Sheets (`.xlsx`, `.csv`, `.pdf`), Design (`.html`, `.svg`), Whiteboard, and **PDF Studio**.
 - **Local web research & Live Browser:** Built-in keyless multi-engine web search (with arXiv, PubMed, and JSON API extraction) plus an in-app Live Browser with human-takeover support *(interactive live-browser automation & screenshots are currently Windows-only; macOS/Linux use headless page extraction)*.
 - **Project Knowledge & hybrid search:** Drop PDFs, docs, or connect a project folder for local hybrid FTS5 + vector retrieval.
@@ -28,7 +28,7 @@ Download the latest stable installer from [GitHub Releases](https://github.com/k
 ## Getting started
 
 1. Install and open Kotoba.
-2. In the welcome screen, pick **Local AI (Private & Offline)** (Windows x64 with a 10+ GB NVIDIA GPU), **Sign in with ChatGPT**, or another provider.
+2. In the welcome screen, pick **Local AI (Private & Offline)** (Windows x64 with a compatible NVIDIA GPU and 8+ GB of VRAM), **Sign in with ChatGPT**, or another provider.
 3. Start chatting, researching, or open Docs, Slides, Sheets, Design, Whiteboard, or PDF Studio.
 
 ## Build from source

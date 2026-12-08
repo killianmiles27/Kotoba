@@ -371,6 +371,20 @@ pub fn run() {
         .setup(move |app| {
             let scheduler_db = app.state::<AppState>().db.clone();
             scheduler::spawn_background_ticker_with_app(scheduler_db, app.handle().clone());
+            if !qa_mode {
+                let handle = app.handle().clone();
+                let state = app.state::<AppState>();
+                let manager = state.local_ai.clone();
+                let db = state.db.clone();
+                let secrets = state.secrets.clone();
+                tauri::async_runtime::spawn(async move {
+                    if manager.needs_managed_upgrade(&db) {
+                        if let Err(error) = manager.setup_and_register(Some(&handle), &db, &secrets).await {
+                            tracing::warn!(%error, "Local AI upgrade stopped");
+                        }
+                    }
+                });
+            }
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.show();
                 let _ = win.unminimize();
@@ -435,6 +449,7 @@ pub fn run() {
             commands::delete_artifact_comment,
             commands::export_artifact,
             commands::open_path_in_default_app,
+            commands::open_external_url,
             commands::export_and_open_artifact,
             commands::stream_doc_draft,
             commands::browser_open,
@@ -485,6 +500,7 @@ pub fn run() {
             commands::get_local_ai_status,
             commands::setup_local_ai,
             commands::cancel_local_ai_setup,
+            commands::rollback_local_ai,
             commands::start_local_ai,
             commands::stop_local_ai,
             commands::uninstall_local_ai,
