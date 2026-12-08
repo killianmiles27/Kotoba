@@ -109,17 +109,17 @@ projects are credited. Where no code is bundled, clean-room patterns
 were reimplemented in Rust/TypeScript; where code is bundled, the
 license above governs.
 
-- **OfficeCLI** (`iOfficeAI/OfficeCLI`, Apache-2.0) — `.docx` / `.xlsx` /
-  `.pptx` sidecar engine (byte-preserving OOXML editing and
-  `officecli watch` render loop). Copyright iOfficeAI.
-- **OpenUI** (`thesysdev/open-intelligent-ui`, MIT) — inline generative
-  UI (`OpenUI Lang` typed component specs streamed into interactive
-  React charts, maps, tables, and widgets). Copyright Thesys.
+- **OfficeCLI** (`iOfficeAI/OfficeCLI`, Apache-2.0) — inspiration for preserving
+  OOXML document structure. Kotoba uses its native Rust Office engine.
+  Copyright iOfficeAI.
+- **OpenUI** (`thesysdev/open-intelligent-ui`, MIT) — inspiration for inline
+  generative UI. Kotoba renders its own widget schema in React.
+  Copyright Thesys.
 - **Excalidraw** (MIT) — see Frontend; also the architectural choice
   for the whiteboard engine (chosen over the commercial tldraw SDK).
-- **FortuneSheet** (MIT) — spreadsheet engine for the Sheets studio
-  (formulas, number formatting, `.xlsx` round-trip paired with
-  OfficeCLI). Copyright FortuneSheet contributors.
+- **FortuneSheet** (MIT) — inspiration for the Sheets studio. Kotoba uses
+  a native spreadsheet grid and Rust workbook engine.
+  Copyright FortuneSheet contributors.
 - **TipTap / ProseMirror / Yjs** (MIT) — see Frontend; the Docs-studio
   collaborative-editing foundation.
 - **Tauri** (MIT / Apache-2.0) — see above; desktop shell.
@@ -153,8 +153,8 @@ license above governs.
 - **tldraw** (commercial) — excluded; **Excalidraw** (MIT) is the chosen
   whiteboard engine.
 - **OpenWork `/ee`** (proprietary) — never touched.
-- **Univer XLSX import/export bridge** (commercial) — excluded; **FortuneSheet
-  (MIT) + OfficeCLI (Apache-2.0)** cover `.xlsx` round-trip instead.
+- **Univer XLSX import/export bridge** (commercial) — excluded.
+  Kotoba's native workbook engine handles `.xlsx` import and export.
 
 ## License Strategy Note (v2)
 

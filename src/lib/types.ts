@@ -424,6 +424,10 @@ export interface UpdateInfo {
   download_url?: string | null;
   asset_name?: string | null;
   published_at?: string | null;
+  last_install?: {
+    outcome: "succeeded" | "reboot_required" | "cancelled" | "failed";
+    message: string;
+  } | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -467,6 +471,11 @@ export interface LocalAiStatus {
   total_size_gb: number;
   /** True when an existing download was adopted instead of re-fetched. */
   reused_existing: boolean;
+  update_available?: boolean;
+  rollback_available?: boolean;
+  legacy_inkling?: boolean;
+  generation_ready?: boolean;
+  last_error?: string | null;
 }
 
 /** Payload emitted on `local_ai://progress` while installing or downloading. */

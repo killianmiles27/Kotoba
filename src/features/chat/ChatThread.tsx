@@ -29,7 +29,7 @@ import {
 } from "lucide-react";
 import type { Artifact, Message } from "../../lib/types";
 import { useKotobaStore, type StreamingState, type ToolCallRecord } from "../../lib/store";
-import { openPathInDefaultApp } from "../../lib/ipc";
+import { openExternalUrl, openPathInDefaultApp } from "../../lib/ipc";
 import { KotobaLogo } from "../../theme/KotobaLogo";
 import { WidgetRenderer, MermaidBlock } from "../openui/WidgetRenderer";
 
@@ -598,6 +598,26 @@ function useThrottledStreamingContent(content: string, streaming: boolean): stri
 }
 
 /**
+ * Return the canonical http(s) URL for a rendered answer link, or null when
+ * the href is relative, non-http, or not safe to hand to the OS. Tauri denies
+ * `target="_blank"` window requests by default, so http(s) links must be
+ * routed through the native opener on click instead of left to the webview.
+ */
+function sanitizeExternalHttpUrl(raw: string | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!parsed.hostname) return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Rich markdown, isolated behind memo() so it re-parses only when the
  * *displayed* text (or streaming flag) actually changes. The wrapper
  * (MarkdownBody) still receives every raw delta — so without this child,
@@ -643,17 +663,26 @@ const RichMarkdown: React.FC<{ text: string; streaming: boolean }> = memo(({
             const isLocalFile = Boolean(
               href && (/^[a-zA-Z]:[\\/]/.test(href) || href.startsWith("file://") || href.startsWith("/Users/")),
             );
+            const externalUrl = isLocalFile ? null : sanitizeExternalHttpUrl(href);
+            // Malformed http(s) hrefs (embedded credentials, control chars)
+            // are still intercepted so they can never reach a webview window.
+            const looksExternal = Boolean(href && /^https?:\/\//i.test(href.trim()));
+            const interceptClick = Boolean(isLocalFile || externalUrl || looksExternal);
             return (
               <a
                 href={href}
-                target={isLocalFile ? undefined : "_blank"}
-                rel={isLocalFile ? undefined : "noreferrer"}
+                target={interceptClick ? undefined : "_blank"}
+                rel={interceptClick ? undefined : "noreferrer"}
                 onClick={
-                  isLocalFile && href
+                  interceptClick
                     ? (e) => {
                         e.preventDefault();
-                        const cleanPath = href.replace(/^file:\/\/\/?/i, "");
-                        void openPathInDefaultApp(decodeURIComponent(cleanPath));
+                        if (isLocalFile && href) {
+                          const cleanPath = href.replace(/^file:\/\/\/?/i, "");
+                          void openPathInDefaultApp(decodeURIComponent(cleanPath));
+                        } else if (externalUrl) {
+                          void openExternalUrl(externalUrl).catch(() => undefined);
+                        }
                       }
                     : undefined
                 }

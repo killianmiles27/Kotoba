@@ -321,6 +321,49 @@ impl Database {
         self.list_models_for_provider(Some(provider_id))
     }
 
+    /// Keep the row ID when Built-in Local AI changes engines or model families.
+    /// Conversations and the default-model setting refer to that ID.
+    pub fn upsert_builtin_local_model(
+        &self,
+        provider_id: &str,
+        model: &crate::providers::DiscoveredModel,
+    ) -> Result<String, StorageError> {
+        let conn = self.lock_conn();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM models
+                 WHERE provider_id = ?1 AND model_id IN (?2, 'inkling-2-mini-sq-10')
+                 ORDER BY (model_id = ?2) DESC, id LIMIT 1",
+                params![provider_id, model.model_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let id = existing.unwrap_or_else(new_id);
+        let capabilities = serde_json::to_string(&model.capabilities)
+            .unwrap_or_else(|_| "[]".to_string());
+        conn.execute(
+            "INSERT INTO models
+                 (id, provider_id, model_id, display_name, context_window, capabilities, enabled, is_recommended)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                 model_id = excluded.model_id,
+                 display_name = excluded.display_name,
+                 context_window = excluded.context_window,
+                 capabilities = excluded.capabilities,
+                 is_recommended = excluded.is_recommended",
+            params![
+                id,
+                provider_id,
+                model.model_id,
+                model.display_name,
+                model.context_window,
+                capabilities,
+                model.is_recommended as i64,
+            ],
+        )?;
+        Ok(id)
+    }
+
     pub fn set_model_enabled(&self, id: &str, enabled: bool) -> Result<Model, StorageError> {
         let conn = self.lock_conn();
         conn.execute("UPDATE models SET enabled = ?1 WHERE id = ?2", params![enabled as i64, id])?;

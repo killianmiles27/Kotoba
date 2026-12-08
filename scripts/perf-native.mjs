@@ -21,6 +21,11 @@ const runDir = await mkdtemp(path.join(reportRoot, "run-"));
 const dbPath = path.join(runDir, "fixture.db");
 const profile = path.join(runDir, "webview");
 await mkdir(profile);
+const testDefaultBrowser = process.env.KOTOBA_QA_DEFAULT_BROWSER === "1";
+const localAiFixture = process.env.KOTOBA_QA_LOCAL_AI_APPDATA;
+const externalLink = "http://127.0.0.1:1420/kotoba-link-qa";
+let receivedBrowserRequest;
+const browserRequest = new Promise((resolve) => { receivedBrowserRequest = resolve; });
 
 const mimeTypes = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -31,6 +36,12 @@ function serveBuild() {
   return createServer(async (request, response) => {
     try {
       const pathname = new URL(request.url, "http://localhost").pathname;
+      if (testDefaultBrowser && pathname === "/kotoba-link-qa") {
+        response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        response.end("Kotoba default-browser smoke test.");
+        receivedBrowserRequest(request.headers["user-agent"] ?? "");
+        return;
+      }
       const relative = pathname === "/" ? "/index.html" : decodeURIComponent(pathname);
       const file = path.resolve(dist, `.${relative}`);
       if (!file.startsWith(dist + path.sep)) throw new Error("Outside frontend directory");
@@ -102,6 +113,7 @@ try {
       APP_QA_MODE: "1",
       APP_QA_DB_PATH: dbPath,
       APP_QA_PORT: String(qaPort),
+      ...(localAiFixture ? { LOCALAPPDATA: path.resolve(localAiFixture) } : {}),
       WEBVIEW2_USER_DATA_FOLDER: profile,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: [
         `--remote-debugging-port=${cdpPort}`,
@@ -152,7 +164,9 @@ try {
   await check("Keep the native window in sync with the app color mode", async () => {
     await page.getByRole("button", { name: "Open settings", exact: true }).click();
     const settings = page.getByTestId("provider-settings-modal");
-    for (const [mode, label] of [["light", "Daylight"], ["dark", "Void"]]) {
+    await settings.waitFor();
+    await settings.getByTestId("settings-tab-general").click();
+    for (const [mode, label] of [["light", "Light"], ["dark", "Dark"]]) {
       await settings.getByRole("button", { name: label, exact: true }).click();
       await page.waitForFunction(async (expected) => {
         const root = document.documentElement;
@@ -177,11 +191,11 @@ try {
     [/Memory Consolidation Map/i, "whiteboard-studio", null],
   ]) {
     await check(`Open and close ${studio} with the native fixture`, async () => {
-      await page.getByRole("button", { name: "Artifacts", exact: true }).click();
+      await page.getByRole("button", { name: "Files", exact: true }).click();
       await page.getByRole("button", { name }).first().click();
       const pane = page.getByTestId(studio);
       await pane.waitFor();
-      if (content) await pane.getByText(content, { exact: false }).first().waitFor();
+      if (content) await pane.getByText(content, { exact: false }).locator("visible=true").first().waitFor();
       await pane.getByRole("button", { name: "Close studio pane", exact: true }).click();
       await pane.waitFor({ state: "hidden" });
     });
@@ -189,11 +203,49 @@ try {
   await check("Stream a deterministic response through the Rust provider", async () => {
     await page.getByTestId("new-chat-btn").click();
     const composer = page.getByTestId("composer-input");
-    await composer.fill("Local performance fixture");
+    await composer.fill(testDefaultBrowser
+      ? `Local performance fixture [Open browser test](${externalLink})`
+      : "Local performance fixture");
     await composer.press("Enter");
     await page.getByText("Mock Studio Response", { exact: true }).first().waitFor();
     await page.getByText(/Local performance fixture.*mock always replies/i).first().waitFor();
   });
+  if (testDefaultBrowser) {
+    await check("Open a chat answer link in the Windows default browser", async () => {
+      const link = page.getByTestId("chat-thread").locator(".kotoba-prose")
+        .getByRole("link", { name: "Open browser test", exact: true }).last();
+      await link.click();
+      const userAgent = await Promise.race([
+        browserRequest,
+        delay(10_000).then(() => { throw new Error("The default browser did not request the QA URL"); }),
+      ]);
+      assert.match(userAgent, /Firefox|Edg\/|Chrome\/|Safari\//);
+      assert.doesNotMatch(userAgent, /WebView2|\bwv\b/i);
+      report.defaultBrowserUserAgent = userAgent;
+      assert.equal(new URL(page.url()).origin, "http://localhost:1420");
+    });
+  }
+  if (localAiFixture) {
+    await check("Adopt the cached Strata runtime and generate on the real GPU", async () => {
+      try {
+        const status = await page.evaluate(async () => {
+          const invoke = window.__TAURI_INTERNALS__.invoke;
+          await invoke("setup_local_ai");
+          return invoke("start_local_ai");
+        });
+        assert.equal(status.installed, true);
+        assert.equal(status.generation_ready, true);
+        assert.equal(status.runtime_version, "0.1.77");
+        report.localAi = {
+          runtimeVersion: status.runtime_version,
+          generationReady: status.generation_ready,
+          cudaVariant: status.cuda_variant,
+        };
+      } finally {
+        await page.evaluate(() => window.__TAURI_INTERNALS__.invoke("stop_local_ai"));
+      }
+    });
+  }
   assert.deepEqual(report.runtimeErrors, []);
 } catch (error) {
   report.error = String(error);

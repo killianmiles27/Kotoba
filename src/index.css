@@ -249,6 +249,7 @@ textarea::placeholder {
 }
 
 button:focus-visible,
+.kotoba-prose a:focus-visible,
 textarea:focus-visible,
 input:focus-visible,
 select:focus-visible,
@@ -453,7 +454,8 @@ select:focus-visible,
 
 .kt-caption-btn {
   width: 46px;
-  height: 36px;
+  height: 100%;
+  min-height: 36px;
   border-radius: 0;
   color: var(--ink-secondary);
   background-color: transparent;
@@ -474,7 +476,8 @@ select:focus-visible,
 
 .kt-caption-close {
   width: 46px;
-  height: 36px;
+  height: 100%;
+  min-height: 36px;
   border-radius: 0;
   color: var(--ink-secondary);
   background-color: transparent;
