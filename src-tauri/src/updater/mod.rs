@@ -61,8 +61,49 @@ struct Asset {
     browser_download_url: String,
 }
 
-fn select_asset<'a>(assets: &'a [Asset], os: &str) -> Option<&'a Asset> {
+/// True when the running Windows executable lives inside a per-machine
+/// Program Files directory (MSI install), rather than per-user AppData (NSIS).
+fn is_per_machine_windows_path(exe_path: &Path) -> bool {
+    let normalized = exe_path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let mut roots: Vec<String> = Vec::new();
+    for var in ["PROGRAMFILES", "PROGRAMFILES(X86)"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim().replace('/', "\\").to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                roots.push(trimmed.trim_end_matches('\\').to_string());
+            }
+        }
+    }
+    for fallback in ["c:\\program files", "c:\\program files (x86)"] {
+        if !roots.iter().any(|r| r == fallback) {
+            roots.push(fallback.to_string());
+        }
+    }
+    roots
+        .iter()
+        .any(|root| normalized == *root || normalized.starts_with(&format!("{root}\\")))
+}
+
+fn current_install_prefers_msi() -> bool {
+    if cfg!(target_os = "windows") {
+        std::env::current_exe()
+            .map(|p| is_per_machine_windows_path(&p))
+            .unwrap_or(false)
+    } else {
+        false
+    }
+}
+
+fn select_asset_for_install<'a>(
+    assets: &'a [Asset],
+    os: &str,
+    prefer_msi: bool,
+) -> Option<&'a Asset> {
     let extensions: &[&str] = match os {
+        "windows" if prefer_msi => &[".msi", ".exe"],
         "windows" => &[".exe", ".msi"],
         "macos" => &[".dmg"],
         "linux" => &[".appimage"],
@@ -92,6 +133,10 @@ fn select_asset<'a>(assets: &'a [Asset], os: &str) -> Option<&'a Asset> {
             .iter()
             .find(|a| a.name.to_ascii_lowercase().ends_with(ext))
     })
+}
+
+fn select_asset<'a>(assets: &'a [Asset], os: &str) -> Option<&'a Asset> {
+    select_asset_for_install(assets, os, false)
 }
 
 /// Uniform, explicit error for an updater request rejected by the transport
@@ -156,7 +201,11 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
         return Err("Latest release is not a stable version".into());
     }
     let current_version = env!("CARGO_PKG_VERSION").to_owned();
-    let asset = select_asset(&release.assets, std::env::consts::OS);
+    let asset = select_asset_for_install(
+        &release.assets,
+        std::env::consts::OS,
+        current_install_prefers_msi(),
+    );
     Ok(UpdateInfo {
         update_available: is_newer_stable(&current_version, &release.tag_name),
         current_version,
@@ -300,25 +349,31 @@ pub async fn download_and_launch_update(
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let current_exe = std::env::current_exe().ok();
+        let current_pid = std::process::id();
         let installer_str = path.to_string_lossy().replace('\'', "''");
         let is_msi = asset_name.to_ascii_lowercase().ends_with(".msi");
-        let relaunch = current_exe
+        // Match the relaunch target to where the chosen installer actually writes:
+        // MSI updates Program Files; NSIS (.exe) installs per-user under %LOCALAPPDATA%\Kotoba.
+        let relaunch_path = resolve_windows_relaunch_path(current_exe.as_deref(), is_msi);
+        let relaunch = relaunch_path
             .as_ref()
             .map(|p| {
                 let s = p.to_string_lossy().replace('\'', "''");
                 format!("; if (Test-Path '{s}') {{ Start-Process -FilePath '{s}' }}")
             })
             .unwrap_or_default();
-        // Wait briefly for Kotoba to exit cleanly so the binary isn't locked,
-        // run the NSIS (.exe /S) or MSI (/passive) installer silently in-place,
-        // then relaunch Kotoba automatically.
+        // Wait for the running Kotoba process to exit cleanly so the binary isn't locked,
+        // run the matching installer silently in-place, then relaunch the updated binary.
+        let wait_exit = format!(
+            "Wait-Process -Id {current_pid} -Timeout 15 -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300"
+        );
         let ps_cmd = if is_msi {
             format!(
-                "Start-Sleep -Milliseconds 900; Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','{installer_str}','/passive','/norestart' -Wait{relaunch}"
+                "{wait_exit}; Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','{installer_str}','/passive','/norestart' -Wait{relaunch}"
             )
         } else {
             format!(
-                "Start-Sleep -Milliseconds 900; Start-Process -FilePath '{installer_str}' -ArgumentList '/S' -Wait{relaunch}"
+                "{wait_exit}; Start-Process -FilePath '{installer_str}' -ArgumentList '/S' -Wait{relaunch}"
             )
         };
         std::process::Command::new("powershell")
@@ -337,6 +392,34 @@ pub async fn download_and_launch_update(
         result.map_err(|e| e.to_string())?;
         Ok(path.to_string_lossy().into_owned())
     }
+}
+
+/// Resolve the executable path to relaunch after a Windows installer finishes.
+/// If a per-machine install falls back to the per-user NSIS `.exe` installer
+/// (e.g. a release with no `.msi`), relaunch `%LOCALAPPDATA%\Kotoba\kotoba.exe`
+/// instead of the untouched Program Files binary to prevent an infinite update loop.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn resolve_windows_relaunch_path(
+    current_exe: Option<&Path>,
+    is_msi: bool,
+) -> Option<std::path::PathBuf> {
+    if !is_msi {
+        if let Some(exe) = current_exe {
+            if is_per_machine_windows_path(exe) {
+                if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                    let trimmed = local_app_data.trim();
+                    if !trimmed.is_empty() {
+                        return Some(
+                            std::path::PathBuf::from(trimmed)
+                                .join("Kotoba")
+                                .join("kotoba.exe"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    current_exe.map(Path::to_path_buf)
 }
 
 #[cfg(test)]
@@ -363,9 +446,48 @@ mod tests {
             })
             .collect();
         assert_eq!(select_asset(&assets, "windows").unwrap().name, "a.exe");
+        assert_eq!(
+            select_asset_for_install(&assets, "windows", true)
+                .unwrap()
+                .name,
+            "a.msi"
+        );
+        assert_eq!(
+            select_asset_for_install(&assets, "windows", false)
+                .unwrap()
+                .name,
+            "a.exe"
+        );
         assert_eq!(select_asset(&assets, "macos").unwrap().name, "a.dmg");
         assert_eq!(select_asset(&assets, "linux").unwrap().name, "a.AppImage");
         assert!(select_asset(&assets, "other").is_none());
+    }
+    #[test]
+    fn per_machine_windows_detection_and_relaunch() {
+        let msi_exe = Path::new(r"C:\Program Files\Kotoba\kotoba.exe");
+        let nsis_exe = Path::new(r"C:\Users\alice\AppData\Local\Kotoba\kotoba.exe");
+        assert!(is_per_machine_windows_path(msi_exe));
+        assert!(is_per_machine_windows_path(Path::new(
+            r"C:\Program Files (x86)\Kotoba\kotoba.exe"
+        )));
+        assert!(!is_per_machine_windows_path(nsis_exe));
+
+        assert_eq!(
+            resolve_windows_relaunch_path(Some(msi_exe), true).as_deref(),
+            Some(msi_exe)
+        );
+        assert_eq!(
+            resolve_windows_relaunch_path(Some(nsis_exe), false).as_deref(),
+            Some(nsis_exe)
+        );
+        if std::env::var("LOCALAPPDATA").is_ok() {
+            let fallback = resolve_windows_relaunch_path(Some(msi_exe), false).unwrap();
+            assert!(
+                !is_per_machine_windows_path(&fallback),
+                "NSIS fallback must not relaunch untouched Program Files binary: {fallback:?}"
+            );
+            assert!(fallback.ends_with(Path::new("Kotoba").join("kotoba.exe")));
+        }
     }
     #[test]
     fn origins() {
