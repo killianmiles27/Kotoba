@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::ffi::c_int;
 use std::io;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 use tokio::process::{Child, Command};
@@ -142,8 +141,7 @@ pub(crate) fn prepare_command(
                     }
                 }
                 Ok(())
-            })
-            .map_err(|e| format!("failed to install sandbox rlimits: {e}"))?;
+            });
     }
 
     Ok(UnixSandbox::new())
@@ -154,7 +152,7 @@ pub(crate) fn attach_child(
     mut sandbox: UnixSandbox,
     _policy: &SandboxPolicy,
 ) -> Result<UnixSandbox, String> {
-    sandbox.pgid = Some(child.id());
+    sandbox.pgid = child.id();
     Ok(sandbox)
 }
 
