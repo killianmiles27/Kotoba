@@ -1,9 +1,9 @@
 @import "tailwindcss";
 
 /* ============================================================================
- * Wren Design System — Editorial Ink on Archival Paper
- *   Light (Default): Warm ivory archival paper (#FDF9F0) + deep cobalt ink (#1B3B82)
- *   Dark (Nocturnal): Deep Prussian indigo paper (#0D1426) + warm ivory ink (#F5EFE2)
+ * Wren Design System — All-Day Editorial Ergonomics
+ *   Light: soft alabaster (#F5F4EF) and warm carbon ink (#23221F)
+ *   Dark: warm neutral graphite (#1B1B19) and soft parchment ink (#DDDAD2)
  * ============================================================================ */
 
 :root,
@@ -21,160 +21,162 @@
   --radius-pill: 999px;
   --glass-blur: 0px;
 
-  /* Warm Folio Rail (unified paper surface) */
-  --rail-bg: #f8f2e4;
-  --rail-surface: #fdf9f0;
-  --rail-hover: #efe7d6;
-  --rail-active: #e7dec9;
-  --rail-border: rgba(27, 59, 130, 0.14);
-  --rail-ink: #1b3b82;
-  --rail-ink-secondary: #3e5588;
-  --rail-muted: #62749e;
-  --rail-accent: #1b3b82;
+  /* Quiet Warm-Stone Folio Rail */
+  --rail-bg: #eceae3;
+  --rail-surface: #f5f4ef;
+  --rail-hover: #e3e0d7;
+  --rail-active: #dad6cc;
+  --rail-border: rgba(38, 36, 32, 0.11);
+  --rail-ink: #23221f;
+  --rail-ink-secondary: #4a4843;
+  --rail-muted: #5b5851;
+  --rail-accent: #2b547e;
 
-  /* Archival Paper Ground & Elevated Folio Surfaces */
-  --bg: #fdf9f0;
-  --bg-rail: #f8f2e4;
-  --bg-elevated: #fffdf8;
-  --surface: #fffdf8;
-  --surface-solid: #fffdf8;
-  --surface-2: #f4ecdc;
-  --surface-hover: #ede4d1;
-  --accent-soft: rgba(27, 59, 130, 0.09);
+  /* Soft Alabaster Ground & Crisp Lifted Paper Surfaces */
+  --bg: #f5f4ef;
+  --bg-rail: #eceae3;
+  --bg-elevated: #faf9f5;
+  --surface: #faf9f5;
+  --surface-solid: #faf9f5;
+  --surface-2: #e8e5dd;
+  --surface-hover: #e2dfd6;
+  --accent-soft: rgba(43, 84, 126, 0.10);
 
-  --preview-paper: #fffdf8;
-  --preview-doc: rgba(27, 59, 130, 0.08);
-  --preview-slides: rgba(59, 91, 165, 0.09);
-  --preview-sheet: rgba(47, 107, 79, 0.09);
-  --preview-design: rgba(138, 90, 43, 0.09);
-  --preview-whiteboard: rgba(86, 96, 122, 0.09);
+  --preview-paper: #faf9f5;
+  --preview-doc: rgba(43, 84, 126, 0.08);
+  --preview-slides: rgba(59, 91, 165, 0.08);
+  --preview-sheet: rgba(40, 102, 75, 0.08);
+  --preview-design: rgba(140, 90, 43, 0.08);
+  --preview-whiteboard: rgba(86, 94, 112, 0.08);
 
-  --border: rgba(27, 59, 130, 0.14);
-  --border-strong: rgba(27, 59, 130, 0.26);
+  --border: rgba(38, 36, 32, 0.12);
+  --border-strong: rgba(38, 36, 32, 0.24);
 
-  /* Deep Cobalt Engraving Ink */
-  --ink: #1b3b82;
-  --ink-secondary: #3e5588;
-  --muted: #5c6f99;
+  /* Warm Carbon Engraving Ink */
+  --ink: #23221f;
+  --ink-secondary: #4a4843;
+  --muted: #636059;
 
-  --accent: #1d4294;
-  --accent-hover: #14306e;
-  --accent-btn: #1b3b82;
-  --accent-btn-hover: #15306b;
-  --accent-btn-active: #102554;
-  --accent-btn-ink: #fdf9f0;
-  --focus-ring: #1d4294;
+  --accent: #2b547e;
+  --accent-hover: #224467;
+  --accent-btn: #2b547e;
+  --accent-btn-hover: #23466a;
+  --accent-btn-active: #1c3957;
+  --accent-btn-ink: #faf9f5;
+  --focus-ring: #2b547e;
 
   /* Semantic Ink Accents (calm, editorial — zero neon) */
-  --presence: #1d4294;
-  --presence-cyan: #2b5cb8;
-  --presence-mint: #266347;
-  --presence-soft: rgba(27, 59, 130, 0.09);
-  --presence-ink: #fdf9f0;
+  --presence: #2b547e;
+  --presence-cyan: #356394;
+  --presence-mint: #28664b;
+  --presence-soft: rgba(43, 84, 126, 0.10);
+  --presence-ink: #faf9f5;
 
   /* Studio Inks */
-  --studio-doc: #1b3b82;
-  --studio-slides: #3b5ba5;
-  --studio-sheet: #266347;
-  --studio-design: #8a5a2b;
-  --studio-whiteboard: #4c5c80;
+  --studio-doc: #2b547e;
+  --studio-slides: #3b5c96;
+  --studio-sheet: #28664b;
+  --studio-design: #8c5a2b;
+  --studio-whiteboard: #545d72;
 
-  --danger: #9e2a2b;
-  --danger-bg: rgba(158, 42, 43, 0.09);
-  --success: #266347;
-  --warning: #8a5a2b;
+  --danger: #a6342e;
+  --danger-bg: rgba(166, 52, 46, 0.09);
+  --success: #28664b;
+  --warning: #8c5a2b;
 
-  --code-bg: #f5eedf;
+  --code-bg: #eae7df;
 
   --caption-close: #b52b27;
   --caption-close-active: #96221f;
-  --caption-close-ink: #fdf9f0;
+  --caption-close-ink: #faf9f5;
 
-  --canvas-grid: rgba(27, 59, 130, 0.11);
-  --composer-tools: #f8f2e4;
-  --doc-stage: #f6efe1;
+  --canvas-grid: rgba(38, 36, 32, 0.10);
+  --composer-tools: #f2f0ea;
+  --composer-border-weight: 38%;
+  --doc-stage: #eae7df;
   --chat-scrim: none;
 
-  --shadow-floating: 0 1px 0 rgba(27, 59, 130, 0.06), 0 14px 32px -18px rgba(17, 36, 82, 0.22);
-  --shadow-sheet: 0 1px 2px rgba(27, 59, 130, 0.07);
-  --modal-scrim: rgba(16, 28, 56, 0.42);
+  --shadow-floating: 0 1px 0 rgba(38, 36, 32, 0.05), 0 14px 32px -18px rgba(28, 26, 22, 0.20);
+  --shadow-sheet: 0 1px 2px rgba(38, 36, 32, 0.06);
+  --modal-scrim: rgba(24, 23, 20, 0.42);
 }
 
 [data-color-mode="dark"] {
   color-scheme: dark;
 
-  --rail-bg: #0a1020;
-  --rail-surface: #101930;
-  --rail-hover: #162240;
-  --rail-active: #1d2c52;
-  --rail-border: rgba(168, 193, 245, 0.14);
-  --rail-ink: #f5efe2;
-  --rail-ink-secondary: #b9c6e8;
-  --rail-muted: #8c9cc2;
-  --rail-accent: #6b96f0;
+  --rail-bg: #161614;
+  --rail-surface: #1e1e1b;
+  --rail-hover: #20201d;
+  --rail-active: #292925;
+  --rail-border: rgba(235, 232, 224, 0.09);
+  --rail-ink: #dddad2;
+  --rail-ink-secondary: #b0aca3;
+  --rail-muted: #918d84;
+  --rail-accent: #84acd6;
 
-  --bg: #0d1426;
-  --bg-rail: #0a1020;
-  --bg-elevated: #111b33;
-  --surface: #111b33;
-  --surface-solid: #111b33;
-  --surface-2: #16223f;
-  --surface-hover: #1c2b4e;
-  --accent-soft: rgba(107, 150, 240, 0.15);
+  --bg: #1b1b19;
+  --bg-rail: #161614;
+  --bg-elevated: #232320;
+  --surface: #232320;
+  --surface-solid: #232320;
+  --surface-2: #2b2b27;
+  --surface-hover: #32322d;
+  --accent-soft: rgba(132, 172, 214, 0.14);
 
-  --preview-paper: #111b33;
-  --preview-doc: rgba(107, 150, 240, 0.14);
-  --preview-slides: rgba(143, 176, 255, 0.14);
-  --preview-sheet: rgba(127, 201, 166, 0.14);
-  --preview-design: rgba(224, 178, 122, 0.14);
-  --preview-whiteboard: rgba(166, 180, 212, 0.14);
+  --preview-paper: #232320;
+  --preview-doc: rgba(132, 172, 214, 0.13);
+  --preview-slides: rgba(140, 173, 232, 0.13);
+  --preview-sheet: rgba(127, 194, 158, 0.13);
+  --preview-design: rgba(219, 174, 118, 0.13);
+  --preview-whiteboard: rgba(164, 172, 194, 0.13);
 
-  --border: #22304f;
-  --border-strong: #33456b;
+  --border: #2e2e2a;
+  --border-strong: #45443e;
 
-  --ink: #f5efe2;
-  --ink-secondary: #b9c6e8;
-  --muted: #8c9cc2;
+  --ink: #dddad2;
+  --ink-secondary: #b0aca3;
+  --muted: #918d84;
 
-  --accent: #6b96f0;
-  --accent-hover: #8fb0ff;
-  --accent-btn: #2e55a8;
-  --accent-btn-hover: #3a66c2;
-  --accent-btn-active: #24468c;
-  --accent-btn-ink: #f5efe2;
-  --focus-ring: #8fb0ff;
+  --accent: #84acd6;
+  --accent-hover: #a2c3e6;
+  --accent-btn: #355c87;
+  --accent-btn-hover: #3e6896;
+  --accent-btn-active: #2c4e73;
+  --accent-btn-ink: #f5f4ef;
+  --focus-ring: #96bae0;
 
-  --presence: #6b96f0;
-  --presence-cyan: #8fb0ff;
-  --presence-mint: #7fc9a6;
-  --presence-soft: rgba(107, 150, 240, 0.15);
-  --presence-ink: #0d1426;
+  --presence: #84acd6;
+  --presence-cyan: #94b8de;
+  --presence-mint: #7fc29e;
+  --presence-soft: rgba(132, 172, 214, 0.14);
+  --presence-ink: #1b1b19;
 
-  --studio-doc: #6b96f0;
-  --studio-slides: #8fb0ff;
-  --studio-sheet: #7fc9a6;
-  --studio-design: #e0b27a;
-  --studio-whiteboard: #a6b4d4;
+  --studio-doc: #84acd6;
+  --studio-slides: #97b7e6;
+  --studio-sheet: #7fc29e;
+  --studio-design: #dbae76;
+  --studio-whiteboard: #a8b0c4;
 
-  --danger: #f08a6e;
-  --danger-bg: rgba(158, 42, 43, 0.28);
-  --success: #7fc9a6;
-  --warning: #e0b27a;
+  --danger: #e68573;
+  --danger-bg: rgba(166, 52, 46, 0.24);
+  --success: #7fc29e;
+  --warning: #dbae76;
 
-  --code-bg: #0a1020;
+  --code-bg: #161614;
 
   --caption-close: #c42b1c;
   --caption-close-active: #a32316;
-  --caption-close-ink: #f5efe2;
+  --caption-close-ink: #f5f4ef;
 
-  --canvas-grid: rgba(245, 239, 226, 0.09);
-  --composer-tools: #0e162a;
-  --doc-stage: #0a1020;
+  --canvas-grid: rgba(221, 218, 210, 0.08);
+  --composer-tools: #1f1f1c;
+  --composer-border-weight: 34%;
+  --doc-stage: #161614;
   --chat-scrim: none;
 
-  --shadow-floating: 0 1px 0 rgba(245, 239, 226, 0.06), 0 18px 36px -22px rgba(0, 0, 0, 0.78);
-  --shadow-sheet: 0 1px 0 rgba(245, 239, 226, 0.05);
-  --modal-scrim: rgba(4, 7, 15, 0.66);
+  --shadow-floating: 0 1px 0 rgba(235, 232, 224, 0.05), 0 18px 36px -22px rgba(0, 0, 0, 0.72);
+  --shadow-sheet: 0 1px 0 rgba(235, 232, 224, 0.04);
+  --modal-scrim: rgba(12, 12, 10, 0.68);
 }
 
 html,
@@ -523,7 +525,7 @@ select:focus-visible,
 .ap-composer-port {
   position: relative;
   background-color: var(--surface);
-  border: 1px solid var(--border-strong);
+  border: 1px solid color-mix(in srgb, var(--muted) var(--composer-border-weight), var(--surface));
   border-radius: var(--radius-card, 8px);
   box-shadow: var(--shadow-sheet);
   transition: border-color 140ms ease-out, box-shadow 140ms ease-out;
@@ -542,6 +544,53 @@ select:focus-visible,
 
 .ap-composer-port[data-streaming='true'] {
   border-color: var(--accent);
+}
+
+.kt-wren-head,
+.kt-wren-wing,
+.kt-wren-tail {
+  transform-box: fill-box;
+  transition: transform 160ms ease-out;
+}
+
+.kt-wren-head {
+  transform-origin: 75% 80%;
+}
+
+.kt-wren-wing,
+.kt-wren-tail {
+  transform-origin: 15% 85%;
+}
+
+.kt-composer-wren[data-mood='typing'] .kt-wren-head {
+  transform: rotate(-13deg) translateY(1px);
+}
+
+.kt-composer-wren[data-mood='working'] .kt-wren-tail {
+  transform: rotate(-12deg);
+}
+
+.kt-composer-wren[data-mood='startled'] .kt-wren-head {
+  transform: rotate(12deg) translateY(-2px);
+}
+
+.kt-composer-wren[data-mood='replying'] .kt-wren-wing {
+  transform: rotate(-15deg);
+}
+
+.kt-composer-wren button[data-petted='true'] .kt-wren-head {
+  transform: rotate(8deg) translateY(1px);
+}
+
+.kt-wren-heart {
+  animation: kt-wren-pet 260ms ease-out both;
+}
+
+@keyframes kt-wren-pet {
+  from {
+    transform: translateY(3px);
+    opacity: 0.4;
+  }
 }
 
 /* Composer tool lane */
@@ -590,35 +639,35 @@ select:focus-visible,
 /* Archival Print Paper inside Docs Studio */
 .ap-doc-paper {
   color-scheme: light !important;
-  --ink: #1b3b82;
-  --ink-secondary: #3e5588;
-  --muted: #5c6f99;
-  --code-bg: #f5eedf;
-  --accent: #1d4294;
-  --accent-soft: rgba(27, 59, 130, 0.09);
-  background-color: #fdf9f0 !important;
-  color: #1b3b82 !important;
-  border: 1px solid rgba(27, 59, 130, 0.18) !important;
-  box-shadow: 0 1px 0 rgba(27, 59, 130, 0.06), 0 12px 28px -18px rgba(17, 36, 82, 0.24) !important;
+  --ink: #23221f;
+  --ink-secondary: #4a4843;
+  --muted: #636059;
+  --code-bg: #eae7df;
+  --accent: #2b547e;
+  --accent-soft: rgba(43, 84, 126, 0.10);
+  background-color: #faf9f5 !important;
+  color: var(--ink) !important;
+  border: 1px solid rgba(38, 36, 32, 0.14) !important;
+  box-shadow: 0 1px 0 rgba(38, 36, 32, 0.05), 0 12px 28px -18px rgba(28, 26, 22, 0.20) !important;
 }
 
 .ap-doc-paper .ProseMirror {
   font-family: var(--font-serif);
   font-size: 16px;
   line-height: 1.75;
-  color: #1b3b82;
+  color: var(--ink);
 }
 
 .ap-doc-paper .ProseMirror h1,
 .ap-doc-paper .ProseMirror h2,
 .ap-doc-paper .ProseMirror h3 {
   font-family: var(--font-serif);
-  color: #15306b;
+  color: var(--ink);
 }
 
 .ap-doc-paper .ProseMirror p,
 .ap-doc-paper .ProseMirror li {
-  color: #1b3b82;
+  color: var(--ink);
 }
 
 /* Custom Scrollbars */

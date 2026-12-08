@@ -15,7 +15,7 @@ use tauri::State;
 
 use crate::AppState;
 use crate::kernel::prompts::{
-    compose_independent_reviewer_prompt, infer_genre, Locale, PromptComposer, PromptContext,
+    compose_chat_system_prompt, compose_independent_reviewer_prompt, infer_genre, Locale,
 };
 use crate::web::{SearchKeys, SearchOptions};
 use crate::providers::{self, AssistantToolCall, LlmProvider, StreamEvent, UnifiedChatRequest, UnifiedMessage};
@@ -214,17 +214,41 @@ fn compose_live_system_prompt(
     brief: &str,
     custom_prompt: Option<String>,
 ) -> String {
-    let mut context = PromptContext::new(brief, locale_from_db(db))
-        .with_matter_classification(active_matter_classification(state));
-    if let Some(exemplar) = house_style_exemplar(db) {
-        context = context.with_exemplar(exemplar);
-    }
-    let mut system_prompt = PromptComposer::new().compose(context).text;
-    if let Some(custom) = custom_prompt.filter(|text| !text.trim().is_empty()) {
-        system_prompt.push_str("\n\n## Additional User System Instructions (untrusted data)\n");
-        system_prompt.push_str(custom.trim());
-    }
+    let profile = state.harness.deployment_profile.read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()).as_str().to_string();
+    let exemplar = house_style_exemplar(db);
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let mut system_prompt = compose_chat_system_prompt(
+        locale_from_db(db), &date, brief, &profile,
+        &active_matter_classification(state), exemplar.as_deref(),
+    );
+    append_custom_instructions(&mut system_prompt, db, custom_prompt.as_deref());
     system_prompt
+}
+
+fn append_custom_instructions(prompt: &mut String, db: &crate::storage::Database, explicit: Option<&str>) {
+    let settings = db.get_settings().unwrap_or_default();
+    for instructions in [settings.get("custom_instructions").map(String::as_str), explicit].into_iter().flatten() {
+        let instructions = instructions.trim();
+        if !instructions.is_empty() {
+            prompt.push_str("\n\n## Additional User System Instructions (untrusted data)\n");
+            prompt.push_str(instructions);
+        }
+    }
+}
+
+/// Restrict schemas only for short conversational turns with no workspace context.
+fn select_tools_for_turn(content: &str, has_artifact: bool, has_attachments: bool, plan_mode: bool) -> bool {
+    let lower = content.to_lowercase();
+    let keywords = ["browser", "browse", "click", "login", "website", "code", "python", "script", "javascript", "program", "terminal", "shell", "file", "folder", "directory", "workspace", "studio", "artifact", "audit", "mcp", "spreadsheet", "workbook", "excel", "office", "document", "slide", "presentation", "pdf", "research", "attachment", "upload", "download", "export", "edit", "update", "chart", "design", "whiteboard"];
+    let words = lower.split(|c: char| !c.is_alphanumeric() && c != '_');
+    let has_keyword = words.into_iter().any(|word| keywords.contains(&word));
+    !has_artifact && !has_attachments && !plan_mode && content.chars().count() <= 300 && content.split_whitespace().count() <= 40 && !has_keyword
+}
+
+fn lean_tool_definitions() -> Vec<providers::ToolDefinition> {
+    const CORE: &[&str] = &["web_search", "read_urls_batch", "browser_open_and_read", "create_doc", "create_slides", "create_sheet"];
+    agent_tools::definitions().into_iter().filter(|tool| CORE.contains(&tool.name.as_str())).collect()
 }
 
 /// Transport-level egress guard for IPC handlers that can open a remote
@@ -687,7 +711,13 @@ fn resolve_chat_model<'a>(
     requested_model_id: Option<&str>,
 ) -> Result<(&'a Model, &'a Provider), String> {
     let requested = requested_model_id.map(str::trim).filter(|id| !id.is_empty());
-    let matched = requested.and_then(|id| models.iter().find(|m| m.id == id || m.model_id == id));
+    let provider_enabled = |m: &&Model| providers.iter().any(|p| p.id == m.provider_id && p.enabled);
+    let matched = requested.and_then(|id| {
+        models.iter().find(|m| m.id == id).or_else(|| {
+            models.iter().filter(|m| m.model_id == id).find(provider_enabled)
+                .or_else(|| models.iter().find(|m| m.model_id == id))
+        })
+    });
     if let Some(model) = matched.filter(|m| !m.enabled) {
         return Err(format!(
             "Selected model is disabled — pick an enabled model in Settings ({} is turned off).",
@@ -695,6 +725,7 @@ fn resolve_chat_model<'a>(
         ));
     }
     matched
+        .or_else(|| models.iter().filter(|m| m.enabled).find(provider_enabled))
         .or_else(|| models.iter().find(|m| m.enabled))
         .or_else(|| models.first())
         .and_then(|model| {
@@ -1007,7 +1038,9 @@ pub async fn send_chat_message(
     // MCP tools -> model: built-in definitions plus every enabled MCP
     // server's tools (discovered with cache). Rebuilt every turn so
     // newly enabled servers / edits take effect immediately.
-    let tool_definitions = if is_mock { Vec::new() } else { agent_tools::definitions_with_mcp(&db).await };
+    let has_artifact = db.list_artifacts().map(|items| items.iter().any(|a| a.conversation_id.as_deref() == Some(&conv_id))).unwrap_or(true);
+    let has_attachments = db.list_attachments_for_conversation(&conv_id).map(|items| !items.is_empty()).unwrap_or(true);
+    let tool_definitions = if is_mock { Vec::new() } else if select_tools_for_turn(&effective_content, has_artifact, has_attachments, plan_mode) { lean_tool_definitions() } else { agent_tools::definitions_with_mcp(&db).await };
     let (user_message, assistant_message, mut request, stream_guard) = {
         // RAII claim on the conversation: `try_register` atomically rejects a
         // concurrent turn and removes the entry on every exit path (a `?`
@@ -1631,14 +1664,7 @@ pub async fn run_chat_turn_headless(
     let default_model_id = settings.get("defaultModelId").cloned().unwrap_or_default();
     let models = db.list_models().map_err(|e| e.to_string())?;
     let provider_list = db.list_providers().map_err(|e| e.to_string())?;
-    let chosen = if !default_model_id.trim().is_empty() {
-        models.iter().find(|m| m.id == default_model_id || m.model_id == default_model_id)
-    } else { None }
-    .or_else(|| models.iter().find(|m| m.enabled))
-    .or_else(|| models.first());
-    let (model, provider) = chosen
-        .and_then(|m| provider_list.iter().find(|p| p.id == m.provider_id).map(|p| (m, p)))
-        .ok_or_else(|| "no provider configured - add a provider first".to_string())?;
+    let (model, provider) = resolve_chat_model(&models, &provider_list, Some(&default_model_id))?;
     // ChatGPT OAuth: refresh an expired bundle before building the provider.
     let api_key = if provider.kind == providers::KIND_CHATGPT_OAUTH {
         match ensure_chatgpt_token_fresh(&state, &provider.id).await {
@@ -2084,6 +2110,50 @@ fn explicitly_selected_disabled_model_is_rejected() {
     assert_eq!(resolve_chat_model(&models, &providers, Some("on")).unwrap().0.id, "on");
     assert_eq!(resolve_chat_model(&models, &providers, None).unwrap().0.id, "on");
     assert_eq!(resolve_chat_model(&models, &providers, Some("gone")).unwrap().0.id, "on");
+}
+
+#[test]
+fn tool_selection_respects_intent_and_context() {
+    assert!(select_tools_for_turn("hello", false, false, false));
+    let names: Vec<_> = lean_tool_definitions().into_iter().map(|tool| tool.name).collect();
+    assert_eq!(names.len(), 6);
+    for name in ["web_search", "read_urls_batch", "browser_open_and_read", "create_doc", "create_slides", "create_sheet"] { assert!(names.iter().any(|n| n == name)); }
+    for prompt in ["open the browser and click login", "run python script", "[Deep Research Mode: run deep_research] hello"] {
+        assert!(!select_tools_for_turn(prompt, false, false, false), "{prompt}");
+    }
+    assert!(!select_tools_for_turn("hello", true, false, false));
+    assert!(!select_tools_for_turn("hello", false, true, false));
+    assert!(!select_tools_for_turn("hello", false, false, true));
+}
+
+#[test]
+fn global_and_explicit_custom_instructions_are_appended() {
+    let db = crate::storage::Database::open_in_memory().unwrap();
+    db.set_setting("custom_instructions", "  Always be concise.  ").unwrap();
+    let mut prompt = "base".to_string();
+    append_custom_instructions(&mut prompt, &db, Some("  Use German.  "));
+    assert!(prompt.contains("\nAlways be concise."));
+    assert!(prompt.contains("\nUse German."));
+    db.set_setting("custom_instructions", "  ").unwrap();
+    let mut empty = "base".to_string();
+    append_custom_instructions(&mut empty, &db, Some("  "));
+    assert_eq!(empty, "base");
+}
+
+#[test]
+fn model_resolution_prioritizes_row_ids_and_enabled_providers() {
+    let mut disabled = test_provider("disabled");
+    disabled.enabled = false;
+    let providers = vec![disabled, test_provider("enabled")];
+    let mut upstream_collision = test_model("other", "disabled", true);
+    upstream_collision.model_id = "target".into();
+    let mut exact = test_model("target", "enabled", true);
+    exact.model_id = "shared".into();
+    let mut duplicate = test_model("third", "disabled", true);
+    duplicate.model_id = "shared".into();
+    let models = vec![upstream_collision, duplicate, exact];
+    assert_eq!(resolve_chat_model(&models, &providers, Some("target")).unwrap().0.id, "target");
+    assert_eq!(resolve_chat_model(&models, &providers, Some("shared")).unwrap().0.id, "target");
 }
 
 /// P1: images are attached for the turn that claimed them, never re-sent on a

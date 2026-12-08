@@ -11,6 +11,7 @@ import {
   Server,
   Terminal,
   ShieldCheck,
+  Sparkles,
   Eye,
   EyeOff,
   ChevronDown,
@@ -39,6 +40,11 @@ import { useDialogFocus } from "../../lib/useDialogFocus";
 
 interface ProviderTemplate {
   kind: string;
+  /**
+   * Stable card id when two cards share one provider kind (OpenAI and Gemini
+   * are both OpenAI-compatible endpoints). Defaults to `kind`.
+   */
+  cardId?: string;
   name: string;
   tagline: string;
   /** One honest line about what this option costs or needs. */
@@ -84,9 +90,31 @@ const EASY_PROVIDERS: ProviderTemplate[] = [
     icon: <Globe className="h-4 w-4" strokeWidth={1.75} />,
   },
   {
+    kind: "custom_openai",
+    cardId: "openai_api",
+    name: "OpenAI API",
+    tagline: "GPT models straight from OpenAI.",
+    cost: "Requires an OpenAI API key (pay-as-you-go)",
+    defaultUrl: "https://api.openai.com/v1",
+    needsKey: true,
+    icon: <Sparkles className="h-4 w-4" strokeWidth={1.75} />,
+  },
+  {
+    // Google's OpenAI-compatible layer, so a plain Gemini key works with the
+    // same adapter and the same model-list call as every other key provider.
+    kind: "custom_openai",
+    cardId: "gemini_api",
+    name: "Google Gemini",
+    tagline: "Gemini models on Google's OpenAI-compatible endpoint.",
+    cost: "Requires a Google AI Studio key (free tier & paid)",
+    defaultUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    needsKey: true,
+    icon: <Globe className="h-4 w-4" strokeWidth={1.75} />,
+  },
+  {
     kind: "local_ai",
     name: "Local AI (Private & Offline)",
-    tagline: "Runs right on your PC — no account, no subscription.",
+    tagline: "Qwen 4 on your own RTX GPU — no account, no subscription.",
     // Replaced at render time with hardware-aware wording (see `localAiCostLine`).
     cost: "Runs right on your PC — no account, no subscription.",
     needsKey: false,
@@ -169,15 +197,28 @@ const MORE_PROVIDERS: ProviderTemplate[] = [
 /** Token a starter leaves selected so the newcomer can type over it. */
 const TOPIC_TOKEN = "[topic]";
 
+/** Card identity: the provider kind, or a distinct id when a kind is reused. */
+function templateId(tpl: Pick<ProviderTemplate, "kind" | "cardId">): string {
+  return tpl.cardId ?? tpl.kind;
+}
+
 /** One honest line about what Local AI needs on this PC. */
+const LOCAL_AI_DOWNLOAD_GB = 23.5;
+
+/** One decimal only when the size needs it: 23.5 GB stays 23.5, 30 GB stays 30. */
+function formatDownloadGb(gb: number): string {
+  const size = Number.isFinite(gb) && gb > 0 ? gb : LOCAL_AI_DOWNLOAD_GB;
+  return Number.isInteger(size) ? String(size) : size.toFixed(1);
+}
+
 function localAiCostLine(status: LocalAiStatus | null): string {
   if (!status) return "Checks your PC in a moment";
   if (status.hardware.eligible) {
     return status.installed
       ? "Ready on this PC — instant one-click setup"
-      : `Free & offline — one-click download (~${Math.round(status.total_size_gb || 11)} GB)`;
+      : `Free & offline — one-click download (~${formatDownloadGb(LOCAL_AI_DOWNLOAD_GB)} GB)`;
   }
-  return "Needs an NVIDIA graphics card with 10+ GB memory";
+  return "Needs an NVIDIA RTX graphics card with 8+ GB memory";
 }
 
 function formatGb(bytes: number): string {
@@ -430,7 +471,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
     try {
       await syncProviderModels(providerId);
     } catch (e) {
-      if (selected) pendingProvidersRef.current[selected.kind] = providerId;
+      if (selected) pendingProvidersRef.current[templateId(selected)] = providerId;
       setErr(
         `Connected, but the model list didn't load (${e instanceof Error ? e.message : String(e)}). Tap the button again — Kotoba will reuse this provider instead of adding another.`,
       );
@@ -445,14 +486,14 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
       .getState()
       .models.filter((m) => m.provider_id === providerId && m.enabled);
     if (enabled.length === 0) {
-      if (selected) pendingProvidersRef.current[selected.kind] = providerId;
+      if (selected) pendingProvidersRef.current[templateId(selected)] = providerId;
       setWarn(
         "Connected, but no models are enabled yet — check your key or plan and try again.",
       );
       return false;
     }
     setSelectedModel(enabled[0].id);
-    if (selected) delete pendingProvidersRef.current[selected.kind];
+    if (selected) delete pendingProvidersRef.current[templateId(selected)];
     setStep("done");
     return true;
   };
@@ -460,7 +501,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
   /** Reuse an existing provider row when retrying, otherwise create/login one. */
   const ensureProvider = async (): Promise<string> => {
     if (!selected) throw new Error("Pick a provider first.");
-    const pendingId = pendingProvidersRef.current[selected.kind];
+    const pendingId = pendingProvidersRef.current[templateId(selected)];
     if (pendingId) {
       // The row already exists — refresh the key or address if it was edited,
       // then retry the catalog sync against the same provider id.
@@ -493,7 +534,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
       });
       providerId = provider.id;
     }
-    pendingProvidersRef.current[selected.kind] = providerId;
+    pendingProvidersRef.current[templateId(selected)] = providerId;
     return providerId;
   };
 
@@ -503,12 +544,12 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
     setErr(null);
     setWarn(null);
     try {
-      if (!pendingProvidersRef.current[selected.kind]) {
+      if (!pendingProvidersRef.current[templateId(selected)]) {
         const provider = await startMistralVibeLogin(selected.name);
         await refreshProviders();
-        pendingProvidersRef.current[selected.kind] = provider.id;
+        pendingProvidersRef.current[templateId(selected)] = provider.id;
       }
-      await finishConnect(pendingProvidersRef.current[selected.kind]);
+      await finishConnect(pendingProvidersRef.current[templateId(selected)]);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -684,7 +725,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
     0,
     Math.min(100, Math.round(localAiProgress?.percent ?? 0)),
   );
-  const localAiTotalGb = localAiStatus?.total_size_gb || 11;
+  const localAiTotalGb = localAiStatus?.total_size_gb || LOCAL_AI_DOWNLOAD_GB;
   const localAiDownloadedGb = formatGb(
     localAiProgress && localAiProgress.total_bytes > 0
       ? localAiProgress.downloaded_bytes
@@ -704,17 +745,17 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
       const recommended = Boolean(tpl.recommended);
       const cardSubtitle = isBuiltInLocal
         ? localAiReady
-          ? "Ready on this PC · runs privately, no account"
+          ? "Qwen 4 · ready on this PC, no account"
           : tpl.tagline
         : ollamaReady
           ? `Running on this PC · ${localProbe.ollama_models} models`
           : tpl.tagline;
       return (
         <button
-          key={tpl.kind}
+          key={templateId(tpl)}
           type="button"
           onClick={() => chooseTemplate(tpl)}
-          data-testid={`provider-card-${tpl.kind}`}
+          data-testid={`provider-card-${templateId(tpl)}`}
           data-recommended={recommended ? "true" : undefined}
           className="group flex min-h-[104px] flex-col justify-between gap-[10px] rounded-[10px] p-[13px] text-left transition-colors hover:border-[var(--presence-cyan)] active:scale-[0.99]"
           style={{
@@ -768,7 +809,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
               {cardSubtitle}
             </div>
             <div
-              data-testid={`provider-cost-${tpl.kind}`}
+              data-testid={`provider-cost-${templateId(tpl)}`}
               className="mt-[4px] text-[10.5px] leading-[14px]"
               style={{ color: "var(--ink-secondary)" }}
             >
@@ -781,10 +822,10 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
     const isMuse = tpl.kind === "muse_code";
     return (
       <button
-        key={tpl.kind}
+        key={templateId(tpl)}
         type="button"
         onClick={() => chooseTemplate(tpl)}
-        data-testid={`provider-card-${tpl.kind}`}
+        data-testid={`provider-card-${templateId(tpl)}`}
         title={tpl.tagline}
         className="kt-transition flex min-h-[46px] w-full items-center justify-between gap-[8px] rounded-[6px] px-[8px] py-[5px] text-left hover:bg-[var(--surface-hover)] active:bg-[var(--surface-2)]"
       >
@@ -820,7 +861,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
               )}
             </div>
             <div
-              data-testid={`provider-cost-${tpl.kind}`}
+              data-testid={`provider-cost-${templateId(tpl)}`}
               className="truncate text-[10.5px] leading-[14px]"
               style={{ color: "var(--ink-secondary)" }}
             >
@@ -1006,8 +1047,8 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                       style={{ color: "var(--muted)" }}
                     >
                       {localAiReady
-                        ? "Ready on this PC · free, private, no account"
-                        : "Free & offline — no account needed"}
+                        ? "Qwen 4 · ready on this PC — free & private"
+                        : "Qwen 4 · free & offline — no account needed"}
                     </span>
                   </span>
                   {localAiReady && (
@@ -1047,7 +1088,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                       }}
                     >
                       <p className="text-[12.5px] leading-[18px]" style={{ color: "var(--ink-secondary)" }}>
-                        Local AI needs an NVIDIA graphics card with 10 GB of memory. This PC can't run it, so it stays off here.
+                        Local AI needs an NVIDIA RTX graphics card with 8+ GB of memory. This PC can't run it, so it stays off here.
                       </p>
                       <p className="mt-[6px] text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
                         {localAiStatus.hardware.gpu_name
@@ -1119,7 +1160,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                         className="font-mono-code tabular-nums text-[10.5px] leading-[15px]"
                         style={{ color: "var(--muted)" }}
                       >
-                        {localAiDownloadedGb} of {Math.round(localAiTotalGb)} GB
+                        {localAiDownloadedGb} of {formatDownloadGb(localAiTotalGb)} GB
                         {localAiSpeed > 0 ? ` · ${Math.round(localAiSpeed)} MB/s` : ""}
                       </span>
                       <button
@@ -1139,7 +1180,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                   <div className="flex flex-col gap-[12px]">
                     <ul className="flex flex-col gap-[8px]">
                       {[
-                        "Runs privately on your PC — nothing leaves this computer.",
+                        "Qwen 4 runs privately on your PC — nothing leaves this computer.",
                         "Free & offline, forever. No account, no key, no subscription.",
                         "Starts automatically when you chat and sleeps when idle.",
                       ].map((line) => (
@@ -1158,7 +1199,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                     </ul>
                     {!localAiReady && (
                       <p className="text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
-                        One-time download of about {Math.round(localAiTotalGb)} GB. Kotoba stays usable while it downloads.
+                        One-time download of about {formatDownloadGb(localAiTotalGb)} GB. Kotoba stays usable while it downloads.
                       </p>
                     )}
                     <button
@@ -1435,7 +1476,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                     <span>
                       {selected.isOAuth
                         ? "Sign in with ChatGPT"
-                        : pendingProvidersRef.current[selected.kind]
+                        : pendingProvidersRef.current[templateId(selected)]
                           ? "Try again"
                           : "Connect & continue"}
                     </span>

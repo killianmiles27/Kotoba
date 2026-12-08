@@ -211,7 +211,7 @@ export const SplitPane: React.FC<SplitPaneProps> = ({
             onSelect={() => setNarrowView("chat")}
           />
           <NarrowSwitchButton
-            label="Right Pane"
+            label="Studio"
             testId="split-pane-compact-pane-btn"
             selected={narrowView === "pane"}
             onSelect={() => setNarrowView("pane")}

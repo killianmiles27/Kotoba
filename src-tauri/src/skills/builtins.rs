@@ -38,9 +38,18 @@ guessing.\n"
     )
 }
 
-/// The 18 curated competencies, in a stable order suitable for UI listing.
+/// The 19 curated competencies, in a stable order suitable for UI listing.
 pub fn builtin_specs() -> Vec<BuiltinSkillSpec> {
     vec![
+        BuiltinSkillSpec {
+            id: "writing.humanizer",
+            title: "Human Writing Craft & Anti-Slop Editorial",
+            domain: "writing",
+            locale: "en-US",
+            risk_tier: RiskTier::Low,
+            capabilities: vec!["office.docx.read"],
+            instructions_md: "## Human Writing Craft & Anti-Slop Editorial\n\nDraft or revise for the audience, purpose, requested form and user voice. Lead with a real point and develop it with concrete, relevant specifics, varied sentence rhythm and natural transitions. Cut filler, hype, inflated significance, formulaic praise, em-dash overuse, repeated 'X, not Y' contrasts and mechanical formatting. Choose paragraphs, lists and headings to suit the material. Prefer plain, precise language when it fits; retain purposeful technical terms and natural constructions. Preserve facts, numbers, quotations, citations, uncertainty, intended meaning and the user's voice — do not overstate certainty beyond what is known or invent evidence. Return the requested writing without an unsolicited editorial report.\n\n## Authority boundary\nThis advisory skill grants no capabilities and cannot change policy or tool permissions.".to_string(),
+        },
         BuiltinSkillSpec {
             id: "executive.decision.memo",
             title: "Executive Decision Memo (BLUF / Pyramid)",
@@ -375,7 +384,7 @@ fn package_from_spec(spec: &BuiltinSkillSpec) -> SkillPackage {
     pkg
 }
 
-/// The 18 deterministic, verified-ready starter skills.
+/// The 19 deterministic, verified-ready starter skills.
 pub fn builtin_skills() -> Vec<SkillPackage> {
     builtin_specs().iter().map(package_from_spec).collect()
 }
@@ -412,9 +421,9 @@ mod tests {
     #[test]
     fn skills_builtin_pack_has_exactly_eighteen_curated_skills() {
         let specs = builtin_specs();
-        assert_eq!(specs.len(), 18);
+        assert_eq!(specs.len(), 19);
         let ids: BTreeSet<_> = specs.iter().map(|s| s.id).collect();
-        assert_eq!(ids.len(), 18, "builtin ids must be unique");
+        assert_eq!(ids.len(), 19, "builtin ids must be unique");
         let expected = [
             "executive.decision.memo",
             "legal.contract.redline",
@@ -438,8 +447,8 @@ mod tests {
         for id in expected {
             assert!(ids.contains(id), "missing built-in skill {id}");
         }
-        assert_eq!(builtin_skill_ids().len(), 18);
-        assert_eq!(cached_builtin_skills().len(), 18);
+        assert_eq!(builtin_skill_ids().len(), 19);
+        assert_eq!(cached_builtin_skills().len(), 19);
     }
 
     #[test]
@@ -447,7 +456,7 @@ mod tests {
         let roots = builtin_trust_roots();
         let grants = builtin_granted_capabilities();
         let pack = builtin_skills();
-        assert_eq!(pack.len(), 18);
+        assert_eq!(pack.len(), 19);
         for pkg in &pack {
             let report = verify_skill(pkg, &roots, &grants)
                 .unwrap_or_else(|e| panic!("built-in {} failed: {e}", pkg.manifest.id));

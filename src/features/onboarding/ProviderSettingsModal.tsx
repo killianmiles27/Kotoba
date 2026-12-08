@@ -191,6 +191,15 @@ function formatLocalGb(bytes: number): string {
   return (bytes / 1024 ** 3).toFixed(1);
 }
 
+/** Qwen 4 Compact + PLE-Q4 on Strata v0.2.29 is ~23.5 GB on disk. */
+const LOCAL_AI_DOWNLOAD_GB = 23.5;
+
+/** One decimal only when the size needs it: 23.5 GB stays 23.5, 30 GB stays 30. */
+function formatTotalGb(gb: number): string {
+  const size = Number.isFinite(gb) && gb > 0 ? gb : LOCAL_AI_DOWNLOAD_GB;
+  return Number.isInteger(size) ? String(size) : size.toFixed(1);
+}
+
 /**
  * One quiet card in the AI Models tab: download the built-in model, see its
  * live state, put it to sleep, or make it the default. No URLs, no keys.
@@ -374,7 +383,7 @@ const LocalAiCard: React.FC = () => {
     Boolean(status?.downloading) ||
     (working && !installed);
   const percent = Math.max(0, Math.min(100, Math.round(progress?.percent ?? 0)));
-  const totalGb = status?.total_size_gb || 11;
+  const totalGb = status?.total_size_gb || LOCAL_AI_DOWNLOAD_GB;
   const downloadedGb = formatLocalGb(
     progress && progress.total_bytes > 0
       ? progress.downloaded_bytes
@@ -408,7 +417,7 @@ const LocalAiCard: React.FC = () => {
             Built-in Local AI
           </div>
           <div className="mt-[2px] text-[11px] leading-[15px]" style={{ color: "var(--muted)" }}>
-            This PC doesn't have an NVIDIA graphics card with 10+ GB of memory, so Local AI stays off. Everything else works normally.
+            This PC doesn't have an NVIDIA RTX graphics card with 8+ GB of memory, so Local AI stays off. Everything else works normally.
           </div>
         </div>
       </div>
@@ -468,8 +477,8 @@ const LocalAiCard: React.FC = () => {
           </div>
           <div className="mt-[3px] text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
             {installed
-              ? "Starts automatically when you chat and turns off after 5 minutes idle to save memory."
-              : "Free, private AI right on your PC. One download, then no account or key — ever."}
+              ? "Qwen 4 starts automatically when you chat and turns off after 5 minutes idle to save memory."
+              : `Free, private Qwen 4 on your own RTX GPU — one download (~${formatTotalGb(LOCAL_AI_DOWNLOAD_GB)} GB), then no account or key ever.`}
           </div>
 
           <div className="mt-[9px] flex flex-wrap items-center gap-[6px]">
@@ -521,7 +530,7 @@ const LocalAiCard: React.FC = () => {
                       style={{ color: "var(--danger)", borderColor: "var(--danger)" }}
                     >
                       <Trash2 className="h-[12px] w-[12px]" strokeWidth={1.85} aria-hidden="true" />
-                      <span>{working ? "Removing…" : `Confirm remove (~${Math.round(totalGb)} GB)`}</span>
+                      <span>{working ? "Removing…" : `Confirm remove (~${formatTotalGb(totalGb)} GB)`}</span>
                     </button>
                     <button
                       type="button"
@@ -591,7 +600,7 @@ const LocalAiCard: React.FC = () => {
               </div>
               <div className="flex items-center justify-between gap-[10px]">
                 <span className="font-mono-code tabular-nums text-[10px] leading-[14px]" style={{ color: "var(--muted)" }}>
-                  {downloadedGb} of {Math.round(totalGb)} GB{speed > 0 ? ` · ${Math.round(speed)} MB/s` : ""}
+                  {downloadedGb} of {formatTotalGb(totalGb)} GB{speed > 0 ? ` · ${Math.round(speed)} MB/s` : ""}
                 </span>
                 <button
                   type="button"
@@ -1267,6 +1276,8 @@ const GeneralPanel: React.FC = () => {
   const setColorMode = useKotobaStore((s) => s.setColorMode);
   const showTps = useKotobaStore((s) => s.showTps);
   const setShowTps = useKotobaStore((s) => s.setShowTps);
+  const showComposerWren = useKotobaStore((s) => s.showComposerWren);
+  const setShowComposerWren = useKotobaStore((s) => s.setShowComposerWren);
   const updateInfo = useKotobaStore((s) => s.updateInfo);
   const checkingUpdate = useKotobaStore((s) => s.checkingUpdate);
   const installingUpdate = useKotobaStore((s) => s.installingUpdate);
@@ -1274,6 +1285,21 @@ const GeneralPanel: React.FC = () => {
   const checkForUpdates = useKotobaStore((s) => s.checkForUpdates);
   const installAvailableUpdate = useKotobaStore((s) => s.installAvailableUpdate);
   const activeTheme = useActiveTheme();
+  const [customInstructions, setCustomInstructions] = useState("");
+  const [instructionsLoading, setInstructionsLoading] = useState(true);
+  const [instructionsError, setInstructionsError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    void getSettings().then((settings) => {
+      if (mounted) setCustomInstructions(settings["custom_instructions"] ?? "");
+    }).catch((error: unknown) => {
+      if (mounted) setInstructionsError(errMsg(error));
+    }).finally(() => {
+      if (mounted) setInstructionsLoading(false);
+    });
+    return () => { mounted = false; };
+  }, []);
 
   const rowTitle: React.CSSProperties = { fontSize: "13px", lineHeight: "18px", fontWeight: 600, color: "var(--ink)" };
   const rowSub: React.CSSProperties = { fontSize: "12px", lineHeight: "17px", color: "var(--muted)" };
@@ -1284,8 +1310,28 @@ const GeneralPanel: React.FC = () => {
         <div className="pb-[16px]">
           <h3 className="text-[15px] leading-[21px] font-semibold" style={{ color: "var(--ink)" }}>General</h3>
           <p className="mt-[3px] text-[12.5px] leading-[18px]" style={{ color: "var(--muted)" }}>
-            Appearance, preview, and updates — the everyday settings in one calm place.
+            Appearance, app updates, and workspace preferences.
           </p>
+        </div>
+
+        <div className="py-[18px]" style={{ borderTop: "1px solid var(--border)" }}>
+          <label htmlFor="settings-custom-instructions" style={rowTitle}>Custom instructions</label>
+          <p className="mt-[2px]" style={rowSub}>Optional preferences Kotoba remembers across every chat (tone, role, or formatting).</p>
+          <textarea
+            id="settings-custom-instructions"
+            data-testid="settings-custom-instructions"
+            value={customInstructions}
+            disabled={instructionsLoading}
+            onChange={(event) => setCustomInstructions(event.target.value)}
+            onBlur={() => {
+              setInstructionsError(null);
+              void setSetting("custom_instructions", customInstructions).catch((error: unknown) => setInstructionsError(errMsg(error)));
+            }}
+            rows={3}
+            className="mt-[8px] w-full resize-y rounded-[6px] p-[10px] text-[13px]"
+            style={{ backgroundColor: "var(--bg-elevated)", border: "1px solid var(--border)", color: "var(--ink)" }}
+          />
+          {instructionsError && <p role="alert" className="mt-[4px] text-[12px]" style={{ color: "var(--danger)" }}>{instructionsError}</p>}
         </div>
 
         <div data-testid="update-check-card" className="mb-[18px] rounded-[10px] p-[16px]" style={{ backgroundColor: "var(--bg-elevated)", border: "1px solid var(--border)" }}>
@@ -1366,6 +1412,26 @@ const GeneralPanel: React.FC = () => {
             ]}
             onChange={(mode) => void setPreviewMode(mode)}
           />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-x-[16px] gap-y-[8px] py-[18px]" style={{ borderTop: "1px solid var(--border)" }}>
+          <div className="min-w-[220px] flex-1">
+            <label htmlFor="composer-wren-toggle" style={rowTitle}>Composer wren</label>
+            <div id="composer-wren-description" className="mt-[2px]" style={rowSub}>Show a little bird above the message box that reacts as you work.</div>
+          </div>
+          <div className="flex shrink-0 items-center gap-[8px]">
+            <input
+              id="composer-wren-toggle"
+              type="checkbox"
+              checked={showComposerWren}
+              onChange={(e) => setShowComposerWren(e.target.checked)}
+              aria-describedby="composer-wren-description"
+              style={{ accentColor: "var(--accent)", width: 14, height: 14 }}
+            />
+            <span aria-hidden="true" className="shrink-0 text-[11.5px] leading-[15px] font-medium" style={{ color: "var(--ink-secondary)" }}>
+              {showComposerWren ? "On" : "Off"}
+            </span>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-x-[16px] gap-y-[8px] py-[18px]" style={{ borderTop: "1px solid var(--border)" }}>
@@ -1699,12 +1765,16 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
 
               {/* Settings body: left sidebar on sm+, horizontal pills on narrow */}
               <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
+                {/* Narrow (<sm): wrap every tab onto visible rows instead of a
+                    clipped horizontal scroll — at the 600px window minimum the
+                    nowrap strip hid Permissions and Connected Tools with no
+                    scroll affordance. sm+ keeps the unchanged vertical rail. */}
                 <nav
                   role="tablist"
                   aria-label="Settings sections"
                   data-testid="settings-tabs"
                   onKeyDown={handleTabListKeyDown}
-                  className="flex shrink-0 flex-row items-center gap-[4px] overflow-x-auto border-b px-[12px] py-[8px] sm:w-[184px] sm:flex-col sm:items-stretch sm:overflow-x-hidden sm:overflow-y-auto sm:border-r sm:border-b-0 sm:px-[10px] sm:py-[14px]"
+                  className="flex shrink-0 flex-row flex-wrap items-center gap-[4px] border-b px-[12px] py-[8px] sm:w-[184px] sm:flex-col sm:flex-nowrap sm:items-stretch sm:overflow-x-hidden sm:overflow-y-auto sm:border-r sm:border-b-0 sm:px-[10px] sm:py-[14px]"
                   style={{
                     backgroundColor: "var(--bg-elevated)",
                     borderColor: "var(--border)",

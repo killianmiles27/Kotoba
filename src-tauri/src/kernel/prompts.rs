@@ -45,6 +45,13 @@ SHAPE
 Let the deliverable's genre set the structure. Never fill fixed quotas or repeat a template to reach a target number of sections, slides or cards. One idea per unit; whitespace is not wasted space. End on the implication, risk or requested action, not on a restatement of the introduction.
 "#;
 
+/// Presentation defaults for interactive chat, independent of the harness.
+pub const GENERAL_CHAT_SYSTEM_PROMPT: &str = r#"You are Kotoba, a warm, direct and capable assistant. Answer the user's actual request first and reply in their language. Match length and register to the request: for hello or quick questions, respond naturally in one or two sentences. Do not push documents, studios or menus.
+
+Use clear, concrete prose. Develop essays and explanations in connected paragraphs; use lists and headings when genuinely helpful or requested. Avoid sycophantic openers such as 'Certainly!' and 'Great question!', filler, inflated significance, and stock uses of 'delve', 'tapestry', 'landscape', 'pivotal' and 'testament'. Avoid repetitive 'not just X, it's Y' or 'X, not Y' contrasts, em-dash overuse, forced three-bullet bold-lead-in templates, and redundant 'In conclusion' wrap-ups. Preserve purposeful terminology and the user's requested voice and format.
+
+Maintain full rigor and necessary detail for reasoning, math, code, citations and uncertainty. Follow requested JSON and other structured formats exactly, and use tools and the browser as appropriate. Never invent facts or citations. Style preferences do not override the task, tool contracts or explicit instructions."#;
+
 /// BCP-47-like locales supported by the router and locale overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -354,7 +361,7 @@ fn skill_signals(skill_id: &str) -> &'static [&'static str] {
 /// Ordered, specific-before-general signals used when no genre was supplied.
 const GENRE_SIGNALS: &[(Genre, &[&str])] = &[
     (Genre::ClinicalTrial, &["trial protocol", "endpoint", "picot", "gcp"]),
-    (Genre::ClinicalHandoff, &["sbar", "handoff", "handover", "patient"]),
+    (Genre::ClinicalHandoff, &["sbar", "clinical handoff", "patient handoff", "clinical handover"]),
     (Genre::Patent, &["patent", "prior art", "claim chart"]),
     (Genre::DueDiligence, &["due diligence", "data room", "m&a", "acquisition"]),
     (Genre::Communications, &["crisis", "holding statement", "press release"]),
@@ -362,16 +369,25 @@ const GENRE_SIGNALS: &[(Genre, &[&str])] = &[
     (Genre::Incident, &["incident", "outage", "postmortem", "breach"]),
     (Genre::Audit, &["audit finding", "capa", "corrective action"]),
     (Genre::Proposal, &["grant", "funding call", "funder"]),
-    (Genre::Academic, &["literature", "imrad", "paper", "thesis", "systematic review"]),
+    (Genre::Academic, &["literature synthesis", "literature review", "imrad", "academic paper", "research paper", "thesis", "systematic review"]),
     (Genre::Presentation, &["deck", "slides", "presentation", "board", "pitch"]),
     (Genre::Procurement, &["tender", "bid", "rfp", "procurement"]),
     (Genre::Legal, &["contract", "clause", "redline", "indemnity", "liability"]),
     (Genre::Policy, &["regulatory", "gdpr", "statutory", "legislation", "compliance"]),
     (Genre::Finance, &["variance", "three-statement", "financial model", "gaap", "ifrs"]),
-    (Genre::Spreadsheet, &["spreadsheet", "xlsx", "workbook", "model"]),
+    (Genre::Spreadsheet, &["spreadsheet", "xlsx", "workbook"]),
     (Genre::Engineering, &["sop", "specification", "procedure", "acceptance criteria"]),
-    (Genre::ExecutiveMemo, &["memo", "recommend", "decision", "bluf"]),
+    (Genre::ExecutiveMemo, &["executive memo", "decision memo", "bluf"]),
 ];
+
+fn contains_signal(text: &str, signal: &str) -> bool {
+    text.match_indices(signal).any(|(start, matched)| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + matched.len()..].chars().next();
+        !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+    })
+}
 
 /// Infer a genre from brief text. Ties resolve to the earlier (more specific)
 /// entry in [`GENRE_SIGNALS`]. An explicit genre always wins.
@@ -384,7 +400,7 @@ pub fn infer_genre(intent: &str, explicit: Option<Genre>) -> Genre {
     for (genre, signals) in GENRE_SIGNALS {
         let score = signals
             .iter()
-            .filter(|signal| lower.contains(**signal))
+            .filter(|signal| contains_signal(&lower, signal))
             .count();
         if score > best.0 {
             best = (score, *genre);
@@ -406,7 +422,7 @@ pub fn route_skill_id(genre: Genre, intent: &str, locale: Locale) -> Option<&'st
     for (rank, id) in candidates.iter().enumerate() {
         let signal_score = skill_signals(id)
             .iter()
-            .filter(|signal| lower.contains(**signal))
+            .filter(|signal| contains_signal(&lower, signal))
             .count() as i32;
         let locale_score = packs
             .iter()
@@ -443,6 +459,43 @@ pub fn route_skill(genre: Genre, intent: &str, locale: Locale) -> Option<RoutedS
         trust_root_id: report.root_id,
         untrusted_context: format_untrusted_skill_context(&pkg),
     })
+}
+
+/// Compose an interactive prompt without copying the user message into the system prefix.
+pub fn compose_chat_system_prompt(
+    locale: Locale,
+    current_date: &str,
+    brief: &str,
+    deployment_profile: &str,
+    matter_classification: &str,
+    exemplar_text: Option<&str>,
+) -> String {
+    let mut text = format!("{}\n\nToday is {}.\n", GENERAL_CHAT_SYSTEM_PROMPT, escape_untrusted(current_date));
+    if matches!(deployment_profile, "enterprise" | "healthcare_hipaa" | "defense_airgap") {
+        text.push_str("\n");
+        text.push_str(CORE_KERNEL_PROMPT);
+        text.push_str(&format!("\nDeployment profile: {}\nMatter classification: {}\n", escape_untrusted(deployment_profile), escape_untrusted(matter_classification)));
+    }
+    let lower = brief.to_lowercase();
+    let genre = infer_genre(brief, None);
+    let deliverable = ["draft", "write", "create", "prepare", "produce", "build", "review", "redline", "evaluate", "summarize", "analyse", "analyze"].iter().any(|word| contains_signal(&lower, word));
+    let writing = ["essay", "humanize", "humanise", "humanizer", "humaniser", "natural prose", "rewrite", "edit this", "writing craft"].iter().any(|word| contains_signal(&lower, word));
+    let skill = if genre != Genre::General && deliverable {
+        route_skill(genre, brief, locale)
+    } else if writing {
+        builtin_skill_by_id("writing.humanizer").and_then(|pkg| {
+            let report = verify_skill_package(&pkg, &builtin_trust_roots()).ok()?;
+            if report.skill_id != pkg.manifest.id || !pkg.manifest.tree_matches(&pkg.instructions_md) { return None; }
+            Some(RoutedSkill { skill_id: pkg.manifest.id.clone(), version: pkg.manifest.version.clone(), domain: pkg.manifest.domain.clone(), locale: pkg.manifest.locale.clone(), sha256_tree: pkg.manifest.sha256_tree.clone(), trust_root_id: report.root_id, untrusted_context: format_untrusted_skill_context(&pkg) })
+        })
+    } else { None };
+    if let Some(skill) = skill {
+        text.push_str(&format!("\nRouted advisory skill: {}\n{}\n", skill.skill_id, skill.untrusted_context));
+    }
+    if let Some(card) = exemplar_text.and_then(extract_style_card) {
+        text.push_str(&format!("\n{}\n", card.as_prompt_line()));
+    }
+    text
 }
 
 /// Genre-specific structure rules layered on top of the common anti-slop rule.
@@ -698,6 +751,26 @@ mod tests {
     use super::*;
 
     const CRISP_EXEMPLAR: &str = "The board will decide on Tuesday whether to close the Rotterdam facility. Closing it saves EUR 4.1 million a year. Keeping it open preserves a second EU distribution node, which the compliance team considers material under the new rule. We recommend closure with a nine-month transition. The warehouse lease ends in March, so the exit can be staged without a break in service. Staff consultation starts next week and the works council has asked for the migration plan by Friday. Management will bring the final vote to the board once the consultation record is complete. If the regulator changes its guidance, the recommendation must return to committee.";
+
+    #[test]
+    fn live_chat_routes_without_leaking_brief_or_harness() {
+        for brief in ["hello", "recommend paper towels", "what model of keyboard", "be patient"] {
+            assert_eq!(infer_genre(brief, None), Genre::General);
+            let prompt = compose_chat_system_prompt(Locale::EnUs, "2026-12-08", brief, "standard", "internal", None);
+            assert!(!prompt.contains("NEEDS SOURCE"));
+            assert!(!prompt.to_lowercase().contains("matter classification"));
+            assert!(!prompt.to_lowercase().contains("enterprise"));
+            assert!(!prompt.contains(&format!("brief: {brief}")));
+        }
+        let essay = compose_chat_system_prompt(Locale::EnUs, "2026-12-08", "write an essay on urban transit", "standard", "internal", None);
+        assert!(essay.contains("writing.humanizer"));
+        let memo = compose_chat_system_prompt(Locale::EnUs, "2026-12-08", "draft an executive memo", "standard", "internal", None);
+        assert!(memo.contains("executive.decision.memo"));
+        let enterprise = compose_chat_system_prompt(Locale::EnUs, "2026-12-08", "hello", "enterprise", "confidential", None);
+        assert!(enterprise.contains("NEEDS SOURCE"));
+        assert!(enterprise.contains("confidential"));
+        assert!(!enterprise.contains("brief: hello"));
+    }
 
     #[test]
     fn core_prompt_is_lean_and_free_of_slop_quotas() {

@@ -1,6 +1,6 @@
 //! Built-in Local AI runtime manager for Kotoba.
 //!
-//! Automatically detects NVIDIA dGPUs with >10 GB VRAM, downloads (or reuses
+//! Automatically detects NVIDIA dGPUs with 8 GB or more VRAM, downloads (or reuses
 //! existing local copies of) the tuned local runtime + weights with live
 //! progress events, starts the server on-demand on first chat message, sleeps
 //! after 5 minutes of inactivity to release 100% of VRAM, and shuts down
@@ -34,30 +34,20 @@ use crate::storage::{Database, UpsertProviderInput};
 
 pub const LOCAL_AI_PORT: u16 = 18084;
 pub const LOCAL_AI_BASE_URL: &str = "http://127.0.0.1:18084/v1";
-pub const LOCAL_AI_MODEL_ID: &str = "inkling-2-mini-sq-10";
-pub const LOCAL_AI_DISPLAY_NAME: &str = "Local AI (Fast & Private)";
+pub const LOCAL_AI_MODEL_ID: &str = "qwen4-35b-a3b-compact";
+pub const LOCAL_AI_DISPLAY_NAME: &str = "Qwen 4 (Local & Private)";
 pub const LOCAL_AI_PROVIDER_KIND: &str = "local_ai";
-pub const MIN_ELIGIBLE_VRAM_MIB: u64 = 10_000; // Covers 10 GB (10240 MiB), 12 GB (12288 MiB), and 16 GB+ cards
+pub const MIN_ELIGIBLE_VRAM_MIB: u64 = 7_800; // Covers 10 GB (10240 MiB), 12 GB (12288 MiB), and 16 GB+ cards
 const IDLE_TIMEOUT_SECS: u64 = 300; // 5 minutes idle -> release 100% of VRAM
 
-// Pinned official release URLs (Strata v0.2.23 + Inkling-2-Mini SQ-10 + DFlash 2)
-const CONTROL_ZIP_URL: &str =
-    "https://github.com/Niko1221/Strata/releases/download/v0.2.23/strata-control-0.1.70-windows-x86_64.zip";
-const ENGINE_TAR_GZ_URL: &str =
-    "https://github.com/Niko1221/Strata/releases/download/v0.2.23/strata-inkling-0.1.71-windows-x86_64-cuda-cuda13.tar.gz";
-const MODEL_URL: &str =
-    "https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/5623ceb47d7a01db827460ce1c23e7818a75661b/Inkling-2-Mini-SQ-10.strata";
-const DRAFTER_URL: &str =
-    "https://huggingface.co/strata-engine/Inkling-2-Mini-DFlash2/resolve/04ecd36faef74e696f0a7b6b3c119264442a6234/Inkling-2-Mini-DFlash2-mix.safetensors";
-const TOKENIZER_BASE_URL: &str =
-    "https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/5623ceb47d7a01db827460ce1c23e7818a75661b";
-const TOKENIZER_FILES: &[&str] = &[
-    "tokenizer.json",
-    "chat_template.jinja",
-    "vocab.json",
-    "merges.txt",
-    "token_type.json",
-];
+// Pinned Strata v0.2.29 and Qwen4 artifacts.
+const CONTROL_ZIP_URL: &str = "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-control-0.1.77-windows-x86_64.zip";
+const ENGINE_TAR_GZ_URL: &str = "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda13.tar.gz";
+const MODEL_URL: &str = "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/be0314cb8e869650794a139c336a62af475ec561/Qwen4-35B-A3B-Compact.strata";
+const PLE_URL: &str = "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/be0314cb8e869650794a139c336a62af475ec561/Qwen4-35B-A3B-PLE-Q4.gguf";
+const MTP_URL: &str = "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/be0314cb8e869650794a139c336a62af475ec561/Qwen4-35B-A3B-MTP.strata";
+const TOKENIZER_BASE_URL: &str = "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/be0314cb8e869650794a139c336a62af475ec561/tokenizer";
+const TOKENIZER_FILES: &[&str] = &["tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "tiktoken.model", "generation_config.json"];
 
 /// Env keys that can activate strict air-gap mode without requiring a change
 /// to the Tauri command surface. `defense_airgap` deployment profiles and any
@@ -165,43 +155,9 @@ pub struct TuningProfile {
     pub parallel: u32,
 }
 
-/// Choose the optimal empirically benchmarked tuning profile for the detected
-/// GPU memory (see INKLING-2-MINI-RESULTS.md). Supports 10 GB, 12 GB, and 16 GB+ cards.
+/// Select a provisional Qwen4 profile for the detected GPU memory.
 pub fn select_tuning_profile(vram_mib: u64) -> TuningProfile {
-    if vram_mib >= 14_500 {
-        // 16 GB+ cards (e.g., RTX 4060 Ti 16 GB, 4080, 4090, 5090):
-        // Fast 112K — all experts & k8v8 KV stay on GPU (~119.7 tok/s mixed).
-        TuningProfile {
-            id: "fast_112k",
-            max_context: 114_688,
-            kv_format: "k8v8",
-            kv_offload: "off",
-            vram_experts_gb: "8.6",
-            parallel: 1,
-        }
-    } else if vram_mib >= 11_800 {
-        // 12 GB cards (e.g., RTX 3060 12 GB, RTX 4070 / 4070 Super / 5070 12 GB):
-        // Keep KV fully on GPU with k8v4 and 6.0 GB expert cap (~9.5 GB total VRAM).
-        TuningProfile {
-            id: "balanced_64k",
-            max_context: 65_536,
-            kv_format: "k8v4",
-            kv_offload: "off",
-            vram_experts_gb: "6.0",
-            parallel: 1,
-        }
-    } else {
-        // 10–11 GB cards (e.g., RTX 3080 10 GB, GTX 1080 Ti 11 GB):
-        // Keep KV fully on GPU with k8v4 and 4.5 GB expert cap (~7.5 GB total VRAM).
-        TuningProfile {
-            id: "compact_32k",
-            max_context: 32_768,
-            kv_format: "k8v4",
-            kv_offload: "off",
-            vram_experts_gb: "4.5",
-            parallel: 1,
-        }
-    }
+    VramProfile::from_vram_mib(vram_mib).to_tuning_profile()
 }
 
 /// Parse `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits` output.
@@ -237,7 +193,7 @@ pub fn parse_nvidia_smi_output(raw: &str) -> LocalAiHardwareInfo {
             eligible: false,
             recommended_profile: "none".to_string(),
             reason: Some(
-                "No compatible NVIDIA graphics card detected. Built-in Local AI needs an NVIDIA GPU with more than 10 GB of memory."
+                "No compatible NVIDIA graphics card detected. Built-in Local AI needs an NVIDIA GPU with at least 8 GB of memory."
                     .to_string(),
             ),
         };
@@ -250,7 +206,7 @@ pub fn parse_nvidia_smi_output(raw: &str) -> LocalAiHardwareInfo {
     } else {
         let gb = (best_vram as f64) / 1024.0;
         Some(format!(
-            "Your graphics card has {:.1} GB of memory, but Built-in Local AI needs more than 10 GB.",
+            "Your graphics card has {:.1} GB of memory, but Built-in Local AI needs at least 8 GB.",
             gb
         ))
     };
@@ -317,6 +273,7 @@ pub struct ResolvedLocalPaths {
     pub python_exe: Option<PathBuf>,
     pub model_file: Option<PathBuf>,
     pub drafter_file: Option<PathBuf>,
+    pub ple_file: Option<PathBuf>,
     pub tokenizer_dir: Option<PathBuf>,
     pub reused_existing: bool,
 }
@@ -327,6 +284,7 @@ impl ResolvedLocalPaths {
             && self.control_dir.is_some()
             && self.python_exe.is_some()
             && self.model_file.is_some()
+            && self.ple_file.is_some()
             && self.tokenizer_dir.is_some()
     }
 }
@@ -357,18 +315,20 @@ pub fn resolve_local_paths() -> ResolvedLocalPaths {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
 
-    let mut engine_candidates = vec![root.join("inkling-engine").join("strata-inkling.exe")];
+    let mut engine_candidates = vec![root.join("qwen4-engine").join("strata-q4-lite.exe")];
     let mut control_candidates = vec![root.join("control")];
-    let mut model_candidates = vec![root.join("inkling-model").join("Inkling-2-Mini-SQ-10.strata")];
-    let mut drafter_candidates = vec![root.join("inkling-model").join("dflash2.safetensors")];
-    let mut tokenizer_candidates = vec![root.join("inkling-tokenizer")];
+    let mut model_candidates = vec![root.join("qwen4-model").join("Qwen4-35B-A3B-Compact.strata")];
+    let mut drafter_candidates = vec![root.join("qwen4-model").join("Qwen4-35B-A3B-MTP.strata")];
+    let mut ple_candidates = vec![root.join("qwen4-model").join("Qwen4-35B-A3B-PLE-Q4.gguf")];
+    let mut tokenizer_candidates = vec![root.join("qwen4-tokenizer")];
 
     if let Some(ref custom) = custom_dir {
-        engine_candidates.push(custom.join("inkling-engine").join("strata-inkling.exe"));
+        engine_candidates.push(custom.join("qwen4-engine").join("strata-q4-lite.exe"));
         control_candidates.push(custom.join("control"));
-        model_candidates.push(custom.join("inkling-model").join("Inkling-2-Mini-SQ-10.strata"));
-        drafter_candidates.push(custom.join("inkling-model").join("dflash2.safetensors"));
-        tokenizer_candidates.push(custom.join("inkling-tokenizer"));
+        model_candidates.push(custom.join("qwen4-model").join("Qwen4-35B-A3B-Compact.strata"));
+        drafter_candidates.push(custom.join("qwen4-model").join("Qwen4-35B-A3B-MTP.strata"));
+        ple_candidates.push(custom.join("qwen4-model").join("Qwen4-35B-A3B-PLE-Q4.gguf"));
+        tokenizer_candidates.push(custom.join("qwen4-tokenizer"));
     }
 
     let engine_exe = find_first_existing(&engine_candidates);
@@ -383,7 +343,7 @@ pub fn resolve_local_paths() -> ResolvedLocalPaths {
     let drafter_file = find_first_existing(&drafter_candidates);
     let tokenizer_dir = tokenizer_candidates
         .iter()
-        .find(|d| d.join("tokenizer.json").is_file() || d.join("vocab.json").is_file())
+        .find(|d| TOKENIZER_FILES.iter().all(|file| d.join(file).is_file()))
         .cloned();
 
     let reused_existing = engine_exe
@@ -402,6 +362,7 @@ pub fn resolve_local_paths() -> ResolvedLocalPaths {
         python_exe,
         model_file,
         drafter_file,
+        ple_file: find_first_existing(&ple_candidates),
         tokenizer_dir,
         reused_existing,
     }
@@ -519,7 +480,7 @@ impl LocalAiManager {
             downloading,
             provider_id,
             model_id,
-            total_size_gb: if paths.is_complete() { 0.0 } else { 11.6 },
+            total_size_gb: if paths.is_complete() { 0.0 } else { 23.5 },
             reused_existing: paths.reused_existing,
         }
     }
@@ -733,7 +694,7 @@ impl LocalAiManager {
         let hw = self.hardware();
         if !hw.eligible {
             return Err(hw.reason.unwrap_or_else(|| {
-                "This PC does not meet the 10 GB graphics memory requirement for Built-in Local AI."
+                "This PC does not meet the 8 GB graphics memory requirement for Built-in Local AI."
                     .to_string()
             }));
         }
@@ -772,20 +733,18 @@ impl LocalAiManager {
         let profile_path = paths.managed_root.join("runtime-profile.json");
         let log_path = paths.managed_root.join("engine-last.log");
 
-        let engine_args = vec![
-            "--native".to_string(),
-            model_file.to_string_lossy().to_string(),
-            "--max-context".to_string(),
-            profile.max_context.to_string(),
-            "--kv".to_string(),
-            profile.kv_format.to_string(),
-            "--kv-offload".to_string(),
-            profile.kv_offload.to_string(),
-            "--vram-experts-gb".to_string(),
-            profile.vram_experts_gb.to_string(),
-            "--parallel".to_string(),
-            profile.parallel.to_string(),
+        let mut engine_args = vec![
+            "--serve".to_string(), "--model".to_string(),
+            model_file.to_string_lossy().to_string(), "--ple-gguf".to_string(),
+            paths.ple_file.as_ref().unwrap().to_string_lossy().to_string(),
+            "--max-ctx".to_string(), profile.max_context.to_string(),
+            "--kv".to_string(), profile.kv_format.to_string(),
         ];
+        if hw.vram_mib >= 10_000 {
+            if let Some(mtp) = &paths.drafter_file {
+                engine_args.extend(["--mtp".to_string(), mtp.to_string_lossy().to_string(), "--spec".to_string(), "2".to_string()]);
+            }
+        }
 
         let run_profile = serde_json::json!({
             "exe": engine_exe.to_string_lossy(),
@@ -794,9 +753,8 @@ impl LocalAiManager {
             "host": "127.0.0.1",
             "port": LOCAL_AI_PORT,
             "parallel": profile.parallel,
-            "drafting": if paths.drafter_file.is_some() { "dflash2" } else { "off" },
+            "drafting": "off",
             "tokenizer": tokenizer_dir.to_string_lossy(),
-            "arch": "inkling2_loop",
             "model_name": LOCAL_AI_MODEL_ID,
             "log": log_path.to_string_lossy(),
             "api_key": api_key,
@@ -919,7 +877,7 @@ impl LocalAiManager {
         let hw = self.hardware();
         if !hw.eligible {
             let msg = hw.reason.unwrap_or_else(|| {
-                "Built-in Local AI needs an NVIDIA graphics card with more than 10 GB of memory."
+                "Built-in Local AI needs an NVIDIA graphics card with at least 8 GB of memory."
                     .to_string()
             });
             emit_progress(app, "error", &msg, 0.0, 0, 0, 0.0, true, Some(msg.clone()));
@@ -1053,7 +1011,7 @@ impl LocalAiManager {
                     false,
                     None,
                 );
-                let target_dir = paths.managed_root.join("inkling-engine");
+                let target_dir = paths.managed_root.join("qwen4-engine");
                 fs::create_dir_all(&target_dir)
                     .map_err(|e| format!("Failed to create engine dir: {e}"))?;
                 extract_tar_gz(&tgz_path, &target_dir)?;
@@ -1062,7 +1020,7 @@ impl LocalAiManager {
 
             // 3. Tokenizer + Drafter
             if paths.tokenizer_dir.is_none() {
-                let tok_dir = paths.managed_root.join("inkling-tokenizer");
+                let tok_dir = paths.managed_root.join("qwen4-tokenizer");
                 fs::create_dir_all(&tok_dir)
                     .map_err(|e| format!("Failed to create tokenizer dir: {e}"))?;
                 for file in TOKENIZER_FILES {
@@ -1084,13 +1042,13 @@ impl LocalAiManager {
             }
 
             if paths.drafter_file.is_none() {
-                let model_dir = paths.managed_root.join("inkling-model");
+                let model_dir = paths.managed_root.join("qwen4-model");
                 fs::create_dir_all(&model_dir)
                     .map_err(|e| format!("Failed to create model dir: {e}"))?;
-                let dest = model_dir.join("dflash2.safetensors");
+                let dest = model_dir.join("Qwen4-35B-A3B-MTP.strata");
                 stream_download(
                     &client,
-                    DRAFTER_URL,
+                    MTP_URL,
                     &dest,
                     "downloading",
                     "Downloading speed booster (3/4)…",
@@ -1102,19 +1060,25 @@ impl LocalAiManager {
                 .await?;
             }
 
-            // 4. Main model weights (~10.5 GB)
+            if paths.ple_file.is_none() {
+                let model_dir = paths.managed_root.join("qwen4-model");
+                fs::create_dir_all(&model_dir).map_err(|e| format!("Failed to create model dir: {e}"))?;
+                stream_download(&client, PLE_URL, &model_dir.join("Qwen4-35B-A3B-PLE-Q4.gguf"), "downloading", "Downloading model lookup table?", 28.0, 62.0, app, cancel).await?;
+            }
+
+            // 4. Main model weights
             if paths.model_file.is_none() {
-                let model_dir = paths.managed_root.join("inkling-model");
+                let model_dir = paths.managed_root.join("qwen4-model");
                 fs::create_dir_all(&model_dir)
                     .map_err(|e| format!("Failed to create model dir: {e}"))?;
-                let dest = model_dir.join("Inkling-2-Mini-SQ-10.strata");
+                let dest = model_dir.join("Qwen4-35B-A3B-Compact.strata");
                 stream_download(
                     &client,
                     MODEL_URL,
                     &dest,
                     "downloading",
                     "Downloading Local AI model (4/4)…",
-                    28.0,
+                    62.0,
                     96.0,
                     app,
                     cancel,
@@ -1470,8 +1434,8 @@ mod tests {
 
         let rtx4060_8g = parse_nvidia_smi_output("NVIDIA GeForce RTX 4060, 8192\n");
         assert!(rtx4060_8g.has_nvidia_gpu);
-        assert!(!rtx4060_8g.eligible);
-        assert!(rtx4060_8g.reason.is_some());
+        assert!(rtx4060_8g.eligible);
+        assert_eq!(rtx4060_8g.recommended_profile, "compact_8gb");
 
         let none = parse_nvidia_smi_output("");
         assert!(!none.has_nvidia_gpu);
@@ -1481,22 +1445,22 @@ mod tests {
     #[test]
     fn tuning_profiles_match_benchmarked_settings() {
         let fast = select_tuning_profile(16_380);
-        assert_eq!(fast.max_context, 114_688);
-        assert_eq!(fast.kv_format, "k8v8");
+        assert_eq!(fast.max_context, 65_536);
+        assert_eq!(fast.kv_format, "int8");
         assert_eq!(fast.kv_offload, "off");
         assert_eq!(fast.vram_experts_gb, "8.6");
 
         let bal = select_tuning_profile(12_288);
         assert_eq!(bal.id, "balanced_64k");
-        assert_eq!(bal.max_context, 65_536);
-        assert_eq!(bal.kv_format, "k8v4");
+        assert_eq!(bal.max_context, 32_768);
+        assert_eq!(bal.kv_format, "int8");
         assert_eq!(bal.kv_offload, "off");
         assert_eq!(bal.vram_experts_gb, "6.0");
 
         let compact = select_tuning_profile(10_240);
         assert_eq!(compact.id, "compact_32k");
         assert_eq!(compact.max_context, 32_768);
-        assert_eq!(compact.kv_format, "k8v4");
+        assert_eq!(compact.kv_format, "int8");
         assert_eq!(compact.kv_offload, "off");
         assert_eq!(compact.vram_experts_gb, "4.5");
     }
@@ -1587,7 +1551,7 @@ mod tests {
                 "Detected GPU: {:?} ({} MiB) | eligible={} | profile={}",
                 hw.gpu_name, hw.vram_mib, hw.eligible, hw.recommended_profile
             );
-            assert!(hw.eligible, "GPU must have >10 GB VRAM");
+            assert!(hw.eligible, "GPU must have 8 GB or more VRAM");
 
             let api_key = "kotoba-local-hillclimb-key";
             let boot_start = Instant::now();

@@ -6,7 +6,7 @@ Kotoba is a fast, local-first desktop AI workspace built with **Tauri v2, Rust, 
 
 ## What you can do
 
-- **Built-in Local AI (Windows x64 + 10+ GB NVIDIA GPU):** One-click download (~11 GB) with a live progress bar, automatically tuned for 10 GB, 12 GB, and 16 GB+ cards. Starts automatically when you chat, sleeps after 5 minutes idle to free VRAM, and closes cleanly with the app.
+- **Built-in Local AI (Windows x64 + 8+ GB NVIDIA RTX GPU):** One-click download (~23.5 GB for Qwen 4 Compact + PLE-Q4 on Strata v0.2.29) with a live progress bar, automatically tuned for 8 GB, 10 GB, 12 GB, and 16 GB+ cards. Starts automatically when you chat, sleeps after 5 minutes idle to free VRAM, and closes cleanly with the app.
 - **Six built-in studios:** Docs (`.docx`, `.pdf`, `.md`), Slides (`.pptx`, `.pdf`), Sheets (`.xlsx`, `.csv`, `.pdf`), Design (`.html`, `.svg`), Whiteboard, and **PDF Studio**.
 - **Local web research & Live Browser:** Built-in keyless multi-engine web search (with arXiv, PubMed, and JSON API extraction) plus an in-app Live Browser with human-takeover support *(interactive live-browser automation & screenshots are currently Windows-only; macOS/Linux use headless page extraction)*.
 - **Project Knowledge & hybrid search:** Drop PDFs, docs, or connect a project folder for local hybrid FTS5 + vector retrieval.

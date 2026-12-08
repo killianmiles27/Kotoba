@@ -36,6 +36,7 @@ import { selectOtherLocalAiChat, useKotobaStore } from "../lib/store";
 import { getDeploymentProfile } from "../lib/harnessIpc";
 import type { DeploymentProfile } from "../lib/harnessTypes";
 import { useActiveTheme } from "../theme/useActiveTheme";
+import { ComposerWren } from "../theme/ComposerWren";
 import { ModelPickerPopover } from "../features/chat/ModelPickerPopover";
 import { ArtifactPreviewCard } from "../features/home/ArtifactPreviewCard";
 // Chat (react-markdown / KaTeX / mermaid) and workspace views are lazy, so
@@ -122,6 +123,8 @@ interface ComposerTextareaProps {
   minHeightClass: string;
   onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => void;
   onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
+  /** Ctrl+V of a screenshot or copied file attaches it instead of pasting text. */
+  onPaste?: (e: React.ClipboardEvent<HTMLTextAreaElement>) => void;
 }
 
 /**
@@ -131,7 +134,7 @@ interface ComposerTextareaProps {
  */
 const ComposerTextarea = React.memo(
   React.forwardRef<HTMLTextAreaElement, ComposerTextareaProps>(function ComposerTextarea(
-    { value, placeholder, minHeightClass, onChange, onKeyDown },
+    { value, placeholder, minHeightClass, onChange, onKeyDown, onPaste },
     ref,
   ) {
     return (
@@ -139,11 +142,12 @@ const ComposerTextarea = React.memo(
         ref={ref}
         id="composer-input"
         data-testid="composer-input"
-        aria-label="Ask Kotoba or describe a document, deck, or spreadsheet"
+        aria-label="Ask Kotoba anything"
         rows={1}
         value={value}
         onChange={onChange}
         onKeyDown={onKeyDown}
+        onPaste={onPaste}
         placeholder={placeholder}
         className={`w-full resize-none bg-transparent px-[16px] pt-[14px] pb-[8px] text-[15px] leading-[24px] focus:outline-none ${minHeightClass}`}
         style={{ color: "var(--ink)" }}
@@ -492,6 +496,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   });
 
   const isStreaming = Boolean(activeStreaming?.isStreaming);
+  const showComposerWren = useKotobaStore((s) => s.showComposerWren);
+  const wrenWatchingAgent = useKotobaStore((s) => s.showComposerWren && s.agentActivity.active);
   const otherLocalChatId = activeOtherLocalChat?.id ?? null;
 
   // The nudge is only meaningful while another Local AI chat holds the turn.
@@ -730,9 +736,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
       // have a conversation to attach to, then show their chips.
       let convId = activeConversationId;
       if (!convId) {
-        const firstName = list[0]?.name.replace(/\.[^.]+$/, "").trim();
+        const rawName = list[0]?.name.replace(/\.[^.]+$/, "").trim() ?? "";
+        // A pasted screenshot's generated filename would read as a chat title;
+        // name the chat for what the user actually did instead.
+        const isPaste = /^pasted-image-/i.test(rawName);
+        const firstName = isPaste ? "" : rawName;
         const created = await newConversation({
-          title: firstName ? firstName.slice(0, 42) : "New chat",
+          title: firstName ? firstName.slice(0, 42) : isPaste ? "Screenshot" : "New chat",
           project_id: selectedProjectId,
         });
         convId = created.id;
@@ -761,6 +771,41 @@ export const HomeView: React.FC<HomeViewProps> = ({
     setIsDraggingFiles(false);
     const files = e.dataTransfer?.files ?? null;
     if (files && files.length > 0) void handleAttachFiles(files);
+  };
+
+  /**
+   * Ctrl+V with a screenshot or a copied file attaches it, exactly like a drag
+   * or the attach button. Plain text pastes are left to the textarea.
+   */
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const data = e.clipboardData;
+    if (!data) return;
+    const pasted: File[] = [];
+    for (const item of Array.from(data.items ?? [])) {
+      if (item.kind !== "file") continue;
+      const file = item.getAsFile();
+      if (file) pasted.push(file);
+    }
+    if (pasted.length === 0 && data.files && data.files.length > 0) {
+      pasted.push(...Array.from(data.files));
+    }
+    if (pasted.length === 0) return;
+    e.preventDefault();
+    // Clipboard blobs arrive as "image.png" (or nameless); give them a name
+    // the attachment chip can show, and one that keeps repeated pastes apart.
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const named = pasted.map((file, i) => {
+      const generic = !file.name || file.name === "blob" || /^image\.(png|jpe?g|webp|gif)$/i.test(file.name);
+      if (!generic) return file;
+      const ext = (file.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "");
+      const suffix = pasted.length > 1 ? `-${i + 1}` : "";
+      return new File([file], `pasted-image-${stamp}${suffix}.${ext || "png"}`, {
+        type: file.type || "image/png",
+      });
+    });
+    void handleAttachFiles(named);
   };
 
   const showDictationError = (message: string) => {
@@ -1144,9 +1189,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
   );
 
   const hasDraft = draft.trim().length > 0;
-  const projectIconOnly = composerWidth < 360;
+  const projectIconOnly = compact || composerWidth < 460;
   const modelNarrow = composerWidth <= 320;
-  const deepResearchIconOnly = composerWidth < 360;
+  const deepResearchIconOnly = compact || composerWidth < 460;
   // At narrow pane widths a 224px left-anchored menu overflows the pane's
   // overflow-hidden clip; centre it under its trigger instead. Wide layouts
   // keep the original left alignment. The lane also collapses (icon-only
@@ -1332,6 +1377,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
       onDrop={handleDrop}
       className="ap-glass ap-composer-port relative z-30 w-full"
     >
+      {showComposerWren && (
+        <ComposerWren
+          typing={draft.trim().length > 0}
+          streaming={isStreaming}
+          working={wrenWatchingAgent}
+          hasError={Boolean(error || activeStreaming?.error)}
+        />
+      )}
+
       {/* Hidden file picker for the (now enabled) Attach file action */}
       <input
         ref={fileInputRef}
@@ -1547,13 +1601,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
         value={draft}
         onChange={handleInput}
         onKeyDown={handleKeyDown}
+        onPaste={handlePaste}
         placeholder={
           !hasUsableModel
             ? "Connect an AI to start chatting..."
             : showThread || compact
-              ? `Reply or ask ${activeTheme.identity?.agentName ?? "Kotoba"} to edit…`
-              : (activeTheme.identity?.composerPlaceholder ??
-                "Ask Kotoba anything, or launch a doc, deck, or sheet…")
+              ? `Reply or ask ${activeTheme.identity?.agentName ?? "Kotoba"} anything…`
+              : (activeTheme.identity?.composerPlaceholder ?? "Ask anything…")
         }
         minHeightClass={showThread || compact ? "min-h-[48px]" : "min-h-[64px]"}
       />
@@ -1714,7 +1768,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             data-testid="deep-research-toggle"
             className={`kt-transition flex h-[32px] items-center gap-[6px] rounded-[999px] text-[12px] leading-[16px] font-medium ${
               deepResearchIconOnly
-                ? "w-[32px] justify-center px-0"
+                ? "w-[32px] shrink-0 justify-center px-0"
                 : "min-w-0 max-w-[180px] px-[10px]"
             }`}
             style={
@@ -1758,7 +1812,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             data-testid="plan-mode-toggle"
             className={`kt-transition flex h-[32px] items-center gap-[6px] rounded-[999px] text-[12px] leading-[16px] font-medium ${
               deepResearchIconOnly
-                ? "w-[32px] justify-center px-0"
+                ? "w-[32px] shrink-0 justify-center px-0"
                 : "min-w-0 max-w-[140px] px-[10px]"
             }`}
             style={
@@ -2151,7 +2205,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </div>
         ) : showThread ? (
           <>
-            <Suspense fallback={null}>
+            <Suspense fallback={<div className="min-h-0 flex-1" aria-hidden="true" />}>
               <ChatThread
                 messages={activeMessages}
                 streaming={activeStreaming}
@@ -2160,7 +2214,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               />
             </Suspense>
             <div
-              className={`mx-auto w-full max-w-[740px] shrink-0 pt-[8px] ${
+              className={`mx-auto w-full max-w-[740px] shrink-0 ${showComposerWren ? "pt-[38px]" : "pt-[8px]"} ${
                 compact ? "px-[14px] pb-[14px]" : "px-[28px] pb-[20px]"
               }`}
             >
@@ -2201,7 +2255,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 ))}
               </div>
             </div>
-            <div className="mt-[16px] shrink-0">{composerBlock}</div>
+            <div className={`shrink-0 ${showComposerWren ? "mt-[38px]" : "mt-[16px]"}`}>{composerBlock}</div>
           </div>
         ) : activeConversationId && messagesLoading ? (
           /* A chat is open but its transcript has not landed yet: a calm
@@ -2238,14 +2292,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 className="font-editorial inline-flex items-baseline gap-[5px] text-[34px] leading-[40px] font-medium tracking-[-0.02em]"
                 style={{ color: "var(--ink)" }}
               >
-                <span>{activeTheme.identity?.homeGreeting ?? "Start a session"}</span>
+                <span>{activeTheme.identity?.homeGreeting ?? "What can I help with?"}</span>
               </h1>
 
               {/* Segmented Studio Launcher Strip */}
               <div
                 role="toolbar"
                 aria-label="Open a studio"
-                className="ap-glass relative z-40 mt-[18px] mb-[12px] flex flex-wrap items-center gap-[4px] rounded-[10px] p-[4px]"
+                className={`ap-glass relative z-40 mt-[18px] flex flex-wrap items-center gap-[4px] rounded-[10px] p-[4px] ${showComposerWren ? "mb-[38px]" : "mb-[12px]"}`}
                 style={{ borderRadius: "var(--radius-card, 10px)", border: "1px solid var(--border)" }}
               >
                 <button

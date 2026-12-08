@@ -30,14 +30,16 @@ pub const MIN_DFLASH2_VRAM_GB: f64 = 10.0;
 // VRAM / runtime / thinking profiles
 // ---------------------------------------------------------------------------
 
-/// Benchmarked VRAM tiers for Inkling-2-Mini.
+/// Provisional VRAM tiers for Qwen4 Compact.
 ///
 /// The snake_case ids are stable wire values (`compact_10gb`, `balanced_64k`,
 /// `fast_112k`); the legacy `TuningProfile` ids remain unchanged for existing
 /// callers and Tauri helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VramProfile {
-    #[serde(rename = "compact_10gb")]
+    #[serde(rename = "compact_8gb")]
+    Compact8Gb,
+    #[serde(rename = "compact_10gb", alias = "compact_32k")]
     Compact10Gb,
     #[serde(rename = "balanced_64k")]
     Balanced64k,
@@ -55,6 +57,7 @@ impl VramProfile {
     /// Stable snake_case identifier used by policies and manifests.
     pub const fn id(self) -> &'static str {
         match self {
+            Self::Compact8Gb => "compact_8gb",
             Self::Compact10Gb => "compact_10gb",
             Self::Balanced64k => "balanced_64k",
             Self::Fast112k => "fast_112k",
@@ -64,6 +67,7 @@ impl VramProfile {
     /// Legacy id exposed by the pre-existing `TuningProfile` API.
     pub const fn legacy_tuning_id(self) -> &'static str {
         match self {
+            Self::Compact8Gb => "compact_8gb",
             Self::Compact10Gb => "compact_32k",
             Self::Balanced64k => "balanced_64k",
             Self::Fast112k => "fast_112k",
@@ -73,6 +77,7 @@ impl VramProfile {
     /// Minimum VRAM (MiB) that safely supports this tier.
     pub const fn min_vram_mib(self) -> u64 {
         match self {
+            Self::Compact8Gb => 7_800,
             Self::Compact10Gb => 10_000,
             Self::Balanced64k => 11_800,
             Self::Fast112k => 14_500,
@@ -82,19 +87,14 @@ impl VramProfile {
     /// Requested context window in tokens.
     pub const fn max_context(self) -> i64 {
         match self {
-            Self::Compact10Gb => 32_768,
-            Self::Balanced64k => 65_536,
-            Self::Fast112k => 114_688,
+            Self::Compact8Gb => 16_384,
+            Self::Compact10Gb | Self::Balanced64k => 32_768,
+            Self::Fast112k => 65_536,
         }
     }
 
-    /// KV cache quantization. 12 GB keeps KV on-GPU via `k8v4`.
-    pub const fn kv_format(self) -> &'static str {
-        match self {
-            Self::Compact10Gb | Self::Balanced64k => "k8v4",
-            Self::Fast112k => "k8v8",
-        }
-    }
+    /// Qwen4 uses int8 KV cache for every tier.
+    pub const fn kv_format(self) -> &'static str { "int8" }
 
     /// KV offload is disabled in every supported tier: experts never spill to host.
     pub const fn kv_offload(self) -> &'static str {
@@ -104,6 +104,7 @@ impl VramProfile {
     /// On-GPU expert VRAM cap in GiB.
     pub const fn vram_experts_gb(self) -> &'static str {
         match self {
+            Self::Compact8Gb => "4.5",
             Self::Compact10Gb => "4.5",
             Self::Balanced64k => "6.0",
             Self::Fast112k => "8.6",
@@ -121,15 +122,17 @@ impl VramProfile {
             Self::Fast112k
         } else if vram_mib >= Self::Balanced64k.min_vram_mib() {
             Self::Balanced64k
-        } else {
+        } else if vram_mib >= Self::Compact10Gb.min_vram_mib() {
             Self::Compact10Gb
+        } else {
+            Self::Compact8Gb
         }
     }
 
     /// GiB convenience wrapper for `from_vram_mib`.
     pub fn from_vram_gb(vram_gb: f64) -> Self {
         if !vram_gb.is_finite() || vram_gb <= 0.0 {
-            return Self::Compact10Gb;
+            return Self::Compact8Gb;
         }
         Self::from_vram_mib((vram_gb * 1024.0).floor() as u64)
     }
@@ -149,6 +152,7 @@ impl VramProfile {
     /// Map a legacy tuning profile id back to a VRAM tier.
     pub fn from_tuning_profile(profile: &TuningProfile) -> Option<Self> {
         match profile.id {
+            "compact_8gb" => Some(Self::Compact8Gb),
             "compact_32k" | "compact_10gb" => Some(Self::Compact10Gb),
             "balanced_64k" => Some(Self::Balanced64k),
             "fast_112k" => Some(Self::Fast112k),
@@ -1080,24 +1084,28 @@ mod tests {
 
     #[test]
     fn vram_profiles_match_benchmarked_tiers_and_legacy_ids() {
+        let small = VramProfile::from_vram_mib(7_800);
+        assert_eq!(small, VramProfile::Compact8Gb);
+        assert_eq!(small.max_context(), 16_384);
+        assert_eq!(VramProfile::from_vram_mib(9_999), small);
         let compact = VramProfile::from_vram_mib(10_240);
         assert_eq!(compact, VramProfile::Compact10Gb);
         assert_eq!(compact.id(), "compact_10gb");
         assert_eq!(compact.max_context(), 32_768);
-        assert_eq!(compact.kv_format(), "k8v4");
+        assert_eq!(compact.kv_format(), "int8");
         assert_eq!(compact.kv_offload(), "off");
         assert_eq!(compact.vram_experts_gb(), "4.5");
 
         let balanced = VramProfile::from_vram_mib(12_288);
         assert_eq!(balanced, VramProfile::Balanced64k);
-        assert_eq!(balanced.max_context(), 65_536);
-        assert_eq!(balanced.kv_format(), "k8v4");
+        assert_eq!(balanced.max_context(), 32_768);
+        assert_eq!(balanced.kv_format(), "int8");
         assert_eq!(balanced.vram_experts_gb(), "6.0");
 
         let fast = VramProfile::from_vram_mib(16_380);
         assert_eq!(fast, VramProfile::Fast112k);
-        assert_eq!(fast.kv_format(), "k8v8");
-        assert_eq!(fast.max_context(), 114_688);
+        assert_eq!(fast.kv_format(), "int8");
+        assert_eq!(fast.max_context(), 65_536);
         assert_eq!(fast.vram_experts_gb(), "8.6");
 
         // Existing public TuningProfile ids are untouched.
@@ -1109,12 +1117,13 @@ mod tests {
             Some(compact)
         );
         assert_eq!(VramProfile::from_vram_gb(12.0), VramProfile::Balanced64k);
-        assert_eq!(VramProfile::from_vram_gb(f64::NAN), VramProfile::Compact10Gb);
+        assert_eq!(VramProfile::from_vram_gb(f64::NAN), VramProfile::Compact8Gb);
     }
 
     #[test]
     fn vram_profile_wire_formats_are_stable() {
         for (profile, wire) in [
+            (VramProfile::Compact8Gb, "compact_8gb"),
             (VramProfile::Compact10Gb, "compact_10gb"),
             (VramProfile::Balanced64k, "balanced_64k"),
             (VramProfile::Fast112k, "fast_112k"),

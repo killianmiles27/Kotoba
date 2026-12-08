@@ -12,7 +12,7 @@ import ts from "typescript";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 
-// Load src/lib/streamReducer.ts by transpiling in-memory with repo TypeScript
+// Load standalone TypeScript modules in memory with the repo compiler.
 function loadTsModule(relPath) {
   const fullPath = path.join(repoRoot, relPath);
   const source = fs.readFileSync(fullPath, "utf8");
@@ -82,6 +82,8 @@ async function runTest(name, fn) {
 }
 
 const reducer = await loadTsModule("src/lib/streamReducer.ts");
+const { WREN_DEFAULT_THEME } = await loadTsModule("src/theme/builtinThemes.ts");
+const indexCss = fs.readFileSync(path.join(repoRoot, "src/index.css"), "utf8");
 
 console.log(`Running Kotoba Frontend Property Tests (seed=0x${seed.toString(16)})`);
 
@@ -176,25 +178,32 @@ await runTest("prop_cancellation_classifier_precision", () => {
   }
 });
 
-// Property 3: Wren WCAG AA Contrast Proof (Light Ivory + Dark Nocturnal Indigo)
+// Property 3: Wren contrast and fallback token parity in both color modes.
 await runTest("prop_wren_palette_wcag_aa_contrast", () => {
   const pairs = [
-    ["Light ground vs primary ink", "#FDF9F0", "#1B3B82", 4.5],
-    ["Light ground vs secondary ink", "#FDF9F0", "#3E5588", 4.5],
-    ["Light ground vs muted ink", "#FDF9F0", "#5C6F99", 4.5],
-    ["Light rail vs rail ink", "#F8F2E4", "#1B3B82", 4.5],
-    ["Light CTA fill vs CTA ink", "#1B3B82", "#FDF9F0", 4.5],
-    ["Light danger ink vs ground", "#FDF9F0", "#9E2A2B", 4.5],
-    ["Dark ground vs primary ink", "#0D1426", "#F5EFE2", 4.5],
-    ["Dark ground vs secondary ink", "#0D1426", "#B9C6E8", 4.5],
-    ["Dark ground vs muted ink", "#0D1426", "#8C9CC2", 4.5],
-    ["Dark rail vs rail ink", "#0A1020", "#F5EFE2", 4.5],
-    ["Dark CTA fill vs CTA ink", "#2E55A8", "#F5EFE2", 4.5],
-    ["Dark accent vs ground", "#0D1426", "#6B96F0", 4.5],
+    ["bg", "ink"],
+    ["bg", "ink-secondary"],
+    ["bg", "muted"],
+    ["bg", "danger"],
+    ["bg", "accent"],
+    ["rail-bg", "rail-ink"],
+    ["rail-bg", "rail-muted"],
+    ["accent-btn", "accent-btn-ink"],
+    ["accent-btn-hover", "accent-btn-ink"],
   ];
-  for (const [label, bg, fg, min] of pairs) {
-    const ratio = contrastRatio(bg, fg);
-    assert.ok(ratio >= min, `${label}: contrast ${ratio.toFixed(2)} < ${min}`);
+  for (const [mode, tokens] of Object.entries(WREN_DEFAULT_THEME.tokens)) {
+    const palette = indexCss.match(new RegExp(`\\[data-color-mode="${mode}"\\] \\{([^}]*)\\}`));
+    assert.ok(palette, `Missing ${mode} fallback palette in src/index.css`);
+    const fallback = Object.fromEntries(
+      Array.from(palette[1].matchAll(/--([\w-]+):\s*([^;]+);/g), ([, name, value]) => [name, value.trim()]),
+    );
+    for (const [name, value] of Object.entries(tokens)) {
+      assert.equal(fallback[name], value, `${mode} --${name}: CSS and built-in theme must match`);
+    }
+    for (const [background, foreground] of pairs) {
+      const ratio = contrastRatio(fallback[background], fallback[foreground]);
+      assert.ok(ratio >= 4.5, `${mode} ${foreground} on ${background}: contrast ${ratio.toFixed(2)} < 4.5`);
+    }
   }
 });
 
@@ -203,12 +212,8 @@ await runTest("prop_wren_and_airgap_static_guardrails", () => {
   const indexHtml = fs.readFileSync(path.join(repoRoot, "index.html"), "utf8");
   assert.ok(!indexHtml.includes("fonts.googleapis.com"), "index.html must not fetch Google Fonts");
 
-  const indexCss = fs.readFileSync(path.join(repoRoot, "src/index.css"), "utf8");
   assert.ok(!/backdrop-filter\s*:/i.test(indexCss), "src/index.css must not use backdrop-filter blur");
   assert.ok(!indexCss.includes("ap-rim-spin"), "src/index.css must not contain spinning conic rim");
-  assert.ok(indexCss.includes("#fdf9f0"), "src/index.css must define Wren light ivory #fdf9f0");
-  assert.ok(indexCss.includes("#1b3b82"), "src/index.css must define Wren cobalt ink #1b3b82");
-  assert.ok(indexCss.includes("#0d1426"), "src/index.css must define Wren nocturnal indigo #0d1426");
 
   const tauriConf = JSON.parse(fs.readFileSync(path.join(repoRoot, "src-tauri/tauri.conf.json"), "utf8"));
   assert.ok(

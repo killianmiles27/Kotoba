@@ -207,6 +207,7 @@ interface KotobaState {
   showTps: boolean;
   liveTps: number | null;
   lastTps: number | null;
+  showComposerWren: boolean;
 
   // Live-browser human-help handoff (`agent://human_help_needed`)
   pendingHumanHelp: HumanHelpRequest | null;
@@ -233,6 +234,7 @@ interface KotobaState {
   /** Batched theme + mode switch: one state update, one coalesced persist. */
   setThemeAndMode: (theme: Theme, mode?: ColorMode) => Promise<void>;
   setPreviewMode: (mode: PreviewMode) => Promise<void>;
+  setShowComposerWren: (show: boolean) => void;
   setSidebarOpen: (open: boolean) => void;
   toggleSidebar: () => void;
   setActiveConversation: (id: string | null) => void;
@@ -641,6 +643,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
   skills: [],
   usageSummary: null,
   showTps: false,
+  showComposerWren: false,
   liveTps: null,
   lastTps: null,
   pendingHumanHelp: null,
@@ -673,6 +676,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
         colorMode,
         previewMode,
         showTps,
+        showComposerWren: bootstrap.settings["show_composer_wren"] === "true",
         conversations: bootstrap.conversations,
         projects: bootstrap.projects,
         artifacts: bootstrap.artifacts,
@@ -752,6 +756,9 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
       colorMode: asColorMode(settings["colorMode"]),
       previewMode: asPreviewMode(settings["previewMode"]),
       showTps: "show_tps" in settings ? settings["show_tps"] === "true" : s.showTps,
+      showComposerWren: "show_composer_wren" in settings
+        ? settings["show_composer_wren"] === "true"
+        : s.showComposerWren,
       defaultModelId: hasSavedDefault ? savedDefaultModelId : s.defaultModelId,
       selectedModelId: nextSelectedModelId,
     });
@@ -800,6 +807,11 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
     if (get().previewMode !== mode) set({ previewMode: mode });
     persistSetting("previewMode", mode);
     return Promise.resolve();
+  },
+
+  setShowComposerWren: (showComposerWren) => {
+    set({ showComposerWren });
+    persistSetting("show_composer_wren", String(showComposerWren));
   },
 
   setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
@@ -973,7 +985,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
       const result = await sendChatMessage({
         conversation_id: conversationId,
         content,
-        model_id: get().selectedModelId ? get().models.find((m) => m.id === get().selectedModelId)?.model_id : null,
+        model_id: get().selectedModelId,
         effort: get().selectedEffort,
       });
       // INV-F1: the backend can finish the turn and emit `done` *before* this
@@ -1015,6 +1027,11 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
           [conversationId]: toStreamingState(failed),
         },
       }));
+    } finally {
+      // Sending can claim pending attachments even when the turn fails.
+      void get().loadAttachments(conversationId).catch((err) =>
+        console.warn("[attachments] failed to refresh after sending", err),
+      );
     }
   },
 
