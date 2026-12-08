@@ -18,7 +18,11 @@ path = "src/main.rs"
 
 [[bin]]
 name = "kotoba-cli"
-path = "src/bin/kotoba_cli.rs"
+path = "src/cli/kotoba_cli.rs"
+required-features = ["cli"]
+
+[features]
+cli = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -626,6 +626,8 @@ async function buildCli() {
       MANIFEST,
       '--bin',
       'kotoba-cli',
+      '--features',
+      'cli',
       '--offline',
       '--message-format=json-render-diagnostics',
     ],
