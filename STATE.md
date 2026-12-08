@@ -15,3 +15,11 @@
   - **Phase 0 Full Roundtable (6/6 seats: `sol`, `opus`, `neon`, `kimi`, `step5`, `qwen4`):** `.herdr-evidence/FULL_ROUNDTABLE_SYNTHESIS.md` — all consensus P0s & P1s closed in Waves H1–H2.
   - **Blind Small Roundtable (4/4 seats: `sol`, `opus`, `kimi`, `neon`):** `.herdr-evidence/SMALL_ROUNDTABLE_SYNTHESIS.md` — **4/4 unanimous win for Candidate B** (12/12 seat×task wins, 9/9 deterministic invariants vs 1/9 for Candidate A).
   - **Dark & Light Visual QA (`scripts/qa-harness-capture.mjs` + `claude-sonnet` final critic):** `qa/wave/h3-qa-critic-final.md` — **Checks 1–5 PASS**, `static.json` **CLEAN** (16 shots, `darkBg=rgb(7,7,14)`, `lightBg=rgb(238,242,249)`, 0 console/page errors, 0 clipping/overflow).
+
+## Wren refresh handoff — 2026-12-08
+
+The working tree contains the refreshed light and dark palettes, the Wren app icon, and the optional composer wren under Settings → General. The bird is off by default. The narrow Settings tabs now wrap so all sections remain visible.
+
+The frontend property suite checks the current built-in theme against the CSS fallback and measures contrast in both modes. The production frontend build, all four property suites, and browser QA at 600px and 1280px passed. The Windows smoke test used the existing local desktop build and verified that the wren preference survives a restart and that WebView2 loads the packaged icon.
+
+Visual evidence is in `qa/wren-before-dark.png`, `qa/wren-before-light.png`, and `qa/shots/after/`. The prior cross-family regrade is in `qa/wren-herdr-visual-final.md`. The Wren refresh remains in the local working tree. Changes to the sidebar update shortcut predate this handoff.

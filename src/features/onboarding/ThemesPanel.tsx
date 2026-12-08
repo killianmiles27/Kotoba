@@ -6,10 +6,10 @@ import { downloadThemeManifest } from "../../theme/themeEngine";
 import { validateThemeManifest, type ThemeExtensionManifest } from "../../theme/themeSchema";
 
 const MODES = [
-  { id: "light" as const, label: "Light", name: "Warm Ivory Paper", paper: "#FDF9F0", ink: "#1B3B82",
-    note: "Archival paper with cobalt ink — best in a bright room." },
-  { id: "dark" as const, label: "Dark", name: "Nocturnal Indigo", paper: "#0D1426", ink: "#F5EFE2",
-    note: "Deep indigo with ivory ink — easier on the eyes at night." },
+  { id: "light" as const, label: "Light", name: "Soft Alabaster",
+    note: "Low-glare warm paper with carbon ink." },
+  { id: "dark" as const, label: "Dark", name: "Warm Graphite",
+    note: "Neutral charcoal with soft parchment text." },
 ];
 
 const card: React.CSSProperties = { backgroundColor: "var(--bg-elevated)", border: "1px solid var(--border)" };
@@ -73,7 +73,7 @@ export const ThemesPanel = React.memo(function ThemesPanel() {
     setErrorMsg(null);
     for (const custom of customThemes) await removeCustomTheme(custom.id);
     await setThemeAndMode(WREN_DEFAULT_THEME.id, "light");
-    setStatusMsg("Reset to Wren — Warm Ivory Paper.");
+    setStatusMsg("Reset to Wren — Soft Alabaster.");
   };
 
   return (
@@ -90,6 +90,7 @@ export const ThemesPanel = React.memo(function ThemesPanel() {
         {MODES.map((mode) => {
           const active = colorMode === mode.id;
           const Icon = mode.id === "light" ? Sun : Moon;
+          const swatch = WREN_DEFAULT_THEME.tokens[mode.id];
           return (
             <button
               key={mode.id} type="button" aria-pressed={active} data-testid={`appearance-mode-${mode.id}`}
@@ -108,9 +109,9 @@ export const ThemesPanel = React.memo(function ThemesPanel() {
                   </span>
                 )}
               </span>
-              <span aria-hidden="true" className="flex h-[34px] items-center gap-[8px] rounded-[5px] px-[10px]" style={{ backgroundColor: mode.paper, border: "1px solid var(--border)" }}>
-                <span className="h-[10px] w-[10px] rounded-full" style={{ backgroundColor: mode.ink }} />
-                <span className="h-[3px] w-[70%] rounded-full" style={{ backgroundColor: mode.ink, opacity: 0.55 }} />
+              <span aria-hidden="true" className="flex h-[34px] items-center gap-[8px] rounded-[5px] px-[10px]" style={{ backgroundColor: swatch.bg, border: "1px solid var(--border)" }}>
+                <span className="h-[10px] w-[10px] rounded-full" style={{ backgroundColor: swatch.ink }} />
+                <span className="h-[3px] w-[70%] rounded-full" style={{ backgroundColor: swatch["ink-secondary"] }} />
               </span>
               <span className="text-[11.5px] leading-[16px]" style={quiet}>{mode.note}</span>
             </button>
@@ -170,7 +171,7 @@ export const ThemesPanel = React.memo(function ThemesPanel() {
       </div>
 
       {errorMsg && (
-        <div role="alert" className="rounded-[5px] px-[10px] py-[7px] text-[12px] leading-[17px]" style={{ backgroundColor: "var(--danger-bg)", color: "var(--danger)", borderLeft: "2px solid var(--danger)" }}>
+        <div role="alert" className="rounded-[5px] px-[10px] py-[7px] text-[12px] leading-[17px]" style={{ backgroundColor: "var(--danger-bg)", color: "var(--danger)", border: "1px solid var(--danger)" }}>
           {errorMsg}
         </div>
       )}

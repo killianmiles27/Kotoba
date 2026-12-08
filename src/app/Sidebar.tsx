@@ -5,7 +5,6 @@ import {
   PanelLeft,
   Folder,
   Layers,
-  RefreshCw,
   Settings,
   Pin,
   Pencil,
@@ -365,7 +364,6 @@ interface SidebarProps {
   onNewChat: () => void;
   onOpenCommandPalette: () => void;
   onOpenProviders: () => void;
-  onCheckForUpdates: () => void;
   onOpenOnboarding: () => void;
 }
 
@@ -375,7 +373,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onNewChat,
   onOpenCommandPalette,
   onOpenProviders,
-  onCheckForUpdates,
   onOpenOnboarding: _onOpenOnboarding,
 }) => {
   // Granular selectors: no streaming / agent-activity subscription here, so
@@ -648,7 +645,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Primary Action + Navigation */}
       <nav aria-label="Workspace sections" className="mt-[10px] flex flex-col gap-[4px] px-[8px]">
-        {/* New session: outlined action button (distinct from active location tabs) */}
+        {/* New chat: outlined action button (distinct from active location tabs) */}
         <button
           type="button"
           onClick={onNewChat}
@@ -669,7 +666,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               style={{ color: "var(--rail-accent)" }}
               aria-hidden="true"
             />
-            <span>New session</span>
+            <span>New chat</span>
           </span>
           <kbd
             className="font-mono-code rounded-[4px] px-[5px] py-[1px] text-[10px] leading-[14px]"
@@ -837,17 +834,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
         className="flex shrink-0 flex-col gap-[2px] px-[8px] py-[8px]"
         style={{ borderTop: "1px solid var(--rail-border)" }}
       >
-        <button
-          type="button"
-          onClick={onCheckForUpdates}
-          aria-haspopup="dialog"
-          data-testid="sidebar-update-check-btn"
-          className="kt-rail-btn flex h-[36px] w-full items-center gap-[8px] px-[8px] text-left text-[12.5px] leading-[16px] font-medium"
-          style={{ color: "var(--rail-ink)" }}
-        >
-          <RefreshCw className="h-[14px] w-[14px] shrink-0" strokeWidth={1.65} aria-hidden="true" />
-          Check for updates
-        </button>
         <button
           type="button"
           onClick={onOpenProviders}

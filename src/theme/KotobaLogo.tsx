@@ -10,8 +10,7 @@ interface KotobaLogoProps {
 }
 
 /**
- * Wren Editorial Ink Mark — refined cobalt silhouette inspired by woodblock
- * bird/quill engraving. Crisp monochrome ink with zero gradients or neon.
+ * The small wren mark shares its silhouette with the desktop icon.
  */
 export const KotobaLogo: React.FC<KotobaLogoProps> = ({
   size = 24,
@@ -26,7 +25,7 @@ export const KotobaLogo: React.FC<KotobaLogoProps> = ({
     <svg
       width={size}
       height={size}
-      viewBox="0 0 24 24"
+      viewBox="0 0 48 48"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       aria-hidden="true"
@@ -38,18 +37,18 @@ export const KotobaLogo: React.FC<KotobaLogoProps> = ({
         transition: "opacity 180ms ease-out",
       }}
     >
-      {/* Perched wren silhouette in deep cobalt engraving ink */}
       <path
-        d="M4.5 17.5C7.6 16.8 10.6 14.3 12.7 10.2C13.6 8.4 15.1 7.2 17 7.1C18.3 7.0 19.3 7.6 20 8.5L21.5 8.8L20.1 9.8C19.8 11.4 19.0 13.0 17.8 14.3C15.9 16.3 13.3 17.6 10.0 18.0L7.2 19.8L6.2 18.7L8.1 17.7C6.8 17.8 5.6 17.7 4.5 17.5Z"
+        d="M2 23l8-5c1-5 5-9 10-9 6-1 10 3 12 8l11-12c2-2 4-1 3 2l-4 17c0 9-7 15-17 15-8 0-15-4-16-13z"
         fill={ink}
       />
       <path
-        d="M11.6 17.7L11.2 20.5M14.0 16.9L14.5 20.5M9.8 20.5H16.2"
+        d="m22 37-2 7h-5m15-7-1 7h5"
         stroke={ink}
-        strokeWidth="1.25"
+        strokeWidth="2.6"
         strokeLinecap="round"
+        strokeLinejoin="round"
       />
-      <circle cx="17.4" cy="8.9" r="0.85" fill={ground} />
+      <circle cx="17" cy="18" r="2.35" fill={ground} />
     </svg>
   );
 };

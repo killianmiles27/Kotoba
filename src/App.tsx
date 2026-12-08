@@ -199,7 +199,7 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<SidebarSection>("home");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"providers" | "general" | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [approvalOpen, setApprovalOpen] = useState(false);
   const [studioFullscreen, setStudioFullscreen] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
@@ -231,13 +231,8 @@ export default function App() {
   }, [captureShellInvoker]);
   const openSettings = useCallback(() => {
     captureShellInvoker();
-    setSettingsTab("providers");
+    setSettingsOpen(true);
   }, [captureShellInvoker]);
-  const openUpdateSettings = useCallback(() => {
-    captureShellInvoker();
-    setSettingsTab("general");
-    void checkForUpdates();
-  }, [captureShellInvoker, checkForUpdates]);
   const openOnboarding = useCallback(() => {
     captureShellInvoker();
     setOnboardingOpen(true);
@@ -251,7 +246,7 @@ export default function App() {
     setDeploymentProfile(profile);
   }, []);
   const toggleFocusMode = useCallback(() => setFocusMode((active) => !active), []);
-  const anyModalOpen = paletteOpen || onboardingOpen || settingsTab !== null;
+  const anyModalOpen = paletteOpen || onboardingOpen || settingsOpen;
   const workspaceObscured = anyModalOpen || approvalOpen || harnessOpen;
 
   const openArtifact = openArtifactId
@@ -504,7 +499,6 @@ export default function App() {
           onNewChat={handleNewChat}
           onOpenCommandPalette={openPalette}
           onOpenProviders={openSettings}
-          onCheckForUpdates={openUpdateSettings}
           onOpenOnboarding={openOnboarding}
         />
       )}
@@ -607,7 +601,7 @@ export default function App() {
       </div>
 
       {/* Sleek non-intrusive update pill (stable builds, silent when current) */}
-      {updateInfo?.update_available && !updateDismissed && !settingsTab && (
+      {updateInfo?.update_available && !updateDismissed && !settingsOpen && (
         <div
           data-testid="update-banner"
           role="status"
@@ -689,12 +683,11 @@ export default function App() {
           />
         </Suspense>
       )}
-      {settingsTab && (
+      {settingsOpen && (
         <Suspense fallback={null}>
           <ProviderSettingsModal
             open
-            initialTab={settingsTab}
-            onClose={() => setSettingsTab(null)}
+            onClose={() => setSettingsOpen(false)}
             onAddProvider={openOnboarding}
           />
         </Suspense>

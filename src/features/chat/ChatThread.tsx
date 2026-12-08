@@ -870,6 +870,7 @@ const InlineArtifactCard: React.FC<{ artifact: Artifact; onOpen: (id: string) =>
 
 interface UserMessageRowProps {
   msg: Message;
+  attachments: { id: string; filename: string }[];
   topGap: string;
   isRecent: boolean;
   compact: boolean;
@@ -888,6 +889,7 @@ interface UserMessageRowProps {
 
 const UserMessageRow: React.FC<UserMessageRowProps> = memo(({
   msg,
+  attachments,
   topGap,
   isRecent,
   compact,
@@ -984,6 +986,15 @@ const UserMessageRow: React.FC<UserMessageRowProps> = memo(({
                   }}
                 >
                   {tag}
+                </span>
+              ))}
+            </div>
+          )}
+          {attachments.length > 0 && (
+            <div className="mb-[4px] flex max-w-full flex-wrap justify-end gap-[4px]" aria-label="Sent attachments">
+              {attachments.map((attachment) => (
+                <span key={attachment.id} className="max-w-[240px] truncate rounded-[6px] px-[8px] py-[3px] text-[12px]" style={{ backgroundColor: "var(--bg-elevated)", border: "1px solid var(--border)", color: "var(--ink)" }} title={attachment.filename}>
+                  {attachment.filename}
                 </span>
               ))}
             </div>
@@ -1253,6 +1264,7 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
 }) => {
   const {
     artifacts,
+    attachmentsByConversation,
     conversations,
     activeConversationId,
     openArtifact,
@@ -1265,6 +1277,7 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
   } = useKotobaStore(
     useShallow((s) => ({
       artifacts: s.artifacts,
+      attachmentsByConversation: s.attachmentsByConversation,
       conversations: s.conversations,
       activeConversationId: s.activeConversationId,
       openArtifact: s.openArtifact,
@@ -1796,6 +1809,7 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
                   <UserMessageRow
                     key={msg.id}
                     msg={msg}
+                    attachments={(attachmentsByConversation[activeConversationId ?? ""] ?? []).filter((a) => (a as typeof a & { message_id?: string | null }).message_id === msg.id)}
                     topGap={topGap}
                     isRecent={isRecent}
                     compact={compact}

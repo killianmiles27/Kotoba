@@ -1006,11 +1006,11 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
             onClick={() => setPaperMode((p) => !p)}
             aria-pressed={paperMode}
             data-testid="docs-paper-toggle"
-            title={paperMode ? "Switch page to Void dark" : "Switch page to Light paper"}
+            title={paperMode ? "Match current app theme" : "Preview as print paper"}
             className="kt-btn-secondary flex h-[28px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium"
             style={{ border: "1px solid var(--border)" }}
           >
-            <span>{paperMode ? "Void page" : "Light paper"}</span>
+            <span>{paperMode ? "Theme page" : "Paper page"}</span>
           </button>
 
           <button
