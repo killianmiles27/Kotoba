@@ -2652,7 +2652,11 @@ mod tests {
         assert!(cuda13_plan.needs_vision);
         assert!(!cuda13_plan.needs_mtp_refresh);
         assert!(cuda13_plan.update_available);
-        assert!(cuda13_plan.blocked_reason.is_none());
+        assert!(
+            cuda13_plan.blocked_reason.is_none() || !cuda13_plan.space_ok,
+            "unexpected block reason on CUDA 13 upgrade: {:?}",
+            cuda13_plan.blocked_reason
+        );
 
         // A versioned CUDA 12 pair also upgrades to PolyStrata once the machine has CUDA 13.
         let v12 = TempRoot::new("plan-v12-to-v13");

@@ -3806,11 +3806,17 @@ mod tests {
                 + 1],
             "1024"
         );
+        let expected_threads = engine_threads(
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(8),
+        );
         assert_eq!(
             args[args.iter().position(|a| *a == "--threads").unwrap() + 1],
-            "5",
-            "6C/12T reference PC -> 5 threads"
+            expected_threads.to_string(),
+            "threads argument must match host CPU thread calculation"
         );
+        assert_eq!(engine_threads(12), 5, "6C/12T reference PC -> 5 threads");
         assert!(args.contains(&"--draft-head-q4"));
         assert!(!args.contains(&"--no-draft"));
         // The shard 1 GGUF path, with shard 2 auto-loaded from the same folder.
