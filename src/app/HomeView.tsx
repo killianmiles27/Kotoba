@@ -685,8 +685,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
     };
   }, [activeConversationId, loadMessages, loadAttachments]);
 
+  // Composer chips are only unsent attachments: rows already pinned to a
+  // sent message (`message_id` set) belong to the transcript, never here.
   const currentAttachments = activeConversationId
-    ? (attachmentsByConversation[activeConversationId] ?? [])
+    ? (attachmentsByConversation[activeConversationId] ?? []).filter((att) => !att.message_id)
     : [];
 
   const formatByteSize = (bytes: number): string => {
@@ -1483,7 +1485,21 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 color: "var(--ink)",
               }}
             >
-              <Paperclip className="h-[12px] w-[12px] shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              {att.image_base64 ? (
+                <img
+                  src={att.image_base64.startsWith("data:") ? att.image_base64 : `data:${att.mime_type || "image/png"};base64,${att.image_base64}`}
+                  alt=""
+                  aria-hidden="true"
+                  data-testid="attachment-thumbnail"
+                  width={28}
+                  height={28}
+                  draggable={false}
+                  className="h-[28px] w-[28px] shrink-0 rounded-[6px] object-cover"
+                  style={{ border: "1px solid var(--border)" }}
+                />
+              ) : (
+                <Paperclip className="h-[12px] w-[12px] shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              )}
               <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{att.filename}</span>
               <span className="shrink-0" style={{ color: "var(--muted)" }}>{formatByteSize(att.byte_size)}</span>
               <button

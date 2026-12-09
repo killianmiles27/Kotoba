@@ -47,6 +47,109 @@ class ChunkBoundary extends React.Component<
   }
 }
 
+/* --- Malformed-widget hardening -------------------------------------------------
+   LLM-emitted widget JSON is untrusted-shaped: it can be truncated mid-stream,
+   omit fields, or use the wrong JSON types (e.g. `"rows": "oops"`). Rendering
+   such a payload must never throw into the thread. The helpers below classify
+   unknown parsed JSON, the `useMemo` below validates the structural shape
+   before anything renders, and anything that fails validation falls back to
+   `InvalidWidgetCard` -- a non-crashing notice card that keeps the raw source
+   visible/copyable, mirroring the mermaid source-card contract. */
+type UnknownRecord = Record<string, unknown>;
+
+function isPlainRecord(value: unknown): value is UnknownRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Safe cell/datum values: primitives JSON can carry flat. Objects/arrays in a
+    cell or datum are what make downstream `.map`/recharts rendering explode,
+    so they fail validation instead. */
+function isSafeCell(value: unknown): boolean {
+  return (
+    value === null ||
+    value === undefined ||
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean"
+  );
+}
+
+function normalizeCell(value: unknown): string | number {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "boolean") return String(value);
+  // Callers only pass values already checked with isSafeCell.
+  return value as string | number;
+}
+
+/** Code/notice fallback for malformed, incomplete, or failed widgets. Shows
+    the raw source (when there is any) so the reader never loses the data. */
+const InvalidWidgetCard: React.FC<{ raw: string; message: string }> = ({ raw, message }) => {
+  const source = typeof raw === "string" ? raw : "";
+  return (
+    <div
+      className="my-[16px] overflow-hidden rounded-[10px]"
+      style={{ backgroundColor: "var(--code-bg)", border: "1px solid var(--border)" }}
+      data-testid="kotoba-widget-invalid"
+    >
+      <div
+        className="flex flex-wrap items-center gap-[7px] px-[12px] py-[8px]"
+        style={{ backgroundColor: "var(--surface-solid)", borderBottom: "1px solid var(--border)" }}
+      >
+        <BarChart3 className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} style={{ color: "var(--danger)" }} aria-hidden="true" />
+        <span
+          className="font-mono-code text-[10.5px] leading-[14px] uppercase tracking-[0.08em]"
+          style={{ color: "var(--danger)" }}
+          role="status"
+        >
+          Widget unavailable
+        </span>
+        <span className="text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
+          {message}
+        </span>
+      </div>
+      {source.trim() ? (
+        <pre className="font-mono-code max-h-[320px] overflow-auto p-[12px] text-[12.5px] leading-[19px]">
+          <code>{source}</code>
+        </pre>
+      ) : null}
+    </div>
+  );
+};
+
+/* Local boundary around the whole widget render: validation keeps malformed
+   JSON out, but any residual render-time throw (recharts internals, an exotic
+   payload shape, a store error) is contained here as a notice card instead of
+   unmounting the surrounding thread. Resets when `raw` changes so a later,
+   well-formed widget in the same slot can render again. */
+class WidgetErrorBoundary extends React.Component<
+  { children: React.ReactNode; raw: string },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  componentDidCatch(error: unknown, info: React.ErrorInfo) {
+    console.error("[Kotoba] Widget render failed; showing widget source instead.", error, info);
+  }
+
+  componentDidUpdate(prevProps: { raw: string }) {
+    if (prevProps.raw !== this.props.raw && this.state.failed) {
+      this.setState({ failed: false });
+    }
+  }
+
+  render() {
+    return this.state.failed ? (
+      <InvalidWidgetCard raw={this.props.raw} message="render error - source shown instead" />
+    ) : (
+      this.props.children
+    );
+  }
+}
+
 /** Shared frame chrome so placeholders and real widgets occupy identical space. */
 const FRAME_STYLE: React.CSSProperties = {
   backgroundColor: "var(--surface-solid)",
@@ -124,7 +227,7 @@ const MermaidSourceCard: React.FC<{ code: string; failed: boolean; waiting: bool
 // selector returns a stable action / primitive, so unrelated store changes
 // (including 60fps stream deltas) never re-render this component. memo()
 // below additionally skips re-renders when the widget JSON is unchanged.
-export const WidgetRenderer: React.FC<{ raw: string }> = memo(({ raw }) => {
+const WidgetRendererInner: React.FC<{ raw: string }> = memo(({ raw }) => {
   const createNewArtifact = useKotobaStore((s) => s.createNewArtifact);
   const activeConversationId = useKotobaStore((s) => s.activeConversationId);
   const [sortCol, setSortCol] = useState<number | null>(null);
@@ -132,15 +235,92 @@ export const WidgetRenderer: React.FC<{ raw: string }> = memo(({ raw }) => {
   const plotRef = useRef<HTMLDivElement | null>(null);
 
   const spec = useMemo<WidgetSpec | null>(() => {
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(raw) as WidgetSpec;
-      if (parsed && (parsed.type === "chart" || parsed.type === "table")) {
-        return parsed;
-      }
-      return null;
+      parsed = JSON.parse(raw);
     } catch {
       return null;
     }
+    if (!isPlainRecord(parsed)) return null;
+
+    if (parsed.type === "table") {
+      // Structural checks first: missing/wrong-typed columns|rows is the
+      // classic partial-LLM-JSON failure and must not reach `.map`/`.length`.
+      if (!Array.isArray(parsed.columns) || !Array.isArray(parsed.rows)) return null;
+      if (parsed.columns.length === 0) return null;
+      if (
+        !parsed.columns.every(
+          (c) => typeof c === "string" || typeof c === "number" || typeof c === "boolean",
+        )
+      ) {
+        return null;
+      }
+      if (!parsed.rows.every((r) => Array.isArray(r) && r.every(isSafeCell))) return null;
+      return {
+        type: "table",
+        title: typeof parsed.title === "string" ? parsed.title : undefined,
+        columns: parsed.columns.map((c) => String(c)),
+        rows: parsed.rows.map((r) => (r as unknown[]).map(normalizeCell)),
+      };
+    }
+
+    if (parsed.type === "chart") {
+      if (!Array.isArray(parsed.data) || parsed.data.length === 0) return null;
+      if (typeof parsed.xKey !== "string" || parsed.xKey.length === 0) return null;
+      if (parsed.series !== undefined && !Array.isArray(parsed.series)) return null;
+      if (
+        Array.isArray(parsed.series) &&
+        !parsed.series.every(
+          (s) =>
+            isPlainRecord(s) &&
+            typeof s.key === "string" &&
+            s.key.length > 0 &&
+            (s.label === undefined || typeof s.label === "string") &&
+            (s.color === undefined || typeof s.color === "string"),
+        )
+      ) {
+        return null;
+      }
+      if (
+        !parsed.data.every(
+          (d) =>
+            isPlainRecord(d) &&
+            Object.values(d).every(
+              (v) => isSafeCell(v) && (typeof v !== "number" || Number.isFinite(v)),
+            ),
+        )
+      ) {
+        return null;
+      }
+      const chartType: ChartWidgetSpec["chartType"] =
+        parsed.chartType === "line" || parsed.chartType === "area" || parsed.chartType === "pie"
+          ? parsed.chartType
+          : "bar";
+      return {
+        type: "chart",
+        chartType,
+        title: typeof parsed.title === "string" ? parsed.title : undefined,
+        xKey: parsed.xKey,
+        series: Array.isArray(parsed.series)
+          ? parsed.series.map((s) => {
+              const rec = s as UnknownRecord;
+              return {
+                key: rec.key as string,
+                label: rec.label as string | undefined,
+                color: rec.color as string | undefined,
+              };
+            })
+          : [],
+        data: parsed.data.map((d) => {
+          const rec = d as UnknownRecord;
+          const out: Record<string, string | number> = {};
+          for (const [k, v] of Object.entries(rec)) out[k] = normalizeCell(v);
+          return out;
+        }),
+      };
+    }
+
+    return null;
   }, [raw]);
 
   /* Only fetch the chart vendor when the plot box is close to the viewport.
@@ -149,19 +329,9 @@ export const WidgetRenderer: React.FC<{ raw: string }> = memo(({ raw }) => {
   const chartOnScreen = useOnScreen(plotRef);
 
   if (!spec) {
-    return (
-      <div
-        className="my-[12px] flex items-center gap-[8px] rounded-[8px] px-[12px] py-[10px] text-[12px] leading-[16px]"
-        style={{
-          backgroundColor: "var(--surface)",
-          border: "1px solid var(--border)",
-          color: "var(--muted)",
-        }}
-      >
-        <BarChart3 className="h-4 w-4 shrink-0" strokeWidth={1.75} style={{ color: "var(--accent)" }} aria-hidden="true" />
-        <span>Preparing interactive widget…</span>
-      </div>
-    );
+    // Malformed/incomplete JSON (including a still-streaming partial payload):
+    // never throw or spin forever -- show the source in a notice card.
+    return <InvalidWidgetCard raw={raw} message="incomplete or malformed widget data" />;
   }
 
   const openDataInSheets = async (title: string, headers: string[], dataRows: string[][]) => {
@@ -177,14 +347,30 @@ export const WidgetRenderer: React.FC<{ raw: string }> = memo(({ raw }) => {
 
   if (spec.type === "chart") {
     const chartType = spec.chartType ?? "bar";
-    const series: ChartSeries[] = spec.series?.length ? spec.series : [{ key: "value", label: "Value" }];
+    // Validation already guarantees these shapes; re-check defensively so no
+    // downstream `.map` can throw on an exotic payload.
+    const validSeries = (Array.isArray(spec.series) ? spec.series : []).filter(
+      (s) => isPlainRecord(s) && typeof s.key === "string" && s.key.length > 0,
+    );
+    const series: ChartSeries[] = validSeries.length
+      ? validSeries.map((s) => ({
+          key: s.key,
+          label: typeof s.label === "string" && s.label ? s.label : undefined,
+          color: typeof s.color === "string" && s.color ? s.color : undefined,
+        }))
+      : [{ key: "value", label: "Value" }];
+    const safeData = Array.isArray(spec.data) ? spec.data : [];
+    const safeXKey = typeof spec.xKey === "string" && spec.xKey ? spec.xKey : "value";
 
     const handleOpenInSheets = () => {
-      const headers = [spec.xKey, ...series.map((s) => s.label || s.key)];
-      const rows = spec.data.map((d) => [
-        String(d[spec.xKey] ?? ""),
-        ...series.map((s) => String(d[s.key] ?? "")),
-      ]);
+      const headers = [safeXKey, ...series.map((s) => s.label || s.key)];
+      const rows = safeData.map((d) => {
+        const datum = isPlainRecord(d) ? d : {};
+        return [
+          String(datum[safeXKey] ?? ""),
+          ...series.map((s) => String(datum[s.key] ?? "")),
+        ];
+      });
       void openDataInSheets(spec.title || "Chart Data", headers, rows);
     };
 
@@ -244,11 +430,18 @@ export const WidgetRenderer: React.FC<{ raw: string }> = memo(({ raw }) => {
     );
   }
 
-  const sortedRows = [...spec.rows];
+  // Validation already guarantees array shapes; re-check defensively.
+  const safeColumns: string[] = (Array.isArray(spec.columns) ? spec.columns : []).map((c) =>
+    String(c ?? ""),
+  );
+  const safeRows: (string | number)[][] = (Array.isArray(spec.rows) ? spec.rows : []).map((r) =>
+    Array.isArray(r) ? r.map(normalizeCell) : [],
+  );
+  const sortedRows = [...safeRows];
   if (sortCol !== null) {
     sortedRows.sort((a, b) => {
-      const av = a[sortCol] ?? "";
-      const bv = b[sortCol] ?? "";
+      const av = (Array.isArray(a) ? a[sortCol] : undefined) ?? "";
+      const bv = (Array.isArray(b) ? b[sortCol] : undefined) ?? "";
       const an = Number(av);
       const bn = Number(bv);
       const cmp =
@@ -286,7 +479,7 @@ export const WidgetRenderer: React.FC<{ raw: string }> = memo(({ raw }) => {
             className="font-mono-code tabular-nums shrink-0 text-[10px] leading-[14px] uppercase tracking-[0.09em]"
             style={{ color: "var(--muted)" }}
           >
-            {spec.rows.length}×{spec.columns.length}
+            {safeRows.length}×{safeColumns.length}
           </span>
         </span>
         <button
@@ -294,8 +487,8 @@ export const WidgetRenderer: React.FC<{ raw: string }> = memo(({ raw }) => {
           onClick={() =>
             void openDataInSheets(
               spec.title || "Table Data",
-              spec.columns,
-              spec.rows.map((r) => r.map(String)),
+              safeColumns,
+              safeRows.map((r) => r.map(String)),
             )
           }
           className="kt-btn-secondary flex h-[26px] shrink-0 items-center gap-[5px] px-[7px] text-[11.5px] leading-[16px] font-medium"
@@ -309,11 +502,11 @@ export const WidgetRenderer: React.FC<{ raw: string }> = memo(({ raw }) => {
         <table className="w-full border-collapse text-[13px] leading-[18px]">
           <thead>
             <tr style={{ backgroundColor: "var(--surface-2)" }}>
-              {spec.columns.map((col, idx) => {
+              {safeColumns.map((col, idx) => {
                 const isSorted = sortCol === idx;
                 return (
                   <th
-                    key={col}
+                    key={`${col}-${idx}`}
                     className="h-[34px] px-[11px] text-left text-[11px] leading-[16px] font-semibold"
                     style={{
                       borderBottom: "1px solid var(--border-strong)",
@@ -381,6 +574,15 @@ export const WidgetRenderer: React.FC<{ raw: string }> = memo(({ raw }) => {
     </div>
   );
 });
+
+/** Public widget entry point: validated inner render inside a local error
+ *  boundary, so one bad widget degrades to a notice card and never crashes
+ *  the surrounding chat thread. */
+export const WidgetRenderer: React.FC<{ raw: string }> = memo(({ raw }) => (
+  <WidgetErrorBoundary raw={raw}>
+    <WidgetRendererInner raw={raw} />
+  </WidgetErrorBoundary>
+));
 
 /* Mermaid cards are usually several screens tall once rendered, and every one
    in the transcript would otherwise start its own render pass on mount. The

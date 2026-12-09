@@ -571,6 +571,8 @@ export async function onAgentUi(
 export interface Attachment {
   id: string;
   conversation_id: string | null;
+  /** Owning message once sent; null/absent while still a composer chip. */
+  message_id?: string | null;
   project_id: string | null;
   filename: string;
   mime_type: string;
@@ -620,6 +622,7 @@ export async function attachFileBytes(
     const attachment: Attachment = {
       id: uid(),
       conversation_id: conversationId,
+      message_id: null,
       project_id: null,
       filename: name,
       mime_type: mime,

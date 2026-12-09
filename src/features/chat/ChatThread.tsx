@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, memo, useCallback, useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
@@ -45,6 +45,19 @@ const ORBIT_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
 
 /** Stable empty-artifacts identity so memoized rows never break on render. */
 const EMPTY_ARTIFACTS: Artifact[] = [];
+
+/** Minimal attachment shape a user row renders (id + filename). */
+interface RowAttachment {
+  id: string;
+  filename: string;
+}
+
+/**
+ * Stable empty-attachments identity: user rows with no attachments all share
+ * this one array, so memo() is not invalidated by a fresh `[]` (or a fresh
+ * `.filter(...)` result) on every streaming render.
+ */
+const EMPTY_ATTACHMENTS: RowAttachment[] = [];
 
 function parseToolCalls(json: string | null): ToolCallRecord[] {
   if (!json) return [];
@@ -617,6 +630,215 @@ function sanitizeExternalHttpUrl(raw: string | undefined): string | null {
   }
 }
 
+const REMARK_PLUGINS = [remarkGfm, remarkMath];
+const REHYPE_PLUGINS = [rehypeKatex];
+
+/**
+ * react-markdown component map, hoisted to module scope. Every renderer
+ * closes over only module-level helpers/components (never RichMarkdown
+ * props), so one stable identity serves every render: react-markdown no
+ * longer rebuilds its remark/rehype pipeline and component map on every
+ * streaming flush.
+ */
+const MARKDOWN_COMPONENTS: Components = {
+  h1: ({ children }) => (
+    <h1 className="mb-[10px] mt-[26px] text-[22px] leading-[29px] font-semibold tracking-[-0.02em] first:mt-0">
+      {children}
+    </h1>
+  ),
+  h2: ({ children }) => (
+    <h2 className="mb-[8px] mt-[24px] text-[18px] leading-[25px] font-semibold tracking-[-0.012em] first:mt-0">
+      {children}
+    </h2>
+  ),
+  h3: ({ children }) => (
+    <h3 className="mb-[6px] mt-[20px] text-[15.5px] leading-[22px] font-semibold tracking-[-0.005em] first:mt-0">
+      {children}
+    </h3>
+  ),
+  h4: ({ children }) => (
+    <h4
+      className="font-mono-code mb-[6px] mt-[18px] text-[11.5px] leading-[16px] font-semibold uppercase tracking-[0.08em] first:mt-0"
+      style={{ color: "var(--ink-secondary)" }}
+    >
+      {children}
+    </h4>
+  ),
+  p: ({ children }) => <p className="mb-[14px] last:mb-0">{children}</p>,
+  strong: ({ children }) => <strong className="font-semibold">{children}</strong>,
+  a: ({ href, children }) => {
+    const isLocalFile = Boolean(
+      href && (/^[a-zA-Z]:[\\/]/.test(href) || href.startsWith("file://") || href.startsWith("/Users/")),
+    );
+    const externalUrl = isLocalFile ? null : sanitizeExternalHttpUrl(href);
+    // Malformed http(s) hrefs (embedded credentials, control chars)
+    // are still intercepted so they can never reach a webview window.
+    const looksExternal = Boolean(href && /^https?:\/\//i.test(href.trim()));
+    const interceptClick = Boolean(isLocalFile || externalUrl || looksExternal);
+    return (
+      <a
+        href={href}
+        target={interceptClick ? undefined : "_blank"}
+        rel={interceptClick ? undefined : "noreferrer"}
+        onClick={
+          interceptClick
+            ? (e) => {
+                e.preventDefault();
+                if (isLocalFile && href) {
+                  const cleanPath = href.replace(/^file:\/\/\/?/i, "");
+                  void openPathInDefaultApp(decodeURIComponent(cleanPath));
+                } else if (externalUrl) {
+                  void openExternalUrl(externalUrl).catch(() => undefined);
+                }
+              }
+            : undefined
+        }
+        className="underline decoration-[1px] underline-offset-[3px] transition-colors hover:decoration-2"
+        style={{ color: "var(--accent)" }}
+      >
+        {children}
+      </a>
+    );
+  },
+  hr: () => (
+    <hr
+      className="my-[22px] h-px w-full border-0"
+      style={{
+        background:
+          "linear-gradient(to right, transparent, var(--border-strong) 18%, var(--border-strong) 82%, transparent)",
+      }}
+    />
+  ),
+  ul: ({ children }) => (
+    <ul className="mb-[14px] list-disc space-y-[6px] pl-[21px] last:mb-0">{children}</ul>
+  ),
+  ol: ({ children }) => (
+    <ol className="mb-[14px] list-decimal space-y-[6px] pl-[21px] last:mb-0">{children}</ol>
+  ),
+  li: ({ children }) => (
+    <li className="pl-[2px] [&>p:last-child]:mb-0">{children}</li>
+  ),
+  blockquote: ({ children }) => (
+    <blockquote
+      className="my-[16px] border-l-2 py-[1px] pl-[15px] italic"
+      style={{
+        borderColor: "var(--accent)",
+        color: "var(--ink-secondary)",
+      }}
+    >
+      {children}
+    </blockquote>
+  ),
+  pre: ({ children }) => {
+    // Safe guard: the only-child helper throws unless there is exactly
+    // one child; take the first child (if any) instead.
+    const childArray = React.Children.toArray(children);
+    const child = childArray[0];
+    const childProps = React.isValidElement(child)
+      ? (child.props as {
+          className?: string;
+          children?: React.ReactNode;
+        })
+      : null;
+    const cls = childProps?.className ?? "";
+    const rawText = String(
+      childProps?.children ?? (typeof child === "string" ? child : ""),
+    ).replace(/\n$/, "");
+    if (cls.includes("language-kotoba-widget")) {
+      return <WidgetRenderer raw={rawText.trim()} />;
+    }
+    if (cls.includes("language-mermaid")) {
+      return <MermaidBlock code={rawText.trim()} />;
+    }
+    const langMatch = cls.match(/language-([a-zA-Z0-9_-]+)/);
+    // Bare fenced block (\`\`\` with no language): the code renderer
+    // below already styled this child as inline code (border,
+    // padding, background) because it saw no language- class.
+    // Re-render its contents as a plain <code> inside CodeBlock's
+    // <pre> so it does not get double-boxed inline treatment.
+    const body =
+      !langMatch && childProps && childArray.length === 1 ? (
+        <code>{childProps.children}</code>
+      ) : (
+        children
+      );
+    return (
+      <CodeBlock language={langMatch?.[1] ?? "text"} code={rawText}>
+        {body}
+      </CodeBlock>
+    );
+  },
+  code: ({ className, children, ...props }) => {
+    const isBlock = Boolean(className?.includes("language-"));
+    if (isBlock) {
+      return (
+        <code className={className} {...props}>
+          {children}
+        </code>
+      );
+    }
+    return (
+      <code
+        className="font-mono-code rounded-[4px] px-[5px] py-[1.5px] text-[13px] leading-[20px]"
+        style={{
+          backgroundColor: "var(--code-bg)",
+          border: "1px solid var(--border)",
+          color: "var(--ink)",
+        }}
+        {...props}
+      >
+        {children}
+      </code>
+    );
+  },
+  table: ({ children }) => (
+    <div
+      className="my-[16px] overflow-x-auto rounded-[9px]"
+      style={{
+        border: "1px solid var(--border)",
+        backgroundColor: "var(--surface-solid)",
+      }}
+    >
+      <table className="w-full border-collapse text-[13px] leading-[20px]">
+        {children}
+      </table>
+    </div>
+  ),
+  thead: ({ children }) => (
+    <thead style={{ backgroundColor: "var(--surface-2)" }}>{children}</thead>
+  ),
+  th: ({ children }) => (
+    <th
+      className="font-mono-code h-[34px] px-[11px] py-[6px] text-left text-[11px] leading-[16px] font-semibold uppercase tracking-[0.05em] last:border-r-0"
+      style={{
+        backgroundColor: "var(--surface-2)",
+        borderBottom: "1px solid var(--border-strong)",
+        borderRight: "1px solid var(--border)",
+        color: "var(--ink-secondary)",
+      }}
+    >
+      {children}
+    </th>
+  ),
+  td: ({ children }) => {
+    const numeric = isNumericCell(children);
+    return (
+      <td
+        className={`px-[11px] py-[7px] align-top last:border-r-0 ${
+          numeric ? "font-mono-code tabular-nums text-right" : "text-left"
+        }`}
+        style={{
+          borderBottom: "1px solid var(--border)",
+          borderRight: "1px solid var(--border)",
+          color: numeric ? "var(--ink)" : "var(--ink-secondary)",
+        }}
+      >
+        {children}
+      </td>
+    );
+  },
+};
+
 /**
  * Rich markdown, isolated behind memo() so it re-parses only when the
  * *displayed* text (or streaming flag) actually changes. The wrapper
@@ -631,187 +853,9 @@ const RichMarkdown: React.FC<{ text: string; streaming: boolean }> = memo(({
   return (
     <>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[rehypeKatex]}
-        components={{
-          h1: ({ children }) => (
-            <h1 className="mb-[10px] mt-[26px] text-[22px] leading-[29px] font-semibold tracking-[-0.02em] first:mt-0">
-              {children}
-            </h1>
-          ),
-          h2: ({ children }) => (
-            <h2 className="mb-[8px] mt-[24px] text-[18px] leading-[25px] font-semibold tracking-[-0.012em] first:mt-0">
-              {children}
-            </h2>
-          ),
-          h3: ({ children }) => (
-            <h3 className="mb-[6px] mt-[20px] text-[15.5px] leading-[22px] font-semibold tracking-[-0.005em] first:mt-0">
-              {children}
-            </h3>
-          ),
-          h4: ({ children }) => (
-            <h4
-              className="font-mono-code mb-[6px] mt-[18px] text-[11.5px] leading-[16px] font-semibold uppercase tracking-[0.08em] first:mt-0"
-              style={{ color: "var(--ink-secondary)" }}
-            >
-              {children}
-            </h4>
-          ),
-          p: ({ children }) => <p className="mb-[14px] last:mb-0">{children}</p>,
-          strong: ({ children }) => <strong className="font-semibold">{children}</strong>,
-          a: ({ href, children }) => {
-            const isLocalFile = Boolean(
-              href && (/^[a-zA-Z]:[\\/]/.test(href) || href.startsWith("file://") || href.startsWith("/Users/")),
-            );
-            const externalUrl = isLocalFile ? null : sanitizeExternalHttpUrl(href);
-            // Malformed http(s) hrefs (embedded credentials, control chars)
-            // are still intercepted so they can never reach a webview window.
-            const looksExternal = Boolean(href && /^https?:\/\//i.test(href.trim()));
-            const interceptClick = Boolean(isLocalFile || externalUrl || looksExternal);
-            return (
-              <a
-                href={href}
-                target={interceptClick ? undefined : "_blank"}
-                rel={interceptClick ? undefined : "noreferrer"}
-                onClick={
-                  interceptClick
-                    ? (e) => {
-                        e.preventDefault();
-                        if (isLocalFile && href) {
-                          const cleanPath = href.replace(/^file:\/\/\/?/i, "");
-                          void openPathInDefaultApp(decodeURIComponent(cleanPath));
-                        } else if (externalUrl) {
-                          void openExternalUrl(externalUrl).catch(() => undefined);
-                        }
-                      }
-                    : undefined
-                }
-                className="underline decoration-[1px] underline-offset-[3px] transition-colors hover:decoration-2"
-                style={{ color: "var(--accent)" }}
-              >
-                {children}
-              </a>
-            );
-          },
-          hr: () => (
-            <hr
-              className="my-[22px] h-px w-full border-0"
-              style={{
-                background:
-                  "linear-gradient(to right, transparent, var(--border-strong) 18%, var(--border-strong) 82%, transparent)",
-              }}
-            />
-          ),
-          ul: ({ children }) => (
-            <ul className="mb-[14px] list-disc space-y-[6px] pl-[21px] last:mb-0">{children}</ul>
-          ),
-          ol: ({ children }) => (
-            <ol className="mb-[14px] list-decimal space-y-[6px] pl-[21px] last:mb-0">{children}</ol>
-          ),
-          li: ({ children }) => (
-            <li className="pl-[2px] [&>p:last-child]:mb-0">{children}</li>
-          ),
-          blockquote: ({ children }) => (
-            <blockquote
-              className="my-[16px] border-l-2 py-[1px] pl-[15px] italic"
-              style={{
-                borderColor: "var(--accent)",
-                color: "var(--ink-secondary)",
-              }}
-            >
-              {children}
-            </blockquote>
-          ),
-          pre: ({ children }) => {
-            const child = React.Children.only(children) as React.ReactElement<{
-              className?: string;
-              children?: React.ReactNode;
-            }> | null;
-            const cls = child?.props?.className ?? "";
-            const rawText = String(child?.props?.children ?? "").replace(/\n$/, "");
-            if (cls.includes("language-kotoba-widget")) {
-              return <WidgetRenderer raw={rawText.trim()} />;
-            }
-            if (cls.includes("language-mermaid")) {
-              return <MermaidBlock code={rawText.trim()} />;
-            }
-            const langMatch = cls.match(/language-([a-zA-Z0-9_-]+)/);
-            return (
-              <CodeBlock language={langMatch?.[1] ?? "text"} code={rawText}>
-                {children}
-              </CodeBlock>
-            );
-          },
-          code: ({ className, children, ...props }) => {
-            const isBlock = Boolean(className?.includes("language-"));
-            if (isBlock) {
-              return (
-                <code className={className} {...props}>
-                  {children}
-                </code>
-              );
-            }
-            return (
-              <code
-                className="font-mono-code rounded-[4px] px-[5px] py-[1.5px] text-[13px] leading-[20px]"
-                style={{
-                  backgroundColor: "var(--code-bg)",
-                  border: "1px solid var(--border)",
-                  color: "var(--ink)",
-                }}
-                {...props}
-              >
-                {children}
-              </code>
-            );
-          },
-          table: ({ children }) => (
-            <div
-              className="my-[16px] overflow-x-auto rounded-[9px]"
-              style={{
-                border: "1px solid var(--border)",
-                backgroundColor: "var(--surface-solid)",
-              }}
-            >
-              <table className="w-full border-collapse text-[13px] leading-[20px]">
-                {children}
-              </table>
-            </div>
-          ),
-          thead: ({ children }) => (
-            <thead style={{ backgroundColor: "var(--surface-2)" }}>{children}</thead>
-          ),
-          th: ({ children }) => (
-            <th
-              className="font-mono-code h-[34px] px-[11px] py-[6px] text-left text-[11px] leading-[16px] font-semibold uppercase tracking-[0.05em] last:border-r-0"
-              style={{
-                backgroundColor: "var(--surface-2)",
-                borderBottom: "1px solid var(--border-strong)",
-                borderRight: "1px solid var(--border)",
-                color: "var(--ink-secondary)",
-              }}
-            >
-              {children}
-            </th>
-          ),
-          td: ({ children }) => {
-            const numeric = isNumericCell(children);
-            return (
-              <td
-                className={`px-[11px] py-[7px] align-top last:border-r-0 ${
-                  numeric ? "font-mono-code tabular-nums text-right" : "text-left"
-                }`}
-                style={{
-                  borderBottom: "1px solid var(--border)",
-                  borderRight: "1px solid var(--border)",
-                  color: numeric ? "var(--ink)" : "var(--ink-secondary)",
-                }}
-              >
-                {children}
-              </td>
-            );
-          },
-        }}
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
+        components={MARKDOWN_COMPONENTS}
       >
         {text}
       </ReactMarkdown>
@@ -899,7 +943,7 @@ const InlineArtifactCard: React.FC<{ artifact: Artifact; onOpen: (id: string) =>
 
 interface UserMessageRowProps {
   msg: Message;
-  attachments: { id: string; filename: string }[];
+  attachments: RowAttachment[];
   topGap: string;
   isRecent: boolean;
   compact: boolean;
@@ -1343,6 +1387,29 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
     );
     return filtered.length > 0 ? filtered : EMPTY_ARTIFACTS;
   }, [artifacts, activeConversationId]);
+  // Pre-group this conversation's attachments by owning message once per
+  // attachments change, instead of allocating a `.filter(...)` array inline
+  // for every user row on every render (which defeated UserMessageRow's
+  // memo() on every ~60fps streaming flush). Rows without attachments fall
+  // back to the module-stable EMPTY_ATTACHMENTS.
+  const attachmentsByMessageId = useMemo(() => {
+    const byMessageId = new Map<string, RowAttachment[]>();
+    const convAttachments = activeConversationId
+      ? attachmentsByConversation[activeConversationId]
+      : undefined;
+    if (convAttachments) {
+      for (const attachment of convAttachments) {
+        const messageId = (
+          attachment as typeof attachment & { message_id?: string | null }
+        ).message_id;
+        if (!messageId) continue;
+        const existing = byMessageId.get(messageId);
+        if (existing) existing.push(attachment);
+        else byMessageId.set(messageId, [attachment]);
+      }
+    }
+    return byMessageId;
+  }, [attachmentsByConversation, activeConversationId]);
   const activeModelName =
     models.find((m) => m.id === selectedModelId)?.display_name ?? "Kotoba";
   const conversationTitle =
@@ -1646,7 +1713,14 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
   const handleExport = () => {
     const lines: string[] = [`# ${conversationTitle}`, "", "_Exported from Kotoba_", ""];
     messages.forEach((m) => {
-      lines.push(m.role === "user" ? "## User" : "## Kotoba", "", m.content, "");
+      // Strip raw internal transport tags ([PLAN_MODE] / [Deep Research Mode])
+      // so the exported Markdown reads like the clean chips shown in the UI.
+      lines.push(
+        m.role === "user" ? "## User" : "## Kotoba",
+        "",
+        splitModeTags(m.content).body,
+        "",
+      );
       if (m.thinking) {
         lines.push("<details><summary>Thinking</summary>", "", m.thinking, "", "</details>", "");
       }
@@ -1838,7 +1912,7 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
                   <UserMessageRow
                     key={msg.id}
                     msg={msg}
-                    attachments={(attachmentsByConversation[activeConversationId ?? ""] ?? []).filter((a) => (a as typeof a & { message_id?: string | null }).message_id === msg.id)}
+                    attachments={attachmentsByMessageId.get(msg.id) ?? EMPTY_ATTACHMENTS}
                     topGap={topGap}
                     isRecent={isRecent}
                     compact={compact}

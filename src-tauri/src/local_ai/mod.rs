@@ -201,6 +201,9 @@ pub struct LocalAiStatus {
     pub driver_supported: bool,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// True when the on-demand picture reader (+ projector) is installed.
+    #[serde(default)]
+    pub vision_ready: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,11 +426,15 @@ pub fn detect_gpu_driver() -> GpuDriverInfo {
 pub struct ResolvedLocalPaths {
     pub managed_root: PathBuf,
     pub engine_exe: Option<PathBuf>,
+    /// `strata-vision.exe` beside the engine: the on-demand picture reader.
+    pub vision_exe: Option<PathBuf>,
     pub control_dir: Option<PathBuf>,
     pub python_exe: Option<PathBuf>,
     pub model_file: Option<PathBuf>,
     pub drafter_file: Option<PathBuf>,
     pub ple_file: Option<PathBuf>,
+    /// `mmproj-BF16.gguf` beside the weights: the reader's encoder.
+    pub mmproj_file: Option<PathBuf>,
     pub tokenizer_dir: Option<PathBuf>,
     pub reused_existing: bool,
     pub install_layout: InstallLayout,
@@ -452,6 +459,42 @@ impl ResolvedLocalPaths {
 
     pub fn runtime_pair_complete(&self) -> bool {
         self.engine_exe.is_some() && self.control_dir.is_some() && self.python_exe.is_some()
+    }
+
+    /// True when these paths run PolyStrata (the GGUF engine).
+    pub fn polystrata(&self) -> bool {
+        self.engine_exe
+            .as_deref()
+            .map(managed::is_polystrata_engine)
+            .unwrap_or(false)
+    }
+
+    /// Engine kind token for cache keys: `polystrata` vs `q4-lite`
+    /// (legacy `.strata` engine), with `inkling` for the v0.1.4 install.
+    pub fn engine_kind(&self) -> &'static str {
+        if self.polystrata() {
+            "polystrata"
+        } else if self.legacy_inkling {
+            "inkling"
+        } else {
+            "q4-lite"
+        }
+    }
+
+    /// True when the on-demand picture reader and its projector are both
+    /// installed, so images can be read.
+    pub fn vision_ready(&self) -> bool {
+        self.vision_exe.is_some() && self.mmproj_file.is_some()
+    }
+
+    /// True when this runtime has a speculative draft layer: PolyStrata's
+    /// GGUF build bakes the Dec 7/8 `blk.40` head into shard 1 (no sidecar),
+    /// the legacy engines need a verified `.strata`/`dflash2` file.
+    pub fn mtp_available(&self) -> bool {
+        if self.legacy_inkling {
+            return self.drafter_file.is_some();
+        }
+        self.polystrata() || self.drafter_file.is_some()
     }
 
     /// Model id matching the active runtime family.
@@ -527,42 +570,50 @@ pub fn resolve_local_paths_in(root: &Path, custom_dir: Option<&Path>) -> Resolve
     if let Some(custom) = custom_dir {
         let (control, python) = resolve_control(custom.join("control"));
         if let (Some(control), Some(python)) = (control, python) {
-            let qwen_engine = custom.join("qwen4-engine").join(managed::ENGINE_EXE_NAME);
+            let qwen_engine_dir = custom.join("qwen4-engine");
+            let qwen_engine = managed::engine_exe_in(&qwen_engine_dir);
             let ink_engine = custom
                 .join(managed::LEGACY_INKLING_ENGINE_SUBDIR)
                 .join(managed::LEGACY_INKLING_ENGINE_EXE);
+            // A custom folder may hold either family: a legacy `.strata`
+            // install (`strata-q4-lite.exe` + `*.strata`) or the shipped
+            // PolyStrata GGUF pair. Resolve the names the engine can load.
+            let qwen_family = managed::WeightFamily::for_engine(qwen_engine.as_deref());
             let qwen_model = custom
                 .join(managed::MODEL_SUBDIR)
-                .join(managed::WEIGHTS_FILE_NAME);
+                .join(qwen_family.weights_file_name());
             let ple = custom
                 .join(managed::MODEL_SUBDIR)
-                .join(managed::PLE_ARTIFACT.local_name);
+                .join(qwen_family.ple_file_name());
+            let mmproj = custom
+                .join(managed::MODEL_SUBDIR)
+                .join(managed::MMPROJ_FILE_NAME);
             let tokenizer = custom.join(managed::TOKENIZER_SUBDIR);
             let mtp = custom
                 .join(managed::MODEL_SUBDIR)
                 .join(managed::MTP_FILE_NAME);
-            if qwen_engine.is_file()
-                && qwen_model.is_file()
-                && ple.is_file()
-                && qwen_tokenizer_complete(&tokenizer)
-            {
-                return ResolvedLocalPaths {
-                    managed_root: custom.to_path_buf(),
-                    engine_exe: Some(qwen_engine),
-                    control_dir: Some(control),
-                    python_exe: Some(python),
-                    model_file: Some(qwen_model),
-                    drafter_file: mtp.is_file().then_some(mtp),
-                    ple_file: Some(ple),
-                    tokenizer_dir: Some(tokenizer),
-                    reused_existing: true,
-                    install_layout: InstallLayout::Custom,
-                    runtime_version: control_version(&Some(custom.join("control"))),
-                    managed_revision: None,
-                    cuda_variant: None,
-                    legacy_inkling: false,
-                    qwen_weights_present: true,
-                };
+            if let Some(qwen_engine) = qwen_engine {
+                if qwen_model.is_file() && ple.is_file() && qwen_tokenizer_complete(&tokenizer) {
+                    return ResolvedLocalPaths {
+                        managed_root: custom.to_path_buf(),
+                        engine_exe: Some(qwen_engine.clone()),
+                        vision_exe: managed::vision_exe_in(&qwen_engine_dir),
+                        control_dir: Some(control),
+                        python_exe: Some(python),
+                        model_file: Some(qwen_model),
+                        drafter_file: mtp.is_file().then_some(mtp),
+                        ple_file: Some(ple),
+                        mmproj_file: mmproj.is_file().then_some(mmproj),
+                        tokenizer_dir: Some(tokenizer),
+                        reused_existing: true,
+                        install_layout: InstallLayout::Custom,
+                        runtime_version: control_version(&Some(custom.join("control"))),
+                        managed_revision: None,
+                        cuda_variant: None,
+                        legacy_inkling: false,
+                        qwen_weights_present: true,
+                    };
+                }
             }
             let ink_model = custom
                 .join(managed::LEGACY_INKLING_MODEL_SUBDIR)
@@ -575,6 +626,7 @@ pub fn resolve_local_paths_in(root: &Path, custom_dir: Option<&Path>) -> Resolve
                 return ResolvedLocalPaths {
                     managed_root: custom.to_path_buf(),
                     engine_exe: Some(ink_engine),
+                    vision_exe: None,
                     control_dir: Some(control),
                     python_exe: Some(python),
                     model_file: Some(ink_model),
@@ -584,6 +636,7 @@ pub fn resolve_local_paths_in(root: &Path, custom_dir: Option<&Path>) -> Resolve
                             .join("dflash2.safetensors"),
                     ),
                     ple_file: None,
+                    mmproj_file: None,
                     tokenizer_dir: Some(ink_tokenizer),
                     reused_existing: true,
                     install_layout: InstallLayout::LegacyInklingRoot,
@@ -601,6 +654,7 @@ pub fn resolve_local_paths_in(root: &Path, custom_dir: Option<&Path>) -> Resolve
     let mut paths = ResolvedLocalPaths {
         managed_root: root.to_path_buf(),
         engine_exe: probe.engine_exe.clone(),
+        vision_exe: probe.vision_exe.clone(),
         control_dir: probe.control_dir.clone(),
         python_exe: probe
             .control_dir
@@ -609,6 +663,7 @@ pub fn resolve_local_paths_in(root: &Path, custom_dir: Option<&Path>) -> Resolve
         model_file: probe.weights_file.clone(),
         drafter_file: probe.drafter_file.clone(),
         ple_file: probe.ple_file.clone(),
+        mmproj_file: probe.mmproj_file.clone(),
         tokenizer_dir: probe.tokenizer_dir.clone(),
         reused_existing: probe
             .engine_exe
@@ -634,6 +689,8 @@ pub fn resolve_local_paths_in(root: &Path, custom_dir: Option<&Path>) -> Resolve
             p.is_file().then_some(p)
         };
         paths.ple_file = None;
+        paths.mmproj_file = None;
+        paths.vision_exe = None;
         paths.tokenizer_dir = {
             let dir = root.join("inkling-tokenizer");
             inkling_tokenizer_complete(&dir).then_some(dir)
@@ -641,6 +698,7 @@ pub fn resolve_local_paths_in(root: &Path, custom_dir: Option<&Path>) -> Resolve
     } else if matches!(paths.install_layout, InstallLayout::None) && !probe.has_qwen_weights {
         // No runtime pair and no weights: nothing usable yet.
         paths.engine_exe = None;
+        paths.vision_exe = None;
         paths.control_dir = None;
         paths.python_exe = None;
     }
@@ -819,10 +877,12 @@ impl LocalAiManager {
                 runtime_variant,
             ),
             last_error,
+            vision_ready: paths.vision_ready(),
         }
     }
 
     /// Cheap, read-only predicate for the app-boot background upgrade check.
+    /// (See `auto_managed_upgrade_allowed` below for the >2 GB gate.)
     ///
     /// True only when ALL of these hold: the GPU is eligible, egress is
     /// permitted, no install/start is in flight, a previous Qwen-family install
@@ -865,7 +925,11 @@ impl LocalAiManager {
             driver.cuda,
             driver.driver_version.as_deref(),
         );
-        plan.update_available
+        auto_managed_upgrade_allowed(
+            plan.update_available,
+            plan.needs_weights,
+            plan.download_bytes,
+        )
     }
 
     /// Read-only upgrade plan for Settings (no network, no writes).
@@ -913,13 +977,15 @@ impl LocalAiManager {
         let root = managed_local_ai_root();
         managed::rollback_active_pair(&root)?;
         let paths = resolve_local_paths();
-        let context = if paths.legacy_inkling {
-            select_tuning_profile(self.hardware().vram_mib).max_context
-        } else {
-            ServeSettings::conservative(self.hardware().vram_mib, paths.drafter_file.is_some())
-                .max_context
-        };
-        register_local_ai_provider(db, secrets, context, paths.model_id(), paths.display_name())?;
+        let context = served_context_window(&paths, self.hardware().vram_mib);
+        register_local_ai_provider(
+            db,
+            secrets,
+            context,
+            paths.model_id(),
+            paths.display_name(),
+            paths.vision_ready(),
+        )?;
         let st = self.status(db);
         if let Some(app) = app {
             let _ = app.emit("local_ai://status", &st);
@@ -971,6 +1037,24 @@ impl LocalAiManager {
     fn set_last_error(&self, error: Option<String>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.last_error = error;
+    }
+
+    /// Reset the `starting` flag after an early startup failure, record the
+    /// error, and notify listeners -- instead of leaving Local AI stuck in
+    /// `Starting` forever. Returns the error for `?` propagation.
+    fn fail_startup<F>(&self, error: String, on_status: &F) -> String
+    where
+        F: Fn(),
+    {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.starting = false;
+            st.running = false;
+            st.generation_ready = false;
+            st.last_error = Some(error.clone());
+        }
+        on_status();
+        error
     }
 
     /// Take the live process handles out of the state under the state lock so
@@ -1147,18 +1231,17 @@ impl LocalAiManager {
     pub fn recommended_settings(&self, paths: &ResolvedLocalPaths) -> ServeSettings {
         if paths.legacy_inkling {
             let profile = select_tuning_profile(self.hardware().vram_mib);
-            return ServeSettings {
-                max_context: profile.max_context,
-                kv_format: profile.kv_format,
-                parallel: profile.parallel,
-                mtp_enabled: false,
-            };
+            return legacy_inkling_serve_settings(&profile);
         }
-        let mtp_available = paths.drafter_file.is_some();
-        let conservative = ServeSettings::conservative(self.hardware().vram_mib, mtp_available);
+        let mtp_available = paths.mtp_available();
+        // `nvfp4` KV needs Ampere or newer (SM 8.0+); Turing and older, and an
+        // unknown compute capability, fall back to `q8_0`.
+        let compute_cap = self.gpu_driver().compute_cap;
+        let conservative = ServeSettings::conservative(self.hardware().vram_mib, mtp_available)
+            .with_compute(compute_cap.as_deref());
         let picked = tuning::recommend(
             &paths.managed_root,
-            &self.tuning_gpu_key(),
+            &self.tuning_gpu_key_for_paths(paths),
             tuning::Recommendation {
                 max_ctx: conservative.max_context,
                 mtp: conservative.mtp_enabled,
@@ -1179,17 +1262,42 @@ impl LocalAiManager {
         settings
     }
 
-    /// Stable cache key: GPU + driver + CUDA build + runtime + MTP revision.
+    /// Stable cache key: GPU + driver + CUDA build + engine build + weights
+    /// revision. PolyStrata's Dec 7/8 MTP head is part of shard 1, so the MTP
+    /// revision is part of the engine key. The engine kind (`polystrata` vs
+    /// `q4-lite`) is part of the key so a measurement taken on one engine
+    /// can never be replayed for the other.
     pub fn tuning_gpu_key(&self) -> String {
+        self.tuning_gpu_key_for_paths(&resolve_local_paths())
+    }
+
+    fn tuning_gpu_key_for_paths(&self, paths: &ResolvedLocalPaths) -> String {
         let hw = self.hardware();
         let driver = self.gpu_driver();
-        format!(
-            "{}|{}MiB|driver:{}|cuda:{}|strata:{}|mtp:ptq-e45bb9529f2e",
-            hw.gpu_name.as_deref().unwrap_or("unknown-gpu"),
+        Self::build_tuning_gpu_key(
+            hw.gpu_name.as_deref(),
             hw.vram_mib,
-            driver.driver_version.as_deref().unwrap_or("unknown"),
-            driver.cuda.as_str(),
-            UPSTREAM_RUNTIME_VERSION
+            driver.driver_version.as_deref(),
+            driver.cuda,
+            paths.engine_kind(),
+        )
+    }
+
+    fn build_tuning_gpu_key(
+        gpu_name: Option<&str>,
+        vram_mib: u64,
+        driver_version: Option<&str>,
+        cuda: CudaVariant,
+        engine_kind: &str,
+    ) -> String {
+        format!(
+            "{}|{}MiB|driver:{}|cuda:{}|engine:{}-{}|gsq-rco-iq3xxs-mtp",
+            gpu_name.unwrap_or("unknown-gpu"),
+            vram_mib,
+            driver_version.unwrap_or("unknown"),
+            cuda.as_str(),
+            engine_kind,
+            MANAGED_RUNTIME_VERSION
         )
     }
 
@@ -1290,12 +1398,23 @@ impl LocalAiManager {
 
         // The MTP sidecar is optional: a stale/wrong file is ignored and the
         // engine starts without it rather than running with unverified weights.
-        let mtp_path = if settings.mtp_enabled && !paths.legacy_inkling {
+        // PolyStrata's GGUF build carries the head inside shard 1, so it never
+        // needs (or waits for) a sidecar file.
+        let polystrata = paths
+            .engine_exe
+            .as_deref()
+            .map(managed::is_polystrata_engine)
+            .unwrap_or(false);
+        let mtp_path = if settings.mtp_enabled && !paths.legacy_inkling && !polystrata {
             self.verified_mtp_path(paths)
         } else {
             None
         };
-        if settings.mtp_enabled && mtp_path.is_none() && !paths.legacy_inkling {
+        if settings.mtp_enabled
+            && mtp_path.is_none()
+            && !paths.legacy_inkling
+            && !polystrata
+        {
             self.set_last_error(Some(
                 "The speed booster (MTP) did not verify, so Local AI started without it. Re-run Set Up Local AI to repair it."
                     .to_string(),
@@ -1324,7 +1443,9 @@ impl LocalAiManager {
         on_status();
 
         let root = paths.managed_root.clone();
-        fs::create_dir_all(&root).map_err(|e| format!("Failed to create Local AI folder: {e}"))?;
+        fs::create_dir_all(&root).map_err(|e| {
+            self.fail_startup(format!("Failed to create Local AI folder: {e}"), &on_status)
+        })?;
         let profile_path = root.join("runtime-profile.json");
         let log_path = root.join("engine-last.log");
         let profile_json = inject_profile_paths(run_profile, &log_path);
@@ -1332,7 +1453,12 @@ impl LocalAiManager {
             &profile_path,
             serde_json::to_string_pretty(&profile_json).unwrap_or_default(),
         )
-        .map_err(|e| format!("Failed to write Local AI runtime profile: {e}"))?;
+        .map_err(|e| {
+            self.fail_startup(
+                format!("Failed to write Local AI runtime profile: {e}"),
+                &on_status,
+            )
+        })?;
 
         let strata_py = control_dir.join("strata.py");
         let mut cmd = Command::new(&python_exe);
@@ -1356,9 +1482,12 @@ impl LocalAiManager {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Could not start Local AI engine: {e}"))?;
+        let child = cmd.spawn().map_err(|e| {
+            self.fail_startup(
+                format!("Could not start Local AI engine: {e}"),
+                &on_status,
+            )
+        })?;
         let pid = child.id();
 
         {
@@ -1393,6 +1522,7 @@ impl LocalAiManager {
                     tail.map(|t| format!("\n\nEngine log:\n{t}")).unwrap_or_default()
                 );
                 self.set_last_error(Some(err.clone()));
+                on_status();
                 return Err(err);
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1405,6 +1535,7 @@ impl LocalAiManager {
                 tail.map(|t| format!("\n\nEngine log:\n{t}")).unwrap_or_default()
             );
             self.set_last_error(Some(err.clone()));
+            on_status();
             return Err(err);
         }
 
@@ -1445,6 +1576,7 @@ impl LocalAiManager {
                     .unwrap_or_default()
             );
             self.set_last_error(Some(err.clone()));
+            on_status();
             return Err(err);
         }
 
@@ -1460,7 +1592,7 @@ impl LocalAiManager {
                 let _ = tuning::record(
                     &root,
                     &tuning::Measurement {
-                        gpu_key: self.tuning_gpu_key(),
+                        gpu_key: self.tuning_gpu_key_for_paths(paths),
                         max_ctx: settings.max_context,
                         mtp: mtp_path.is_some(),
                         tokens_per_second: report.tokens_per_second,
@@ -1481,7 +1613,7 @@ impl LocalAiManager {
         if paths.legacy_inkling {
             return Some(path);
         }
-        if !managed::file_has_pinned_size(&path, &managed::MTP_ARTIFACT) {
+        if !managed::file_has_pinned_size(&path, &managed::LEGACY_MTP_ARTIFACT) {
             return None;
         }
         {
@@ -1495,7 +1627,7 @@ impl LocalAiManager {
                 }
             }
         }
-        let ok = managed::verify_artifact_file(&path, &managed::MTP_ARTIFACT).is_ok();
+        let ok = managed::verify_artifact_file(&path, &managed::LEGACY_MTP_ARTIFACT).is_ok();
         *self
             .mtp_check_cache
             .lock()
@@ -1633,13 +1765,14 @@ impl LocalAiManager {
         {
             let custom_paths = resolve_local_paths_in(&managed_local_ai_root(), Some(&custom));
             if custom_paths.managed_root == custom && custom_paths.is_complete() {
-                let profile = select_tuning_profile(hw.vram_mib);
+                let context_window = served_context_window(&custom_paths, hw.vram_mib);
                 register_local_ai_provider(
                     db,
                     secrets,
-                    profile.max_context,
+                    context_window,
                     custom_paths.model_id(),
                     custom_paths.display_name(),
+                    custom_paths.vision_ready(),
                 )?;
                 let status = self.status(db);
                 emit_progress(
@@ -1687,11 +1820,8 @@ impl LocalAiManager {
         // before deciding whether its package can be adopted in place.
         let features_probe =
             if managed::probe_install(&root).layout == InstallLayout::LegacyQwen4Root {
-                probe_legacy_engine_features(
-                    &root
-                        .join(managed::LEGACY_ENGINE_SUBDIR)
-                        .join(managed::ENGINE_EXE_NAME),
-                )
+                managed::engine_exe_in(&root.join(managed::LEGACY_ENGINE_SUBDIR))
+                    .and_then(|exe| probe_legacy_engine_features(&exe))
             } else {
                 None
             };
@@ -1708,12 +1838,7 @@ impl LocalAiManager {
         if is_air_gap_mode() && total_bytes > 0 {
             return Err(air_gap_download_error());
         }
-        let largest_archive = if plan.needs_runtime && !plan.adopt_legacy_in_place {
-            managed::engine_artifact(variant).size
-        } else {
-            0
-        };
-        let required_free = managed::required_free_bytes(total_bytes, largest_archive);
+        let required_free = plan.required_free_bytes;
         if !managed::space_suffices(plan.free_bytes, required_free) {
             return Err(no_space_error_for(required_free, plan.free_bytes));
         }
@@ -1755,16 +1880,27 @@ impl LocalAiManager {
             }
         }
 
-        // An explicit setup/migration always fetches the Qwen weights and
-        // tokenizer, including when the current runtime is legacy Inkling.
-        // Nothing touches `inkling-*`; the old install stays fully usable
-        // until the new complete set verifies and is activated below.
-        if plan.needs_weights {
+        // An explicit setup/migration always fetches the Qwen weights, the
+        // vision projector and the tokenizer, including when the current
+        // runtime is legacy Inkling. Nothing touches `inkling-*`; the old
+        // install stays fully usable until the new complete set verifies and is
+        // activated below.
+        let needs_vision_download = plan.needs_vision && !is_air_gap_mode();
+        if plan.needs_weights || needs_vision_download {
             let client = client.as_ref().ok_or_else(|| {
                 "LOCAL_AI_IO: missing HTTP client for the model download.".to_string()
             })?;
-            download_weight_family(&root, &mut job, client, app, true, plan.needs_tokenizer)
-                .await?;
+            download_weight_family(
+                &root,
+                &mut job,
+                client,
+                app,
+                planned_weight_family(&plan, variant),
+                plan.needs_weights,
+                needs_vision_download,
+                plan.needs_tokenizer,
+            )
+            .await?;
         } else if plan.needs_tokenizer {
             let client = client.as_ref().ok_or_else(|| {
                 "LOCAL_AI_IO: missing HTTP client for the tokenizer download.".to_string()
@@ -1879,17 +2015,14 @@ impl LocalAiManager {
             );
         }
 
-        let context_window = if final_paths.legacy_inkling {
-            select_tuning_profile(hw.vram_mib).max_context
-        } else {
-            ServeSettings::conservative(hw.vram_mib, final_paths.drafter_file.is_some()).max_context
-        };
+        let context_window = served_context_window(&final_paths, hw.vram_mib);
         register_local_ai_provider(
             db,
             secrets,
             context_window,
             final_paths.model_id(),
             final_paths.display_name(),
+            final_paths.vision_ready(),
         )?;
 
         if let Some(note) = mtp_note {
@@ -1937,10 +2070,14 @@ impl LocalAiManager {
             return Ok(());
         }
         let smoke_paths = smoke_paths_for_pair(root, pair)?;
-        let mtp_available = smoke_paths.drafter_file.is_some();
-        let conservative =
-            ServeSettings::conservative(hw.vram_mib, mtp_available).clamped(mtp_available);
-        let gpu_key = self.tuning_gpu_key();
+        let mtp_available = smoke_paths.mtp_available();
+        let driver = self.gpu_driver();
+        let conservative = smoke_serve_settings(
+            hw.vram_mib,
+            mtp_available,
+            driver.compute_cap.as_deref(),
+        );
+        let gpu_key = self.tuning_gpu_key_for_paths(&smoke_paths);
         let model_id = smoke_paths.model_id();
 
         let start_lock = self.start_lock.lock().await;
@@ -2039,7 +2176,7 @@ fn smoke_paths_for_pair(
     root: &Path,
     pair: &managed::PairRef,
 ) -> Result<ResolvedLocalPaths, String> {
-    let (control, engine, layout, version) =
+    let (control, engine_dir, layout, version) =
         match pair.kind {
             managed::PairKind::Versioned => {
                 let rel = pair.dir.as_deref().ok_or_else(|| {
@@ -2048,8 +2185,7 @@ fn smoke_paths_for_pair(
                 let dir = root.join(rel);
                 (
                     dir.join(managed::CONTROL_SUBDIR),
-                    dir.join(managed::ENGINE_SUBDIR)
-                        .join(managed::ENGINE_EXE_NAME),
+                    dir.join(managed::ENGINE_SUBDIR),
                     InstallLayout::Versioned {
                         version: pair.version.clone(),
                         variant: pair.variant.unwrap_or_default(),
@@ -2060,8 +2196,7 @@ fn smoke_paths_for_pair(
             }
             managed::PairKind::LegacyQwen4Root => (
                 root.join(managed::CONTROL_SUBDIR),
-                root.join(managed::LEGACY_ENGINE_SUBDIR)
-                    .join(managed::ENGINE_EXE_NAME),
+                root.join(managed::LEGACY_ENGINE_SUBDIR),
                 InstallLayout::LegacyQwen4Root,
                 pair.version.clone(),
             ),
@@ -2070,15 +2205,24 @@ fn smoke_paths_for_pair(
                     .to_string(),
             ),
         };
+    let engine = managed::engine_exe_in(&engine_dir).ok_or_else(|| {
+        "LOCAL_AI_IO: the new Local AI runtime is incomplete, so the previous runtime was kept."
+            .to_string()
+    })?;
     let python = control.join("python").join("python.exe");
-    if !control.join("strata.py").is_file() || !python.is_file() || !engine.is_file() {
+    if !control.join("strata.py").is_file() || !python.is_file() {
         return Err(
             "LOCAL_AI_IO: the new Local AI runtime is incomplete, so the previous runtime was kept."
                 .to_string(),
         );
     }
-    let model = managed::model_dir(root).join(managed::WEIGHTS_FILE_NAME);
-    let ple = managed::model_dir(root).join(managed::PLE_ARTIFACT.local_name);
+    // The freshly installed engine decides the family: a CUDA 12 pair carries
+    // `strata-q4-lite.exe` and the legacy `.strata` weights, PolyStrata the
+    // GGUF shards.
+    let family = managed::WeightFamily::for_engine(Some(&engine));
+    let model = managed::model_dir(root).join(family.weights_file_name());
+    let ple = managed::model_dir(root).join(family.ple_file_name());
+    let mmproj = managed::mmproj_path(root);
     let tokenizer = managed::tokenizer_dir(root);
     if !model.is_file() || !ple.is_file() || !tokenizer.is_dir() {
         return Err(
@@ -2090,11 +2234,13 @@ fn smoke_paths_for_pair(
     Ok(ResolvedLocalPaths {
         managed_root: root.to_path_buf(),
         engine_exe: Some(engine),
+        vision_exe: managed::vision_exe_in(&engine_dir),
         control_dir: Some(control.clone()),
         python_exe: Some(python),
         model_file: Some(model),
         drafter_file: mtp.is_file().then_some(mtp),
         ple_file: Some(ple),
+        mmproj_file: mmproj.is_file().then_some(mmproj),
         tokenizer_dir: Some(tokenizer),
         reused_existing: false,
         install_layout: layout,
@@ -2110,11 +2256,83 @@ fn smoke_paths_for_pair(
 // Run-profile construction
 // ---------------------------------------------------------------------------
 
+/// Time one PolyStrata start's CPU work as `nvidia`-style parallelism: half of
+/// the logical cores minus one, clamped to 2..=6 (12 logical -> 5, the measured
+/// winning value on the 6C/12T reference PC).
+pub fn engine_threads(logical_cpus: usize) -> u32 {
+    ((logical_cpus / 2).saturating_sub(1)).clamp(2, 6) as u32
+}
+
+fn default_engine_threads() -> u32 {
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    engine_threads(logical)
+}
+
+/// Upper context bound the legacy `strata-q4-lite.exe` engine accepts. The
+/// PolyStrata tiers (up to 262,144) are not supported by the legacy binary.
+pub const LEGACY_ENGINE_MAX_CONTEXT: i64 = 65_536;
+/// KV cache format the legacy `strata-q4-lite.exe` engine supports. It has no
+/// `nvfp4` kernels, so the PolyStrata default must never reach it.
+pub const LEGACY_ENGINE_KV_FORMAT: &str = "int8";
+
+/// Boot-time auto-upgrade gate: a plan that needs new weights (a multi-GB
+/// weight-family migration, e.g. `.strata` -> PolyStrata GGUF) or downloads
+/// more than 2 GB must never start silently at boot -- it needs explicit
+/// user confirmation in Settings, just like the Inkling migration.
+const AUTO_UPGRADE_MAX_DOWNLOAD_BYTES: u64 = 2_000_000_000;
+
+fn auto_managed_upgrade_allowed(
+    update_available: bool,
+    needs_weights: bool,
+    download_bytes: u64,
+) -> bool {
+    update_available && !needs_weights && download_bytes <= AUTO_UPGRADE_MAX_DOWNLOAD_BYTES
+}
+
+/// Serve settings for the legacy Inkling engine, clamped inline (so this
+/// lane compiles independently of any `profiles.rs` helper): the v0.1.4
+/// engine has no `nvfp4` kernels and tops out at 65,536 context, so a
+/// PolyStrata tier (262,144 / `nvfp4`) must never reach it.
+fn legacy_inkling_serve_settings(profile: &TuningProfile) -> ServeSettings {
+    ServeSettings {
+        max_context: profile.max_context.min(LEGACY_ENGINE_MAX_CONTEXT),
+        kv_format: LEGACY_ENGINE_KV_FORMAT,
+        parallel: profile.parallel,
+        mtp_enabled: false,
+    }
+}
+
+/// Smoke-test serving settings for a freshly staged pair: compute-aware KV
+/// (Turing SM 7.5 smokes with `q8_0`, not `nvfp4`) and the pair's real MTP
+/// availability (PolyStrata's baked-in head counts, with no sidecar file).
+fn smoke_serve_settings(
+    vram_mib: u64,
+    mtp_available: bool,
+    compute_cap: Option<&str>,
+) -> ServeSettings {
+    ServeSettings::conservative(vram_mib, mtp_available)
+        .with_compute(compute_cap)
+        .clamped(mtp_available)
+}
+
+/// VRAM headroom `--vram-reserve-mib` keeps free for the desktop and the
+/// on-demand picture reader (the measured PolyStrata value).
+pub const POLYSTRATA_VRAM_RESERVE_MIB: u32 = 1024;
+/// `vision.max_tokens` and `vision.threads` in the run profile.
+pub const VISION_MAX_TOKENS: u32 = 1024;
+pub const VISION_THREADS: u32 = 4;
+
 /// Build the Strata run-config JSON (`<root>/runtime-profile.json`).
 ///
-/// Qwen uses the upstream Control fields: the corrected MTP sidecar goes into
-/// `qwen4_mtp` (not `--mtp` in `args`) with `drafting: "mtp"` and
-/// `qwen4_mtp_mode: "auto"`. Inkling keeps the v0.1.4 `--native` arguments.
+/// PolyStrata (the GGUF engine) takes the proven GGUF start: `--serve`,
+/// `--model`, `--max-context`, `--kv nvfp4`, `--vram-pool`, the Dec 7/8
+/// `--draft-head-q4` MTP head and, when the reader ships beside it, a `vision`
+/// section that starts `strata-vision.exe` on demand with 0 MiB of VRAM.
+/// The legacy `strata-q4-lite` engine keeps its upstream Control fields
+/// (`--ple-gguf`, `--max-ctx`, `qwen4_mtp`), clamped to the context and `int8`
+/// KV it actually supports, and Inkling keeps its v0.1.4 `--native` arguments.
 pub fn build_engine_plan(
     paths: &ResolvedLocalPaths,
     tuning: &TuningProfile,
@@ -2134,13 +2352,22 @@ pub fn build_engine_plan(
         .ok_or_else(|| "Local AI model weights are missing. Re-run Set Up Local AI.".to_string())?;
 
     if paths.legacy_inkling {
+        // Legacy Inkling engine: `int8` KV only, context capped at 65,536.
+        // A PolyStrata tier (`nvfp4` / 262,144) from either the tuning
+        // profile or the serving settings must never reach it.
+        let requested = if settings.max_context > 0 {
+            tuning.max_context.min(settings.max_context)
+        } else {
+            tuning.max_context
+        };
+        let max_context = requested.min(LEGACY_ENGINE_MAX_CONTEXT);
         let args = vec![
             "--native".to_string(),
             model_file.to_string_lossy().to_string(),
             "--max-context".to_string(),
-            tuning.max_context.to_string(),
+            max_context.to_string(),
             "--kv".to_string(),
-            tuning.kv_format.to_string(),
+            LEGACY_ENGINE_KV_FORMAT.to_string(),
             "--kv-offload".to_string(),
             tuning.kv_offload.to_string(),
             "--vram-experts-gb".to_string(),
@@ -2164,18 +2391,28 @@ pub fn build_engine_plan(
         }));
     }
 
+    if managed::is_polystrata_engine(engine_exe) {
+        return build_polystrata_plan(
+            paths, settings, api_key, control_dir, tokenizer_dir, engine_exe, model_file,
+        );
+    }
+
     let ple = paths.ple_file.as_ref().ok_or_else(|| {
         "Local AI model lookup table is missing. Re-run Set Up Local AI.".to_string()
     })?;
+    // `strata-q4-lite.exe` is the legacy `.strata` engine: it caps out at
+    // 65,536 context and has no `nvfp4` KV kernels, so the PolyStrata tier
+    // values must be clamped before they reach it.
+    let max_context = settings.max_context.min(LEGACY_ENGINE_MAX_CONTEXT);
     let args = vec![
         "--model".to_string(),
         model_file.to_string_lossy().to_string(),
         "--ple-gguf".to_string(),
         ple.to_string_lossy().to_string(),
         "--max-ctx".to_string(),
-        settings.max_context.to_string(),
+        max_context.to_string(),
         "--kv".to_string(),
-        settings.kv_format.to_string(),
+        LEGACY_ENGINE_KV_FORMAT.to_string(),
     ];
     let mut profile = serde_json::json!({
         "exe": engine_exe.to_string_lossy(),
@@ -2194,6 +2431,76 @@ pub fn build_engine_plan(
     if let Some(mtp) = mtp_path {
         profile["qwen4_mtp"] = serde_json::json!(mtp.to_string_lossy());
         profile["qwen4_mtp_mode"] = serde_json::json!("auto");
+    }
+    Ok(profile)
+}
+
+/// The PolyStrata start (`C:\DEV\qwen4-local-coding\launch\Start-Qwen4-GSQ.ps1`,
+/// measured at 133.8-140.7 tok/s on an RTX 4060 Ti 16 GB).
+fn build_polystrata_plan(
+    paths: &ResolvedLocalPaths,
+    settings: ServeSettings,
+    api_key: &str,
+    control_dir: &Path,
+    tokenizer_dir: &Path,
+    engine_exe: &Path,
+    model_file: &Path,
+) -> Result<serde_json::Value, String> {
+    let mut args: Vec<String> = vec![
+        "--serve".to_string(),
+        "--model".to_string(),
+        model_file.to_string_lossy().to_string(),
+        "--max-context".to_string(),
+        settings.max_context.to_string(),
+        "--kv".to_string(),
+        settings.kv_format.to_string(),
+        "--vram-pool".to_string(),
+        "--vram-reserve-mib".to_string(),
+        POLYSTRATA_VRAM_RESERVE_MIB.to_string(),
+        "--threads".to_string(),
+        default_engine_threads().to_string(),
+    ];
+    if settings.mtp_enabled {
+        args.push("--draft-head-q4".to_string());
+        let vocab = control_dir.join("data").join(managed::DRAFT_VOCAB_FILE);
+        if vocab.is_file() {
+            args.push("--draft-vocab-file".to_string());
+            args.push(vocab.to_string_lossy().to_string());
+        }
+    } else {
+        args.push("--no-draft".to_string());
+    }
+
+    // Run from the engine's own folder so it finds its sibling CUDA 13 DLLs
+    // and the picture reader without any PATH setup.
+    let cwd = engine_exe.parent().unwrap_or(control_dir);
+    let mut profile = serde_json::json!({
+        "exe": engine_exe.to_string_lossy(),
+        "args": args,
+        "cwd": cwd.to_string_lossy(),
+        "host": "127.0.0.1",
+        "port": LOCAL_AI_PORT,
+        "parallel": 1,
+        "drafting": if settings.mtp_enabled { "mtp" } else { "off" },
+        "tokenizer": tokenizer_dir.to_string_lossy(),
+        "model_name": QWEN_MODEL_NAME,
+        "arch": "qwen4exp_q4_lite",
+        "backend": "cuda",
+        "api_key": api_key,
+    });
+    // Pictures: `gpu: false` keeps the reader on the CPU (0 MiB of VRAM, so it
+    // never evicts routed experts on an 8-16 GB card) and `elastic: true`
+    // starts it on the first screenshot/image and unloads it after idle.
+    if let (Some(vision_exe), Some(mmproj)) = (&paths.vision_exe, &paths.mmproj_file) {
+        profile["vision"] = serde_json::json!({
+            "exe": vision_exe.to_string_lossy(),
+            "mmproj": mmproj.to_string_lossy(),
+            "model": model_file.to_string_lossy(),
+            "gpu": false,
+            "threads": VISION_THREADS,
+            "max_tokens": VISION_MAX_TOKENS,
+            "elastic": true,
+        });
     }
     Ok(profile)
 }
@@ -2278,23 +2585,43 @@ impl<'a> SetupJob<'a> {
     }
 }
 
-/// Exact bytes this run will fetch plus whether the MTP sidecar needs a refresh.
+/// Weight family this setup run will leave on disk: a runtime install brings the
+/// selected variant's engine, otherwise the pair (and engine) already on disk
+/// decides. [`managed::build_plan_with_engine_check`] records the same choice in
+/// [`LocalAiUpgradePlan::weight_family`], which is preferred when present.
+fn planned_weight_family(plan: &LocalAiUpgradePlan, variant: CudaVariant) -> managed::WeightFamily {
+    plan.weight_family
+        .unwrap_or_else(|| managed::WeightFamily::for_variant(variant))
+}
+
+/// Exact bytes this run will fetch plus whether the legacy MTP sidecar needs a
+/// refresh.
 fn setup_totals(
     root: &Path,
     plan: &LocalAiUpgradePlan,
     variant: CudaVariant,
     air_gap: bool,
 ) -> (u64, bool) {
+    let family = planned_weight_family(plan, variant);
     let mut total = 0u64;
     if plan.needs_runtime && !plan.adopt_legacy_in_place {
         total = total
             .saturating_add(managed::CONTROL_ARTIFACT.size)
             .saturating_add(managed::engine_artifact(variant).size);
+        if let Some(support) = managed::engine_support_artifact(variant) {
+            total = total.saturating_add(support.size);
+        }
     }
     if plan.needs_weights {
-        total = total
-            .saturating_add(managed::WEIGHTS_ARTIFACT.size)
-            .saturating_add(managed::PLE_ARTIFACT.size);
+        // The CUDA 12 `strata-q4-lite` package loads the legacy `.strata`
+        // family; PolyStrata loads the GGUF shards. Never count both.
+        for artifact in family.weight_artifacts() {
+            total = total.saturating_add(artifact.size);
+        }
+    }
+    // The vision projector is fetched unless it is already there (0.9 GB).
+    if plan.needs_vision && !air_gap {
+        total = total.saturating_add(managed::MMPROJ_ARTIFACT.size);
     }
     // Missing required tokenizer files are counted individually (an upgrade
     // that already has them fetches nothing here).
@@ -2306,11 +2633,12 @@ fn setup_totals(
             }
         }
     }
-    let want_mtp = (plan.needs_mtp_refresh || plan.needs_weights) && !air_gap;
+    let want_mtp = plan.needs_mtp_refresh && !air_gap;
     let mtp_needed = want_mtp
-        && managed::verify_artifact_file(managed::mtp_path(root), &managed::MTP_ARTIFACT).is_err();
+        && managed::verify_artifact_file(managed::mtp_path(root), &managed::LEGACY_MTP_ARTIFACT)
+            .is_err();
     if mtp_needed {
-        total = total.saturating_add(managed::MTP_ARTIFACT.size);
+        total = total.saturating_add(managed::LEGACY_MTP_ARTIFACT.size);
     }
     (total, mtp_needed)
 }
@@ -2375,8 +2703,11 @@ async fn fetch_artifact(
     let label = match artifact.role {
         managed::ArtifactRole::Weight => "Downloading Local AI model…".to_string(),
         managed::ArtifactRole::Ple => "Downloading model lookup table…".to_string(),
+        managed::ArtifactRole::Vision => "Downloading image understanding…".to_string(),
         managed::ArtifactRole::Mtp => "Downloading speed booster…".to_string(),
-        managed::ArtifactRole::Engine => "Downloading GPU engine…".to_string(),
+        managed::ArtifactRole::Engine | managed::ArtifactRole::EngineSupport => {
+            "Downloading GPU engine…".to_string()
+        }
         managed::ArtifactRole::Control => "Downloading AI runtime…".to_string(),
         managed::ArtifactRole::Tokenizer => "Downloading language files…".to_string(),
     };
@@ -2575,14 +2906,48 @@ async fn install_runtime_pair_staged(
         return Err("LOCAL_AI_IO: the downloaded AI runtime is incomplete.".to_string());
     }
 
-    // 2. Engine (.tar.gz)
+    // 2. Engine: the CUDA 13 DLLs / legacy engine first (PolyStrata's release
+    //    carries only its two binaries), then the primary engine archive on
+    //    top of them.
+    if let Some(support) = managed::engine_support_artifact(variant) {
+        let support_archive = staging_root.join(support.local_name);
+        fetch_artifact(job, client, &support, &support_archive).await?;
+        job.stage(app, "installing", "Unpacking GPU engine…", 94.0);
+        extract_archive(&support_archive, &engine_dir)?;
+        let _ = fs::remove_file(&support_archive);
+        // The support package is the `strata-q4-lite` CUDA 13 build: it
+        // provides the runtime DLLs and the legacy engine, never the primary
+        // PolyStrata binary.
+        normalize_engine_dir(&engine_dir, managed::LEGACY_QWEN4_ENGINE_EXE)?;
+    }
     let engine_artifact = managed::engine_artifact(variant);
-    let engine_tgz = staging_root.join(engine_artifact.local_name);
-    fetch_artifact(job, client, &engine_artifact, &engine_tgz).await?;
+    let engine_archive = staging_root.join(engine_artifact.local_name);
+    fetch_artifact(job, client, &engine_artifact, &engine_archive).await?;
     job.stage(app, "installing", "Unpacking GPU engine…", 95.0);
-    extract_tar_gz(&engine_tgz, &engine_dir)?;
-    let _ = fs::remove_file(&engine_tgz);
-    normalize_engine_dir(&engine_dir)?;
+    extract_archive(&engine_archive, &engine_dir)?;
+    let _ = fs::remove_file(&engine_archive);
+    // Each variant's own primary binary: PolyStrata's `strata-poly.exe` for
+    // CUDA 13, `strata-q4-lite.exe` for the CUDA 12 package.
+    let primary_exe = if variant == CudaVariant::Cuda13 {
+        managed::ENGINE_EXE_NAME
+    } else {
+        managed::LEGACY_QWEN4_ENGINE_EXE
+    };
+    normalize_engine_dir(&engine_dir, primary_exe)?;
+    if variant == CudaVariant::Cuda13
+        && !engine_dir.join(managed::ENGINE_EXE_NAME).is_file()
+    {
+        return Err(format!(
+            "LOCAL_AI_IO: the downloaded GPU engine archive did not contain {}.",
+            managed::ENGINE_EXE_NAME
+        ));
+    }
+    if variant == CudaVariant::Cuda13 {
+        // `strata-poly.exe` verified above: the support package's
+        // `strata-q4-lite.exe` (387 MB) is dead weight in a PolyStrata
+        // install, so reclaim it.
+        remove_dead_q4_lite_engine(&engine_dir);
+    }
 
     // 3. Complete pair manifest LAST, then one atomic rename.
     managed::write_pair_manifest(
@@ -2603,40 +2968,90 @@ async fn install_runtime_pair_staged(
     ))
 }
 
-fn normalize_engine_dir(dir: &Path) -> Result<(), String> {
-    let direct = dir.join(managed::ENGINE_EXE_NAME);
-    if direct.is_file() {
+/// Flatten one extracted archive into `dir`: an archive that wraps everything
+/// in a single subfolder is copied up, and a later archive overwrites files an
+/// earlier one wrote (the CUDA 13 support package goes in first, PolyStrata's
+/// own binaries and `BUILD.json` second).
+///
+/// `expected_exe` is the binary *this* archive is supposed to provide. The check
+/// must be for that exact file: the CUDA 13 support package already left
+/// `strata-q4-lite.exe` at the root, so "some engine exists" would skip the
+/// flattening of a wrapped PolyStrata ZIP and leave `strata-poly.exe` nested.
+fn normalize_engine_dir(dir: &Path, expected_exe: &str) -> Result<(), String> {
+    if dir.join(expected_exe).is_file() {
         return Ok(());
     }
-    let mut subdirs: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                subdirs.push(entry.path());
-            }
-        }
-    }
+    let subdirs: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("LOCAL_AI_IO: could not read {}: {e}", dir.display()))?
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.path())
+        .collect();
     for sub in subdirs {
-        if sub.join(managed::ENGINE_EXE_NAME).is_file() {
-            if let Ok(entries) = fs::read_dir(&sub) {
-                for entry in entries.flatten() {
-                    let source = entry.path();
-                    let target = dir.join(entry.file_name());
-                    fs::rename(&source, &target).map_err(|e| {
-                        format!("LOCAL_AI_IO: could not normalize the engine archive: {e}")
-                    })?;
-                }
-            }
-            let _ = fs::remove_dir(&sub);
-            if direct.is_file() {
-                return Ok(());
-            }
+        if !sub.join(expected_exe).is_file() && !carries_cuda_runtime(&sub) {
+            continue;
+        }
+        copy_overwrite(&sub, dir)?;
+        let _ = fs::remove_dir_all(&sub);
+        if dir.join(expected_exe).is_file() {
+            return Ok(());
         }
     }
-    Err(
-        "LOCAL_AI_IO: the downloaded GPU engine archive did not contain strata-q4-lite.exe."
-            .to_string(),
-    )
+    Err(format!(
+        "LOCAL_AI_IO: the downloaded GPU engine archive did not contain {expected_exe} (looked for {})",
+        managed::ENGINE_EXE_CANDIDATES.join(" / ")
+    ))
+}
+
+/// Delete the legacy `strata-q4-lite.exe` left by the CUDA 13 support
+/// package once a PolyStrata engine dir verifiably contains
+/// `strata-poly.exe` (saves ~387 MB). Best-effort: never fails the install,
+/// and leaves the legacy binary in place if PolyStrata is absent.
+fn remove_dead_q4_lite_engine(engine_dir: &Path) {
+    if !engine_dir.join(managed::ENGINE_EXE_NAME).is_file() {
+        return;
+    }
+    let legacy = engine_dir.join(managed::LEGACY_QWEN4_ENGINE_EXE);
+    if legacy.is_file() {
+        let _ = fs::remove_file(legacy);
+    }
+}
+
+fn carries_cuda_runtime(dir: &Path) -> bool {
+    dir.join("cublas64_13.dll").is_file()
+        || dir.join("cublas64_12.dll").is_file()
+        || dir.join("cublasLt64_13.dll").is_file()
+}
+
+/// Copy every entry of `source` into `dest`, replacing files that are already
+/// there (Windows `rename` refuses to overwrite).
+fn copy_overwrite(source: &Path, dest: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(source)
+        .map_err(|e| format!("LOCAL_AI_IO: could not read {}: {e}", source.display()))?;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        if from.is_dir() {
+            fs::create_dir_all(&to).map_err(|e| {
+                format!("LOCAL_AI_IO: could not create {}: {e}", to.display())
+            })?;
+            copy_overwrite(&from, &to)?;
+        } else {
+            if to.exists() {
+                fs::remove_file(&to).map_err(|e| {
+                    format!("LOCAL_AI_IO: could not replace {}: {e}", to.display())
+                })?;
+            }
+            fs::copy(&from, &to).map_err(|e| {
+                format!(
+                    "LOCAL_AI_IO: could not copy {} into {}: {e}",
+                    from.display(),
+                    to.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 async fn download_weight_family(
@@ -2644,25 +3059,28 @@ async fn download_weight_family(
     job: &mut SetupJob<'_>,
     client: &reqwest::Client,
     app: Option<&AppHandle>,
+    family: managed::WeightFamily,
     needs_weights: bool,
+    needs_vision: bool,
     needs_tokenizer: bool,
 ) -> Result<(), String> {
     let model_dir = managed::model_dir(root);
     fs::create_dir_all(&model_dir)
         .map_err(|e| format!("LOCAL_AI_IO: could not create {}: {e}", model_dir.display()))?;
     if needs_weights {
+        // Family-appropriate download: a CUDA 12 install fetches the `.strata`
+        // trunk + `PLE-Q4.gguf` that `strata-q4-lite.exe` actually loads, a
+        // CUDA 13 install fetches the GGUF shards PolyStrata loads.
+        for artifact in family.weight_artifacts() {
+            fetch_artifact(job, client, &artifact, &model_dir.join(artifact.local_name)).await?;
+        }
+    }
+    if needs_vision {
         fetch_artifact(
             job,
             client,
-            &managed::WEIGHTS_ARTIFACT,
-            &model_dir.join(managed::WEIGHTS_ARTIFACT.local_name),
-        )
-        .await?;
-        fetch_artifact(
-            job,
-            client,
-            &managed::PLE_ARTIFACT,
-            &model_dir.join(managed::PLE_ARTIFACT.local_name),
+            &managed::MMPROJ_ARTIFACT,
+            &model_dir.join(managed::MMPROJ_ARTIFACT.local_name),
         )
         .await?;
     }
@@ -2691,8 +3109,10 @@ async fn download_tokenizer(
     Ok(())
 }
 
-/// Replace a stale/absent MTP sidecar with the corrected PTQ revision. Keeps
-/// the previous file beside it and never fails the surrounding install.
+/// Replace a stale/absent legacy `.strata` MTP sidecar with the corrected PTQ
+/// revision. Keeps the previous file beside it and never fails the install.
+/// (PolyStrata's GGUF build never calls this: the Dec 7/8 MTP head is inside
+/// shard 1.)
 async fn refresh_mtp(
     root: &Path,
     job: &mut SetupJob<'_>,
@@ -2700,7 +3120,7 @@ async fn refresh_mtp(
     _app: Option<&AppHandle>,
 ) -> Result<(), String> {
     let dest = managed::mtp_path(root);
-    if managed::verify_artifact_file(&dest, &managed::MTP_ARTIFACT).is_ok() {
+    if managed::verify_artifact_file(&dest, &managed::LEGACY_MTP_ARTIFACT).is_ok() {
         return Ok(());
     }
     let previous = dest.with_file_name("Qwen4-35B-A3B-MTP.previous.strata");
@@ -2709,7 +3129,7 @@ async fn refresh_mtp(
         let _ = fs::remove_file(&previous);
         let _ = fs::rename(&dest, &previous);
     }
-    match fetch_artifact(job, client, &managed::MTP_ARTIFACT, &dest).await {
+    match fetch_artifact(job, client, &managed::LEGACY_MTP_ARTIFACT, &dest).await {
         Ok(()) => Ok(()),
         Err(e) => {
             // Leave the old sidecar usable when the refresh fails.
@@ -2774,6 +3194,20 @@ fn emit_progress(
                 error,
             },
         );
+    }
+}
+
+/// Unpack an engine archive: PolyStrata ships a `.zip`, the `strata-q4-lite`
+/// packages ship `.tar.gz`.
+fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<(), String> {
+    let name = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if managed::archive_is_zip(&name) {
+        extract_zip(archive, dest_dir)
+    } else {
+        extract_tar_gz(archive, dest_dir)
     }
 }
 
@@ -3114,12 +3548,34 @@ fn find_registered_provider_and_model(
 /// The provider's existing `enabled` preference is preserved; the model row is
 /// upserted through `Database::upsert_builtin_local_model` so a migration from
 /// Inkling never deletes model rows that old conversations reference.
+///
+/// `vision` registers the model as multimodal: `browser_screenshot` captures
+/// and user image attachments then reach the local engine as OpenAI
+/// `image_url` parts, which its on-demand `strata-vision.exe` reader decodes.
+///
+/// The advertised context window is the tuned preset clamped to what the live
+/// engine can serve: the legacy `strata-q4-lite.exe` stops at
+/// [`LEGACY_ENGINE_MAX_CONTEXT`], so the PolyStrata tiers must never be
+/// advertised for it.
+fn served_context_window(paths: &ResolvedLocalPaths, vram_mib: u64) -> i64 {
+    if paths.legacy_inkling {
+        return select_tuning_profile(vram_mib).max_context;
+    }
+    let preset = ServeSettings::conservative(vram_mib, paths.mtp_available()).max_context;
+    if paths.polystrata() {
+        preset
+    } else {
+        preset.min(LEGACY_ENGINE_MAX_CONTEXT)
+    }
+}
+
 fn register_local_ai_provider(
     db: &Database,
     secrets: &SecretStore,
     context_window: i64,
     model_id: &str,
     display_name: &str,
+    vision: bool,
 ) -> Result<(String, String), String> {
     let existing = local_ai_provider(db);
     let enabled = existing.as_ref().map(|p| p.enabled).unwrap_or(true);
@@ -3151,11 +3607,15 @@ fn register_local_ai_provider(
         secrets.save_secret(&secret_key, &key)?;
     }
 
+    let mut capabilities = vec!["tools".to_string(), "reasoning".to_string()];
+    if vision {
+        capabilities.push("vision".to_string());
+    }
     let discovered = DiscoveredModel {
         model_id: model_id.to_string(),
         display_name: display_name.to_string(),
         context_window: Some(context_window),
-        capabilities: vec!["tools".to_string(), "reasoning".to_string()],
+        capabilities,
         is_recommended: true,
     };
     let model_row_id = db
@@ -3168,6 +3628,7 @@ fn register_local_ai_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local_ai::profiles::kv_format_for_compute;
 
     #[test]
     fn air_gap_mode_blocks_all_download_paths() {
@@ -3222,24 +3683,29 @@ mod tests {
     #[test]
     fn tuning_profiles_match_benchmarked_settings() {
         let fast = select_tuning_profile(16_380);
-        assert_eq!(fast.max_context, 65_536);
-        assert_eq!(fast.kv_format, "int8");
+        assert_eq!(fast.max_context, 262_144);
+        assert_eq!(fast.kv_format, "nvfp4");
         assert_eq!(fast.kv_offload, "off");
         assert_eq!(fast.vram_experts_gb, "8.6");
 
         let bal = select_tuning_profile(12_288);
         assert_eq!(bal.id, "balanced_64k");
-        assert_eq!(bal.max_context, 32_768);
-        assert_eq!(bal.kv_format, "int8");
+        assert_eq!(bal.max_context, 131_072);
+        assert_eq!(bal.kv_format, "nvfp4");
         assert_eq!(bal.kv_offload, "off");
         assert_eq!(bal.vram_experts_gb, "6.0");
 
         let compact = select_tuning_profile(10_240);
         assert_eq!(compact.id, "compact_32k");
-        assert_eq!(compact.max_context, 32_768);
-        assert_eq!(compact.kv_format, "int8");
+        assert_eq!(compact.max_context, 65_536);
+        assert_eq!(compact.kv_format, "nvfp4");
         assert_eq!(compact.kv_offload, "off");
         assert_eq!(compact.vram_experts_gb, "4.5");
+
+        let small = select_tuning_profile(8_192);
+        assert_eq!(small.id, "compact_8gb");
+        assert_eq!(small.max_context, 32_768);
+        assert_eq!(small.kv_format, "nvfp4");
     }
 
     #[test]
@@ -3300,6 +3766,321 @@ mod tests {
             mgr.stop_if_idle(),
             "an expired idle window with no reservation stops the engine"
         );
+    }
+
+    #[test]
+    fn polystrata_plan_uses_serve_flag_max_context_and_engine_cwd() {
+        let paths = polystrata_paths_fixture();
+        let settings = ServeSettings::conservative(16_380, true);
+        let run = build_engine_plan(
+            &paths,
+            &select_tuning_profile(16_380),
+            settings,
+            "test-key",
+            None,
+            paths.control_dir.as_deref().unwrap(),
+            paths.tokenizer_dir.as_deref().unwrap(),
+        )
+        .expect("polystrata profile");
+
+        let args: Vec<&str> = run["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        // The proven GGUF start (`Start-Qwen4-GSQ.ps1`): `--serve`, the shard 1
+        // path, `--max-context` (never `--max-ctx`), `nvfp4` KV, pooled VRAM.
+        assert_eq!(args.first().copied(), Some("--serve"));
+        assert!(args.contains(&"--model"));
+        assert!(args.contains(&"--max-context"));
+        assert!(!args.contains(&"--max-ctx"));
+        assert!(!args.contains(&"--ple-gguf"));
+        assert_eq!(args[args.iter().position(|a| *a == "--kv").unwrap() + 1], "nvfp4");
+        assert!(args.contains(&"--vram-pool"));
+        assert_eq!(
+            args[args
+                .iter()
+                .position(|a| *a == "--vram-reserve-mib")
+                .unwrap()
+                + 1],
+            "1024"
+        );
+        assert_eq!(
+            args[args.iter().position(|a| *a == "--threads").unwrap() + 1],
+            "5",
+            "6C/12T reference PC -> 5 threads"
+        );
+        assert!(args.contains(&"--draft-head-q4"));
+        assert!(!args.contains(&"--no-draft"));
+        // The shard 1 GGUF path, with shard 2 auto-loaded from the same folder.
+        assert_eq!(
+            args[args.iter().position(|a| *a == "--model").unwrap() + 1],
+            paths.model_file.as_ref().unwrap().to_string_lossy()
+        );
+
+        assert_eq!(run["parallel"], 1);
+        assert_eq!(run["arch"], "qwen4exp_q4_lite");
+        assert_eq!(run["backend"], "cuda");
+        assert_eq!(run["model_name"], QWEN_MODEL_NAME);
+        assert_eq!(run["drafting"], "mtp");
+        assert_eq!(run["host"], "127.0.0.1");
+        assert_eq!(run["port"], LOCAL_AI_PORT);
+        assert_eq!(run["api_key"], "test-key");
+        // Run from the engine's own folder: it finds its CUDA 13 DLLs there.
+        assert_eq!(
+            run["cwd"],
+            paths
+                .engine_exe
+                .as_ref()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        );
+        // No legacy Control sidecar keys: the MTP head is inside shard 1.
+        assert!(run.get("qwen4_mtp").is_none());
+        assert!(run.get("qwen4_mtp_mode").is_none());
+    }
+
+    #[test]
+    fn polystrata_kv_falls_back_to_q8_0_below_sm80() {
+        // Ampere / Ada / Blackwell run `nvfp4`; Turing and older, and an
+        // unreadable capability, must start on `q8_0` instead of failing.
+        assert_eq!(kv_format_for_compute(Some("8.0")), "nvfp4");
+        assert_eq!(kv_format_for_compute(Some("8.6")), "nvfp4");
+        assert_eq!(kv_format_for_compute(Some("8.9")), "nvfp4");
+        assert_eq!(kv_format_for_compute(Some("12.0")), "nvfp4");
+        assert_eq!(kv_format_for_compute(Some("7.5")), "q8_0");
+        assert_eq!(kv_format_for_compute(Some("7.0")), "q8_0");
+        assert_eq!(kv_format_for_compute(Some("6.1")), "q8_0");
+        assert_eq!(kv_format_for_compute(None), "q8_0");
+        assert_eq!(kv_format_for_compute(Some("not-a-number")), "q8_0");
+
+        let paths = polystrata_paths_fixture();
+        let control = paths.control_dir.clone().unwrap();
+        let tokenizer = paths.tokenizer_dir.clone().unwrap();
+        let plan_for = |compute: Option<&str>| {
+            build_engine_plan(
+                &paths,
+                &select_tuning_profile(16_380),
+                ServeSettings::conservative(16_380, true).with_compute(compute),
+                "test-key",
+                None,
+                &control,
+                &tokenizer,
+            )
+            .expect("polystrata profile")
+        };
+        let ada = plan_for(Some("8.9"));
+        let ada_args: Vec<&str> = ada["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ada_args[ada_args.iter().position(|a| *a == "--kv").unwrap() + 1],
+            "nvfp4"
+        );
+
+        let turing = plan_for(Some("7.5"));
+        let turing_args: Vec<&str> = turing["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            turing_args[turing_args.iter().position(|a| *a == "--kv").unwrap() + 1],
+            "q8_0"
+        );
+    }
+
+    #[test]
+    fn polystrata_mtp_flags_follow_the_switch_and_the_draft_vocabulary() {
+        let paths = polystrata_paths_fixture();
+        let tokenizer = paths.tokenizer_dir.clone().unwrap();
+        let control = paths.control_dir.clone().unwrap();
+        let plan_mtp = |control: &Path| {
+            build_engine_plan(
+                &paths,
+                &select_tuning_profile(16_380),
+                ServeSettings {
+                    max_context: 262_144,
+                    kv_format: "nvfp4",
+                    parallel: 1,
+                    mtp_enabled: true,
+                },
+                "test-key",
+                None,
+                control,
+                &tokenizer,
+            )
+            .expect("polystrata profile")
+        };
+
+        // Without a draft vocabulary the head still gets enabled by the flag.
+        let without_vocab = plan_mtp(&control);
+        let args: Vec<&str> = without_vocab["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(args.contains(&"--draft-head-q4"));
+        assert!(!args.contains(&"--draft-vocab-file"));
+        assert!(!args.contains(&"--no-draft"));
+        assert_eq!(without_vocab["drafting"], "mtp");
+
+        // `<control>/data/draft_vocab_en.bin` is passed when Control ships it.
+        let dir = std::env::temp_dir().join(format!(
+            "kotoba-draft-vocab-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let vocab = data.join(managed::DRAFT_VOCAB_FILE);
+        std::fs::write(&vocab, b"vocab").unwrap();
+        let with_vocab = plan_mtp(&dir);
+        let args: Vec<&str> = with_vocab["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            args[args
+                .iter()
+                .position(|a| *a == "--draft-vocab-file")
+                .expect("draft vocab flag")
+                + 1],
+            vocab.to_string_lossy()
+        );
+
+        // With the switch off, the start names no drafter at all.
+        let plain = build_engine_plan(
+            &paths,
+            &select_tuning_profile(16_380),
+            ServeSettings {
+                max_context: 65_536,
+                kv_format: "nvfp4",
+                parallel: 1,
+                mtp_enabled: false,
+            },
+            "test-key",
+            None,
+            &dir,
+            &tokenizer,
+        )
+        .unwrap();
+        let args: Vec<&str> = plain["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(args.contains(&"--no-draft"));
+        assert!(!args.contains(&"--draft-head-q4"));
+        assert_eq!(plain["drafting"], "off");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn polystrata_vision_block_needs_both_the_reader_and_the_projector() {
+        let paths = polystrata_paths_fixture();
+        let control = paths.control_dir.clone().unwrap();
+        let tokenizer = paths.tokenizer_dir.clone().unwrap();
+        let base = build_engine_plan(
+            &paths,
+            &select_tuning_profile(16_380),
+            ServeSettings::conservative(16_380, true),
+            "test-key",
+            None,
+            &control,
+            &tokenizer,
+        )
+        .expect("polystrata profile");
+        let vision = &base["vision"];
+        assert_eq!(
+            vision["exe"],
+            paths.vision_exe.as_ref().unwrap().to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            vision["mmproj"],
+            paths.mmproj_file.as_ref().unwrap().to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            vision["model"],
+            paths.model_file.as_ref().unwrap().to_string_lossy().as_ref()
+        );
+        // 0 MiB of VRAM until a picture arrives, then unloaded after idle.
+        assert_eq!(vision["gpu"], false);
+        assert_eq!(vision["elastic"], true);
+        assert_eq!(vision["threads"], VISION_THREADS);
+        assert_eq!(vision["max_tokens"], VISION_MAX_TOKENS);
+
+        // A text-only install (no reader, or no projector) never writes the
+        // block, so Control keeps pictures off instead of failing the start.
+        let mut no_reader = paths.clone();
+        no_reader.vision_exe = None;
+        let plan = build_engine_plan(
+            &no_reader,
+            &select_tuning_profile(16_380),
+            ServeSettings::conservative(16_380, true),
+            "test-key",
+            None,
+            &no_reader.control_dir.clone().unwrap(),
+            &no_reader.tokenizer_dir.clone().unwrap(),
+        )
+        .unwrap();
+        assert!(plan.get("vision").is_none());
+
+        let mut no_mmproj = paths.clone();
+        no_mmproj.mmproj_file = None;
+        let plan = build_engine_plan(
+            &no_mmproj,
+            &select_tuning_profile(16_380),
+            ServeSettings::conservative(16_380, true),
+            "test-key",
+            None,
+            &no_mmproj.control_dir.clone().unwrap(),
+            &no_mmproj.tokenizer_dir.clone().unwrap(),
+        )
+        .unwrap();
+        assert!(plan.get("vision").is_none());
+    }
+
+    #[test]
+    fn engine_threads_half_the_logical_cores_minus_one_clamped() {
+        assert_eq!(engine_threads(12), 5);
+        assert_eq!(engine_threads(16), 6);
+        assert_eq!(engine_threads(32), 6);
+        assert_eq!(engine_threads(8), 3);
+        assert_eq!(engine_threads(4), 2);
+        assert_eq!(engine_threads(2), 2);
+        assert_eq!(engine_threads(1), 2);
+        assert_eq!(engine_threads(0), 2);
+    }
+
+    #[test]
+    fn mtp_availability_is_implied_by_polystrata_and_needs_a_sidecar_otherwise() {
+        let poly = polystrata_paths_fixture();
+        assert!(poly.mtp_available(), "the GGUF build bakes the MTP head in");
+        assert!(poly.polystrata());
+        assert!(poly.vision_ready());
+
+        let legacy = qwen_paths_fixture();
+        assert!(!legacy.polystrata());
+        assert!(!legacy.vision_ready());
+        assert!(
+            legacy.mtp_available(),
+            "a verified `.strata` sidecar keeps legacy MTP working"
+        );
+        let mut no_sidecar = legacy.clone();
+        no_sidecar.drafter_file = None;
+        assert!(!no_sidecar.mtp_available());
     }
 
     #[test]
@@ -3390,6 +4171,329 @@ mod tests {
     }
 
     #[test]
+    fn auto_managed_upgrade_gate_blocks_weight_migrations_and_multi_gb_downloads() {
+        // A weight-family migration must never auto-start at boot, however
+        // small the accounting says it is: explicit Settings confirmation.
+        assert!(!auto_managed_upgrade_allowed(true, true, 0));
+        assert!(!auto_managed_upgrade_allowed(true, true, 500_000_000));
+        assert!(!auto_managed_upgrade_allowed(true, true, 28_800_000_000));
+        // Over the 2 GB cap: blocked (the silent 28.8 GB boot download).
+        assert!(!auto_managed_upgrade_allowed(true, false, 2_000_000_001));
+        assert!(!auto_managed_upgrade_allowed(true, false, 28_800_000_000));
+        // At/under the cap, runtime-only updates still auto-apply.
+        assert!(auto_managed_upgrade_allowed(true, false, 2_000_000_000));
+        assert!(auto_managed_upgrade_allowed(true, false, 500_000_000));
+        assert!(auto_managed_upgrade_allowed(true, false, 0));
+        assert!(!auto_managed_upgrade_allowed(false, false, 0));
+        assert_eq!(AUTO_UPGRADE_MAX_DOWNLOAD_BYTES, 2_000_000_000);
+    }
+
+    #[test]
+    fn legacy_inkling_settings_and_plan_force_int8_and_clamp_context() {
+        // A polluted PolyStrata max tier must never reach Inkling.
+        let polluted = TuningProfile {
+            id: "fast_112k",
+            max_context: 262_144,
+            kv_format: "nvfp4",
+            kv_offload: "off",
+            vram_experts_gb: "8.6",
+            parallel: 1,
+        };
+        let settings = legacy_inkling_serve_settings(&polluted);
+        assert_eq!(settings.kv_format, "int8");
+        assert_eq!(settings.kv_format, LEGACY_ENGINE_KV_FORMAT);
+        assert_eq!(settings.max_context, 65_536);
+        assert!(settings.max_context <= 65_536);
+        // A smaller legitimate tier keeps its own value.
+        let small = legacy_inkling_serve_settings(&select_tuning_profile(8_192));
+        assert_eq!(small.max_context, 32_768);
+        assert_eq!(small.kv_format, "int8");
+
+        let mut paths = qwen_paths_fixture();
+        paths.legacy_inkling = true;
+        paths.ple_file = None;
+        paths.model_file = Some(PathBuf::from(
+            "C:/kotoba/inkling-model/Inkling-2-Mini-SQ-10.strata",
+        ));
+        paths.drafter_file = Some(PathBuf::from("C:/kotoba/inkling-model/dflash2.safetensors"));
+        paths.tokenizer_dir = Some(PathBuf::from("C:/kotoba/inkling-tokenizer"));
+        let run = build_engine_plan(
+            &paths,
+            &polluted,
+            ServeSettings {
+                max_context: 262_144,
+                kv_format: "nvfp4",
+                parallel: 1,
+                mtp_enabled: true,
+            },
+            "test-key",
+            None,
+            Path::new("C:/kotoba/control"),
+            Path::new("C:/kotoba/inkling-tokenizer"),
+        )
+        .expect("inkling profile");
+        let args: Vec<&str> = run["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let flag = |name: &str| args[args.iter().position(|a| *a == name).unwrap() + 1];
+        assert_eq!(flag("--kv"), "int8");
+        assert_eq!(flag("--max-context"), "65536");
+        assert!(!args.contains(&"nvfp4"));
+        assert!(!args.contains(&"262144"));
+    }
+
+    #[test]
+    fn startup_failure_cleanup_resets_starting_records_error_and_notifies() {
+        let mgr = LocalAiManager::new();
+        {
+            let mut st = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.starting = true;
+            st.running = false;
+            st.last_error = None;
+        }
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let on_status = move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+        let err = mgr.fail_startup("boom".to_string(), &on_status);
+        assert_eq!(err, "boom");
+        {
+            let st = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!st.starting, "starting must reset so Local AI is not stuck");
+            assert!(!st.running);
+            assert_eq!(st.last_error.as_deref(), Some("boom"));
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn smoke_settings_are_compute_aware_and_use_real_mtp_availability() {
+        // Turing SM 7.5 has no FP4 kernels: smoke must use q8_0, not nvfp4.
+        assert_eq!(
+            smoke_serve_settings(16_380, true, Some("7.5")).kv_format,
+            "q8_0"
+        );
+        assert_eq!(
+            smoke_serve_settings(16_380, true, Some("8.6")).kv_format,
+            "nvfp4"
+        );
+        assert_eq!(
+            smoke_serve_settings(16_380, true, None).kv_format,
+            "q8_0"
+        );
+        // PolyStrata: no sidecar file, but the baked-in head means MTP is
+        // available and the smoke runs with its real serving MTP setting.
+        let poly = polystrata_paths_fixture();
+        assert!(poly.drafter_file.is_none());
+        assert!(poly.mtp_available());
+        assert!(poly.vision_ready());
+        let poly_smoke = smoke_serve_settings(16_380, poly.mtp_available(), Some("8.9"));
+        assert!(poly_smoke.mtp_enabled);
+        assert_eq!(poly_smoke.kv_format, "nvfp4");
+    }
+
+    #[test]
+    fn tuning_gpu_key_includes_engine_kind() {
+        assert_eq!(polystrata_paths_fixture().engine_kind(), "polystrata");
+        assert_eq!(qwen_paths_fixture().engine_kind(), "q4-lite");
+        let poly = LocalAiManager::build_tuning_gpu_key(
+            Some("RTX 4060 Ti"),
+            16_380,
+            Some("581.15"),
+            CudaVariant::Cuda13,
+            polystrata_paths_fixture().engine_kind(),
+        );
+        assert!(poly.contains("engine:polystrata-"), "{poly}");
+        let legacy = LocalAiManager::build_tuning_gpu_key(
+            Some("RTX 4060 Ti"),
+            16_380,
+            Some("581.15"),
+            CudaVariant::Cuda12,
+            qwen_paths_fixture().engine_kind(),
+        );
+        assert!(legacy.contains("engine:q4-lite-"), "{legacy}");
+        assert_ne!(poly, legacy);
+    }
+
+    #[test]
+    fn dead_q4_lite_engine_removed_only_when_polystrata_present() {
+        let dir = std::env::temp_dir().join(format!(
+            "kotoba-dead-q4lite-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(managed::ENGINE_EXE_NAME), b"poly").unwrap();
+        std::fs::write(dir.join(managed::LEGACY_QWEN4_ENGINE_EXE), b"legacy")
+            .unwrap();
+        remove_dead_q4_lite_engine(&dir);
+        assert!(dir.join(managed::ENGINE_EXE_NAME).is_file());
+        assert!(!dir.join(managed::LEGACY_QWEN4_ENGINE_EXE).exists());
+        // Guard: without a verified PolyStrata binary the legacy engine stays.
+        let legacy_only = dir.join("legacy-only");
+        std::fs::create_dir_all(&legacy_only).unwrap();
+        std::fs::write(legacy_only.join(managed::LEGACY_QWEN4_ENGINE_EXE), b"legacy")
+            .unwrap();
+        remove_dead_q4_lite_engine(&legacy_only);
+        assert!(legacy_only.join(managed::LEGACY_QWEN4_ENGINE_EXE).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_q4_lite_plan_clamps_context_and_forces_int8_kv() {
+        let paths = qwen_paths_fixture();
+        let control = paths.control_dir.clone().unwrap();
+        let tokenizer = paths.tokenizer_dir.clone().unwrap();
+        // The PolyStrata maximum tier and `nvfp4` KV must never reach
+        // `strata-q4-lite.exe`: it tops out at 65,536 context and has no FP4
+        // KV kernels.
+        let plan = build_engine_plan(
+            &paths,
+            &select_tuning_profile(16_380),
+            ServeSettings {
+                max_context: 262_144,
+                kv_format: "nvfp4",
+                parallel: 1,
+                mtp_enabled: true,
+            },
+            "test-key",
+            None,
+            &control,
+            &tokenizer,
+        )
+        .expect("legacy profile");
+        let args: Vec<&str> = plan["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let flag = |name: &str| args[args.iter().position(|a| *a == name).unwrap() + 1];
+        assert_eq!(flag("--max-ctx"), LEGACY_ENGINE_MAX_CONTEXT.to_string());
+        assert_eq!(flag("--kv"), LEGACY_ENGINE_KV_FORMAT);
+        assert_eq!(flag("--kv"), "int8");
+        assert!(!args.contains(&"nvfp4"));
+        assert!(!args.contains(&"262144"));
+        // A smaller request keeps its own value.
+        let small = build_engine_plan(
+            &paths,
+            &select_tuning_profile(16_380),
+            ServeSettings {
+                max_context: 32_768,
+                kv_format: "nvfp4",
+                parallel: 1,
+                mtp_enabled: false,
+            },
+            "test-key",
+            None,
+            &control,
+            &tokenizer,
+        )
+        .expect("legacy profile");
+        let small_args: Vec<&str> = small["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            small_args[small_args.iter().position(|a| *a == "--max-ctx").unwrap() + 1],
+            "32768"
+        );
+    }
+
+    #[test]
+    fn normalize_engine_dir_flattens_a_wrapped_polystrata_zip_over_the_support_package() {
+        let dir = std::env::temp_dir().join(format!(
+            "kotoba-normalize-engine-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // The CUDA 13 support package already left `strata-q4-lite.exe` at the
+        // root; a wrapped PolyStrata ZIP must still be flattened, otherwise the
+        // required root `strata-poly.exe` check fails.
+        std::fs::write(dir.join(managed::LEGACY_QWEN4_ENGINE_EXE), b"legacy").unwrap();
+        std::fs::write(dir.join("cublas64_13.dll"), b"dll").unwrap();
+        assert!(normalize_engine_dir(&dir, managed::LEGACY_QWEN4_ENGINE_EXE).is_ok());
+
+        let nested = dir.join("strata-poly-windows-x64-7c16e2d3");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join(managed::ENGINE_EXE_NAME), b"poly").unwrap();
+        std::fs::write(nested.join(managed::VISION_EXE_NAME), b"vision").unwrap();
+        std::fs::write(nested.join("BUILD.json"), b"{}").unwrap();
+
+        normalize_engine_dir(&dir, managed::ENGINE_EXE_NAME).expect("flattened");
+        assert!(dir.join(managed::ENGINE_EXE_NAME).is_file());
+        assert!(dir.join(managed::VISION_EXE_NAME).is_file());
+        assert!(dir.join("BUILD.json").is_file());
+        // Earlier archive files survive, the wrapper folder is gone.
+        assert!(dir.join(managed::LEGACY_QWEN4_ENGINE_EXE).is_file());
+        assert!(dir.join("cublas64_13.dll").is_file());
+        assert!(!nested.exists());
+        assert!(managed::engine_exe_in(&dir).is_some());
+
+        // A missing expected binary fails closed instead of leaving a
+        // half-flattened engine folder.
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(normalize_engine_dir(&empty, managed::ENGINE_EXE_NAME).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_legacy_custom_folder_resolves_the_strata_weight_family() {
+        let root = std::env::temp_dir().join(format!(
+            "kotoba-resolve-legacy-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let control = root.join("control");
+        std::fs::create_dir_all(control.join("python")).unwrap();
+        std::fs::write(control.join("strata.py"), b"# control").unwrap();
+        std::fs::write(control.join("python").join("python.exe"), b"py").unwrap();
+        let engine = root.join("qwen4-engine");
+        std::fs::create_dir_all(&engine).unwrap();
+        std::fs::write(engine.join(managed::LEGACY_QWEN4_ENGINE_EXE), b"engine").unwrap();
+        let model = root.join(managed::MODEL_SUBDIR);
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(
+            model.join(managed::LEGACY_WEIGHTS_FILE_NAME),
+            b"strata-trunk",
+        )
+        .unwrap();
+        std::fs::write(
+            model.join(managed::LEGACY_PLE_ARTIFACT.local_name),
+            b"ple-q4",
+        )
+        .unwrap();
+        let tokenizer = root.join(managed::TOKENIZER_SUBDIR);
+        std::fs::create_dir_all(&tokenizer).unwrap();
+        for artifact in managed::TOKENIZER_ARTIFACTS.iter().filter(|a| a.required) {
+            std::fs::write(tokenizer.join(artifact.local_name), b"tok").unwrap();
+        }
+
+        let paths = resolve_local_paths_in(&root, Some(&root));
+        assert!(paths.is_complete());
+        assert!(!paths.polystrata(), "strata-q4-lite is not the GGUF engine");
+        assert_eq!(
+            paths.model_file.as_deref(),
+            Some(model.join(managed::LEGACY_WEIGHTS_FILE_NAME).as_path())
+        );
+        assert_eq!(
+            paths.ple_file.as_deref(),
+            Some(
+                model
+                    .join(managed::LEGACY_PLE_ARTIFACT.local_name)
+                    .as_path()
+            )
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn readiness_and_driver_parsers_are_fail_closed() {
         assert!(completion_response_is_usable(&serde_json::json!({
             "choices": [{"message": {"role": "assistant", "content": "p"}}]
@@ -3410,12 +4514,15 @@ mod tests {
         );
     }
 
+    /// The legacy `strata-q4-lite` install (a custom / v0.1.5 layout), used by
+    /// the legacy-plan tests.
     fn qwen_paths_fixture() -> ResolvedLocalPaths {
         ResolvedLocalPaths {
             managed_root: PathBuf::from("C:/kotoba/local-ai"),
             engine_exe: Some(PathBuf::from(
                 "C:/kotoba/runtime/pair/engine/strata-q4-lite.exe",
             )),
+            vision_exe: None,
             control_dir: Some(PathBuf::from("C:/kotoba/runtime/pair/control")),
             python_exe: Some(PathBuf::from(
                 "C:/kotoba/runtime/pair/control/python/python.exe",
@@ -3429,12 +4536,55 @@ mod tests {
             ple_file: Some(PathBuf::from(
                 "C:/kotoba/qwen4-model/Qwen4-35B-A3B-PLE-Q4.gguf",
             )),
+            mmproj_file: None,
             tokenizer_dir: Some(PathBuf::from("C:/kotoba/qwen4-tokenizer")),
             reused_existing: false,
             install_layout: InstallLayout::Versioned {
                 version: MANAGED_RUNTIME_VERSION.to_string(),
                 variant: CudaVariant::Cuda13,
                 dir: PathBuf::from("C:/kotoba/runtime/pair"),
+            },
+            runtime_version: Some(UPSTREAM_RUNTIME_VERSION.to_string()),
+            managed_revision: Some(MANAGED_RUNTIME_VERSION.to_string()),
+            cuda_variant: Some(CudaVariant::Cuda13),
+            legacy_inkling: false,
+            qwen_weights_present: true,
+        }
+    }
+
+    /// The shipped PolyStrata install: `strata-poly.exe` + `strata-vision.exe`
+    /// beside the control, both GGUF shards and the vision projector.
+    fn polystrata_paths_fixture() -> ResolvedLocalPaths {
+        let engine_dir = PathBuf::from("C:/kotoba/runtime/0.2.20-poly.12-cuda13/engine");
+        ResolvedLocalPaths {
+            managed_root: PathBuf::from("C:/kotoba/local-ai"),
+            engine_exe: Some(engine_dir.join(managed::ENGINE_EXE_NAME)),
+            vision_exe: Some(engine_dir.join(managed::VISION_EXE_NAME)),
+            control_dir: Some(PathBuf::from(
+                "C:/kotoba/runtime/0.2.20-poly.12-cuda13/control",
+            )),
+            python_exe: Some(PathBuf::from(
+                "C:/kotoba/runtime/0.2.20-poly.12-cuda13/control/python/python.exe",
+            )),
+            model_file: Some(PathBuf::from(format!(
+                "C:/kotoba/qwen4-model/{}",
+                managed::WEIGHTS_FILE_NAME
+            ))),
+            drafter_file: None,
+            ple_file: Some(PathBuf::from(format!(
+                "C:/kotoba/qwen4-model/{}",
+                managed::PLE_SHARD_FILE_NAME
+            ))),
+            mmproj_file: Some(PathBuf::from(format!(
+                "C:/kotoba/qwen4-model/{}",
+                managed::MMPROJ_FILE_NAME
+            ))),
+            tokenizer_dir: Some(PathBuf::from("C:/kotoba/qwen4-tokenizer")),
+            reused_existing: false,
+            install_layout: InstallLayout::Versioned {
+                version: MANAGED_RUNTIME_VERSION.to_string(),
+                variant: CudaVariant::Cuda13,
+                dir: PathBuf::from("C:/kotoba/runtime/0.2.20-poly.12-cuda13"),
             },
             runtime_version: Some(UPSTREAM_RUNTIME_VERSION.to_string()),
             managed_revision: Some(MANAGED_RUNTIME_VERSION.to_string()),

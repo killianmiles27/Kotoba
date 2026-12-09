@@ -17,6 +17,7 @@ import { useShallow } from "zustand/react/shallow";
 import { searchWorkspace } from "../lib/ipc";
 import { useKotobaStore } from "../lib/store";
 import type { SearchHit } from "../lib/types";
+import type { DeploymentProfile } from "../lib/harnessTypes";
 import { useDialogFocus } from "../lib/useDialogFocus";
 
 type PaletteGroup = "Sessions" | "Files" | "Studios" | "Quick Actions";
@@ -104,6 +105,8 @@ interface CommandPaletteProps {
   onClose: () => void;
   /** Shell owns section state: selecting a session goes Home + sets the active conversation. */
   onSelectConversation: (id: string) => void;
+  /** Live deployment profile; the browser action is hidden when air-gapped. */
+  deploymentProfile?: DeploymentProfile;
 }
 
 /**
@@ -115,6 +118,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
   open,
   onClose,
   onSelectConversation,
+  deploymentProfile,
 }) => {
   const {
     conversations,
@@ -318,7 +322,12 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
         onClose();
       },
     },
-  ].filter((action) => matches(action.label));
+  // Air-gapped deployments have no live browser: never offer the action.
+  ].filter(
+    (action) =>
+      matches(action.label) &&
+      !(deploymentProfile === "defense_airgap" && action.id === "open-browser"),
+  );
 
   const sections: PaletteSection[] = [
     { group: "Sessions", items: sessionItems },
