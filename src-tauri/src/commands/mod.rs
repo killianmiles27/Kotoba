@@ -4,7 +4,7 @@
 //! storage / secrets layers. All errors are flattened to `String` for Tauri.
 
 mod agent_tools;
-pub use agent_tools::{definitions as agent_tool_definitions, GOLDFISH_REVIEW_PROMPT, SYSTEM_PROMPT};
+pub use agent_tools::{GOLDFISH_REVIEW_PROMPT, SYSTEM_PROMPT};
 
 pub mod harness;
 pub use harness::*;
@@ -246,7 +246,7 @@ fn select_tools_for_turn(content: &str, has_artifact: bool, has_attachments: boo
     !has_artifact && !has_attachments && !plan_mode && content.chars().count() <= 300 && content.split_whitespace().count() <= 40 && !has_keyword
 }
 
-pub fn lean_tool_definitions() -> Vec<providers::ToolDefinition> {
+fn lean_tool_definitions() -> Vec<providers::ToolDefinition> {
     const CORE: &[&str] = &["web_search", "read_urls_batch", "browser_open_and_read", "create_doc", "create_slides", "create_sheet"];
     agent_tools::definitions().into_iter().filter(|tool| CORE.contains(&tool.name.as_str())).collect()
 }
