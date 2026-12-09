@@ -250,7 +250,10 @@ export default function App() {
     setDeploymentProfile(profile);
   }, []);
   const toggleFocusMode = useCallback(() => setFocusMode((active) => !active), []);
-  const anyModalOpen = paletteOpen || onboardingOpen || settingsOpen;
+  // The harness drawer counts here too: `openHarness` captures the shell
+  // invoker, so closing it must trigger the same focus restore (and clear
+  // the ref) instead of leaking a stale invoker into the next dialog.
+  const anyModalOpen = paletteOpen || onboardingOpen || settingsOpen || harnessOpen;
   const workspaceObscured = anyModalOpen || approvalOpen || harnessOpen;
 
   const openArtifact = openArtifactId
@@ -497,6 +500,7 @@ export default function App() {
       onSelectSection={setActiveSection}
       onOpenProviders={openSettings}
       compact={hasRightPane}
+      deploymentProfile={deploymentProfile}
     />
   );
 
@@ -693,6 +697,7 @@ export default function App() {
             open={paletteOpen}
             onClose={() => setPaletteOpen(false)}
             onSelectConversation={handleSelectConversationFromPalette}
+            deploymentProfile={deploymentProfile}
           />
         </Suspense>
       )}

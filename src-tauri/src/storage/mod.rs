@@ -296,28 +296,78 @@ impl Database {
     }
 
     pub fn replace_provider_models(&self, provider_id: &str, models: &[crate::providers::DiscoveredModel]) -> Result<Vec<Model>, StorageError> {
-        let conn = self.lock_conn();
-        let mut existing: HashMap<String, bool> = HashMap::new();
-        let mut stmt = conn.prepare("SELECT model_id, enabled FROM models WHERE provider_id = ?1")?;
-        let rows = stmt.query_map(params![provider_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0)))?;
-        for r in rows { let (mid, en) = r?; existing.insert(mid, en); }
-        drop(stmt);
         // Deduplicate incoming models by model_id (case-insensitive) so a
         // provider that returns duplicate ids can never create duplicate rows.
+        // This is pure CPU work, so it happens before the transaction opens.
         let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         let models: Vec<&crate::providers::DiscoveredModel> = models
             .iter()
             .filter(|m| seen_ids.insert(m.model_id.to_ascii_lowercase()))
             .collect();
-        let first_sync = existing.is_empty();
-        conn.execute("DELETE FROM models WHERE provider_id = ?1", params![provider_id])?;
-        for m in &models {
-            let id = new_id();
-            let capabilities = serde_json::to_string(&m.capabilities).unwrap_or_else(|_| "[]".to_string());
-            let enabled = if let Some(prev) = existing.get(&m.model_id) { *prev } else if first_sync { if models.len() <= 10 { true } else { m.is_recommended } } else { m.is_recommended };
-            conn.execute("INSERT INTO models (id, provider_id, model_id, display_name, context_window, capabilities, enabled, is_recommended) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![id, provider_id, m.model_id, m.display_name, m.context_window, capabilities, enabled as i64, m.is_recommended as i64])?;
+        {
+            let mut conn = self.lock_conn();
+            // One atomic unit: BEGIN IMMEDIATE takes the write lock up front
+            // so the existing-row snapshot, the upserts, and the stale-row
+            // deletes below either all commit together or not at all. Any
+            // error propagates with `?`, dropping the transaction, and
+            // rusqlite rolls back on drop when it was not committed.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            // Snapshot the provider's current rows keyed by model_id. The
+            // (provider_id, model_id) pair is the upsert key; model_id is
+            // matched case-insensitively, mirroring the dedupe above, so a
+            // provider that changes an id's casing still keeps its row.
+            let existing_rows: Vec<(String, String, bool)> = {
+                let mut stmt = tx.prepare("SELECT id, model_id, enabled FROM models WHERE provider_id = ?1")?;
+                let rows = stmt.query_map(params![provider_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)? != 0))
+                })?;
+                let mut out = Vec::new();
+                for r in rows { out.push(r?); }
+                out
+            };
+            let first_sync = existing_rows.is_empty();
+            // First row wins per key; any legacy duplicates for a key are
+            // treated as stale and deleted below (they are never kept).
+            let mut existing_by_key: HashMap<String, (String, bool)> = HashMap::new();
+            for (id, model_id, enabled) in &existing_rows {
+                existing_by_key
+                    .entry(model_id.to_ascii_lowercase())
+                    .or_insert_with(|| (id.clone(), *enabled));
+            }
+            let mut kept_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for m in &models {
+                let capabilities = serde_json::to_string(&m.capabilities).unwrap_or_else(|_| "[]".to_string());
+                if let Some((existing_id, _prev_enabled)) = existing_by_key.get(&m.model_id.to_ascii_lowercase()) {
+                    // Upsert in place: the row keeps its UUID `id` and its
+                    // `enabled` flag, so saved selectedModelId/defaultModelId
+                    // settings and conversation model_id references stay
+                    // valid across re-syncs. Only catalog fields refresh.
+                    tx.execute(
+                        "UPDATE models SET model_id = ?1, display_name = ?2, context_window = ?3, capabilities = ?4, is_recommended = ?5 WHERE id = ?6 AND provider_id = ?7",
+                        params![m.model_id, m.display_name, m.context_window, capabilities, m.is_recommended as i64, existing_id, provider_id],
+                    )?;
+                    kept_ids.insert(existing_id.clone());
+                } else {
+                    // New model: fresh UUID and the original enabled
+                    // heuristic (first sync of a small catalog enables all;
+                    // otherwise only recommended models start enabled).
+                    let enabled = if first_sync { if models.len() <= 10 { true } else { m.is_recommended } } else { m.is_recommended };
+                    tx.execute(
+                        "INSERT INTO models (id, provider_id, model_id, display_name, context_window, capabilities, enabled, is_recommended) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![new_id(), provider_id, m.model_id, m.display_name, m.context_window, capabilities, enabled as i64, m.is_recommended as i64],
+                    )?;
+                }
+            }
+            // Delete only this provider's rows that are no longer in the
+            // incoming catalog (plus any unkept legacy duplicates). Rows
+            // belonging to other providers are never touched.
+            for (id, _, _) in &existing_rows {
+                if !kept_ids.contains(id) {
+                    tx.execute("DELETE FROM models WHERE id = ?1 AND provider_id = ?2", params![id, provider_id])?;
+                }
+            }
+            tx.commit()?;
         }
-        drop(conn);
         self.list_models_for_provider(Some(provider_id))
     }
 
@@ -1983,6 +2033,228 @@ impl Database {
             params![new_id(), conversation_id, content, now_iso()],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod replace_provider_models_tests {
+    use super::*;
+    use crate::providers::DiscoveredModel;
+
+    fn make_provider(db: &Database, name: &str) -> Provider {
+        db.upsert_provider(UpsertProviderInput {
+            id: None,
+            name: name.to_string(),
+            kind: "custom_openai".to_string(),
+            base_url: None,
+            enabled: Some(true),
+        })
+        .expect("upsert provider")
+    }
+
+    fn dm(model_id: &str, display_name: &str, is_recommended: bool) -> DiscoveredModel {
+        DiscoveredModel {
+            model_id: model_id.to_string(),
+            display_name: display_name.to_string(),
+            context_window: Some(128_000),
+            capabilities: vec!["tools".to_string()],
+            is_recommended,
+        }
+    }
+
+    fn by_model_id<'a>(models: &'a [Model], model_id: &str) -> &'a Model {
+        models
+            .iter()
+            .find(|m| m.model_id == model_id)
+            .unwrap_or_else(|| panic!("model {model_id} not found in {models:?}"))
+    }
+
+    #[test]
+    fn repeated_sync_preserves_uuids_and_enabled_and_updates_catalog_fields() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let provider = make_provider(&db, "Sync Provider");
+        let other = make_provider(&db, "Other Provider");
+
+        // First sync (<= 10 models): every model starts enabled.
+        let first = db
+            .replace_provider_models(
+                &provider.id,
+                &[
+                    dm("gpt-a", "Alpha", false),
+                    dm("gpt-b", "Beta", false),
+                    dm("gpt-c", "Gamma", false),
+                ],
+            )
+            .unwrap();
+        assert_eq!(first.len(), 3);
+        assert!(first.iter().all(|m| m.enabled));
+        let a_id = by_model_id(&first, "gpt-a").id.clone();
+        let b_id = by_model_id(&first, "gpt-b").id.clone();
+        let c_id = by_model_id(&first, "gpt-c").id.clone();
+
+        // User state that must survive re-syncs: B disabled by hand, a
+        // conversation and the saved default selection referencing A's UUID.
+        db.set_model_enabled(&b_id, false).unwrap();
+        let conversation = db
+            .create_conversation(CreateConversationInput {
+                title: None,
+                project_id: None,
+                model_id: Some(a_id.clone()),
+            })
+            .unwrap();
+        db.set_setting("defaultModelId", &a_id).unwrap();
+        db.set_setting("selectedModelId", &a_id).unwrap();
+
+        // Another provider happens to carry the same model_id string.
+        let other_synced = db
+            .replace_provider_models(&other.id, &[dm("gpt-a", "Other Alpha", false)])
+            .unwrap();
+        let other_a_id = other_synced[0].id.clone();
+        assert_ne!(other_a_id, a_id);
+
+        // Second sync: A/B kept (catalog fields refreshed), C dropped,
+        // D/E newly discovered. B is now flagged recommended upstream, but
+        // its preserved disabled flag must win.
+        let mut a_v2 = dm("gpt-a", "Alpha v2", false);
+        a_v2.context_window = Some(256_000);
+        let catalog_v2 = vec![
+            a_v2,
+            dm("gpt-b", "Beta v2", true),
+            dm("gpt-d", "Delta", false),
+            dm("gpt-e", "Epsilon", true),
+        ];
+        let second = db.replace_provider_models(&provider.id, &catalog_v2).unwrap();
+        assert_eq!(second.len(), 4);
+
+        let a = by_model_id(&second, "gpt-a");
+        assert_eq!(a.id, a_id, "existing model keeps its UUID across re-sync");
+        assert!(a.enabled, "existing enabled flag is preserved");
+        assert_eq!(a.display_name, "Alpha v2");
+        assert_eq!(a.context_window, Some(256_000));
+
+        let b = by_model_id(&second, "gpt-b");
+        assert_eq!(b.id, b_id);
+        assert!(!b.enabled, "hand-disabled model stays disabled across re-sync");
+        assert!(b.is_recommended, "catalog fields still refresh on the kept row");
+
+        // Dropped model is gone; new models get fresh UUIDs and the
+        // non-first-sync heuristic (enabled iff recommended).
+        assert!(second.iter().all(|m| m.id != c_id));
+        assert!(second.iter().all(|m| m.model_id != "gpt-c"));
+        let d = by_model_id(&second, "gpt-d");
+        assert!(![a_id.as_str(), b_id.as_str(), c_id.as_str()].contains(&d.id.as_str()));
+        assert!(!d.enabled);
+        let e = by_model_id(&second, "gpt-e");
+        assert!(e.enabled);
+
+        // Saved references still resolve to a live row with the same UUID.
+        assert!(second.iter().any(|m| m.id == a_id));
+        let convs = db.list_conversations().unwrap();
+        assert_eq!(convs[0].id, conversation.id);
+        assert_eq!(convs[0].model_id.as_deref(), Some(a_id.as_str()));
+        let settings = db.get_settings().unwrap();
+        assert_eq!(settings.get("defaultModelId").map(String::as_str), Some(a_id.as_str()));
+        assert_eq!(settings.get("selectedModelId").map(String::as_str), Some(a_id.as_str()));
+
+        // The other provider's identically-named model is untouched.
+        let other_rows = db.list_models_for_provider(Some(&other.id)).unwrap();
+        assert_eq!(other_rows.len(), 1);
+        assert_eq!(other_rows[0].id, other_a_id);
+
+        // Third sync with an identical catalog is a no-op for identity:
+        // every UUID and enabled flag is stable.
+        let third = db.replace_provider_models(&provider.id, &catalog_v2).unwrap();
+        assert_eq!(third.len(), second.len());
+        for m2 in &second {
+            let m3 = by_model_id(&third, &m2.model_id);
+            assert_eq!(m3.id, m2.id);
+            assert_eq!(m3.enabled, m2.enabled);
+        }
+    }
+
+    #[test]
+    fn failed_sync_rolls_back_atomically() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let provider = make_provider(&db, "Atomic Provider");
+        let first = db
+            .replace_provider_models(
+                &provider.id,
+                &[dm("gpt-a", "Alpha", false), dm("gpt-b", "Beta", false)],
+            )
+            .unwrap();
+        let a_id = by_model_id(&first, "gpt-a").id.clone();
+        let b_id = by_model_id(&first, "gpt-b").id.clone();
+        db.set_model_enabled(&b_id, false).unwrap();
+
+        // Force the insert of one incoming model to fail mid-sync, after
+        // the update of gpt-a has already been issued inside the sync.
+        {
+            let conn = db.lock_conn();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_model_sync BEFORE INSERT ON models \
+                 WHEN NEW.model_id = 'acme/boom' \
+                 BEGIN SELECT RAISE(ABORT, 'forced sync failure'); END;",
+            )
+            .unwrap();
+        }
+        let attempt = db.replace_provider_models(
+            &provider.id,
+            &[
+                dm("gpt-a", "SHOULD NOT STICK", false),
+                dm("acme/boom", "Boom", false),
+            ],
+        );
+        assert!(attempt.is_err(), "sync with a failing insert must error");
+
+        // Rollback: no partial update, no deletion of the dropped model,
+        // no new row, and identities/flags are exactly as before.
+        let rows = db.list_models_for_provider(Some(&provider.id)).unwrap();
+        assert_eq!(rows.len(), 2);
+        let a = by_model_id(&rows, "gpt-a");
+        assert_eq!(a.id, a_id);
+        assert_eq!(a.display_name, "Alpha", "in-transaction update must roll back");
+        assert!(a.enabled);
+        let b = by_model_id(&rows, "gpt-b");
+        assert_eq!(b.id, b_id);
+        assert!(!b.enabled);
+
+        // The connection is not left inside a transaction: once the
+        // sabotage is removed the same shape of sync succeeds.
+        db.lock_conn().execute_batch("DROP TRIGGER fail_model_sync;").unwrap();
+        let retried = db
+            .replace_provider_models(&provider.id, &[dm("gpt-a", "Alpha v2", false)])
+            .unwrap();
+        assert_eq!(retried.len(), 1);
+        assert_eq!(retried[0].id, a_id);
+        assert_eq!(retried[0].display_name, "Alpha v2");
+    }
+
+    #[test]
+    fn sync_dedupes_case_insensitively_and_empty_catalog_clears_provider() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let provider = make_provider(&db, "Dedupe Provider");
+        let synced = db
+            .replace_provider_models(
+                &provider.id,
+                &[dm("dup-model", "First", false), dm("DUP-MODEL", "Second", false)],
+            )
+            .unwrap();
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].display_name, "First");
+        let kept_id = synced[0].id.clone();
+
+        // An empty catalog replaces the provider's models with none.
+        let cleared = db.replace_provider_models(&provider.id, &[]).unwrap();
+        assert!(cleared.is_empty());
+        assert!(db.list_models_for_provider(Some(&provider.id)).unwrap().is_empty());
+
+        // Re-adding afterwards is a fresh insert (the row was dropped, so
+        // its old UUID is not resurrected).
+        let readded = db
+            .replace_provider_models(&provider.id, &[dm("dup-model", "First", false)])
+            .unwrap();
+        assert_eq!(readded.len(), 1);
+        assert_ne!(readded[0].id, kept_id);
     }
 }
 

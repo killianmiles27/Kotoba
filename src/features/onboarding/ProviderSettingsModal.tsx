@@ -189,6 +189,11 @@ function errMsg(e: unknown): string {
 /* Built-in Local AI card (AI Models tab)                              */
 /* ------------------------------------------------------------------ */
 
+/** `LocalAiStatus` plus the additive backend `upgrade_plan` (not yet in the shared wire type). */
+type LocalAiStatusWithUpgradePlan = LocalAiStatus & {
+  upgrade_plan?: { download_bytes?: number } | null;
+};
+
 /**
  * One quiet card in the AI Models tab: download the built-in model, see its
  * live state, put it to sleep, or make it the default. No URLs, no keys.
@@ -367,12 +372,47 @@ const LocalAiCard: React.FC = () => {
   const handleUninstall = async () => {
     setWorking(true);
     setError(null);
+    // Capture the Local AI provider/model before uninstalling so we can tell
+    // whether the persisted default pointed at a model that is going away.
+    const removedPid = status?.provider_id;
+    const removedModelId = status?.model_id;
+    const stateBefore = useKotobaStore.getState();
+    const removedModelRowIds = new Set(
+      stateBefore.models
+        .filter(
+          (m) =>
+            (removedPid ? m.provider_id === removedPid : false) ||
+            (removedModelId ? m.id === removedModelId || m.model_id === removedModelId : false),
+        )
+        .map((m) => m.id),
+    );
+    const wasDefaultModelRemoved = Boolean(
+      stateBefore.defaultModelId &&
+        (removedModelRowIds.has(stateBefore.defaultModelId) ||
+          stateBefore.defaultModelId === removedModelId),
+    );
     try {
       const next = await uninstallLocalAi();
       setStatus(next);
       setConfirmUninstall(false);
       await refreshProviders().catch(() => {});
-      const removedPid = status?.provider_id; if (removedPid) { useKotobaStore.setState((st) => { const models = st.models.filter((m) => m.provider_id !== removedPid); const selectedModelId = st.selectedModelId && models.some((m) => m.id === st.selectedModelId) ? st.selectedModelId : (models.find((m) => m.enabled)?.id ?? null); return { models, selectedModelId }; }); }
+      if (removedPid) {
+        useKotobaStore.setState((st) => {
+          const models = st.models.filter((m) => m.provider_id !== removedPid);
+          const selectedModelId =
+            st.selectedModelId && models.some((m) => m.id === st.selectedModelId)
+              ? st.selectedModelId
+              : (models.find((m) => m.enabled)?.id ?? null);
+          return { models, selectedModelId };
+        });
+      }
+      // Never leave `defaultModelId` pointing at the uninstalled model:
+      // reassign it to the first remaining enabled model, or clear it.
+      if (wasDefaultModelRemoved) {
+        const remaining = useKotobaStore.getState().models;
+        const replacement = remaining.find((m) => m.enabled) ?? remaining[0] ?? null;
+        await setDefaultModel(replacement?.id ?? null).catch(() => undefined);
+      }
     } catch (e) {
       console.warn("[local-ai] uninstall failed", e);
       setError(errMsg(e));
@@ -381,6 +421,8 @@ const LocalAiCard: React.FC = () => {
     }
   };
 
+  const upgradeDownloadBytes =
+    (status as LocalAiStatusWithUpgradePlan | null)?.upgrade_plan?.download_bytes ?? 0;
   const installed = Boolean(status?.installed);
   const downloading =
     Boolean(progress && !progress.done) ||
@@ -494,7 +536,7 @@ const LocalAiCard: React.FC = () => {
                     className="kt-btn-primary flex h-[28px] items-center gap-[5px] px-[10px] text-[11.5px] leading-[15px] font-semibold disabled:opacity-50"
                   >
                     <RefreshCw className="h-[12px] w-[12px]" strokeWidth={1.85} aria-hidden="true" />
-                    <span>{status.legacy_inkling ? `Switch to Qwen 4 (~${formatLocalAiGb(status.total_size_gb)} GB)` : "Update Local AI"}</span>
+                    <span>{status.legacy_inkling ? `Switch to Qwen 4 (~${formatLocalAiGb(status.total_size_gb)} GB)` : upgradeDownloadBytes > 0 ? `Update Local AI (~${formatLocalAiGb(upgradeDownloadBytes / 1_000_000_000)} GB)` : "Update Local AI"}</span>
                   </button>
                 )}
                 {status.rollback_available && (

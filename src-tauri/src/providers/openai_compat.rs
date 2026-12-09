@@ -145,6 +145,44 @@ fn clean_http_error(status: u16, body: &str) -> ProviderError {
     }
 }
 
+/// Whether `base_url` points at a loopback host (`127.0.0.1` or
+/// `localhost`). Scheme-less values (`127.0.0.1:8000/v1`) are handled
+/// too, and lookalikes such as `127.0.0.1.evil.example` do not match
+/// because the parsed host must equal the loopback name exactly.
+fn is_loopback_base_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let host = url::Url::parse(trimmed)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .unwrap_or_else(|| {
+            let without_scheme = trimmed
+                .split_once("://")
+                .map(|(_, rest)| rest)
+                .unwrap_or(trimmed);
+            let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+            let host_port = authority.rsplit('@').next().unwrap_or(authority);
+            if let Some(stripped) = host_port.strip_prefix('[') {
+                stripped.split(']').next().unwrap_or(stripped).to_string()
+            } else {
+                host_port.split(':').next().unwrap_or(host_port).to_string()
+            }
+        });
+    host.eq_ignore_ascii_case("127.0.0.1") || host.eq_ignore_ascii_case("localhost")
+}
+
+/// Idle wait for the next chunk before any `finish_reason` arrives.
+///
+/// A loopback endpoint serving an image request is a local (CPU)
+/// vision model that may cold-load a large projector before emitting
+/// its first token, so it gets 180s instead of the usual 90s.
+fn first_chunk_timeout(base_url: &str, has_image: bool) -> std::time::Duration {
+    if has_image && is_loopback_base_url(base_url) {
+        std::time::Duration::from_secs(180)
+    } else {
+        std::time::Duration::from_secs(90)
+    }
+}
+
 pub struct OpenAiCompatProvider {
     kind: Kind,
     kind_str: &'static str,
@@ -819,6 +857,11 @@ impl LlmProvider for OpenAiCompatProvider {
         // The command layer fills in the stream event IDs.
         let conv_id = String::new();
         let msg_id = String::new();
+        // CPU vision cold start: a loopback endpoint plus at least one
+        // image may spend >90s loading the vision projector before the
+        // first token, so widen the pre-finish chunk wait to 180s.
+        let has_image = req.messages.iter().any(|m| !m.images.is_empty());
+        let pre_finish_chunk_timeout = first_chunk_timeout(&self.base_url, has_image);
         let is_mistral_vibe = self.kind == Kind::MistralVibe;
         let is_vibe_deepseek = is_mistral_vibe && req.model_id == "deepseek-v4-1-flash-1017";
         // Mistral Vibe: strip reasoning_content from assistant history
@@ -940,15 +983,19 @@ impl LlmProvider for OpenAiCompatProvider {
         let mut buffer = Vec::new();
         let mut tool_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut saw_finish_reason = false;
+        let mut saw_done = false;
+        let mut reached_clean_eof = false;
 
         'stream: loop {
             // Once a server emits finish_reason ("stop" / "tool_calls" / "length"),
             // wait at most 1.5s for trailing usage/[DONE] frames so HTTP/1.1
-            // keep-alive connections never hang the end of a turn.
+            // keep-alive connections never hang the end of a turn. Before
+            // that, use the (possibly widened for loopback vision) idle
+            // timeout for the next chunk / first token.
             let chunk_wait = if saw_finish_reason {
                 std::time::Duration::from_millis(1500)
             } else {
-                std::time::Duration::from_secs(90)
+                pre_finish_chunk_timeout
             };
             let next_chunk = tokio::select! {
                 biased;
@@ -957,7 +1004,10 @@ impl LlmProvider for OpenAiCompatProvider {
             };
             let chunk = match next_chunk {
                 Ok(Some(c)) => c,
-                Ok(None) => break 'stream,
+                Ok(None) => {
+                    reached_clean_eof = true;
+                    break 'stream;
+                }
                 Err(_) if saw_finish_reason => break 'stream,
                 Err(_) => {
                     return Err(ProviderError::Network(
@@ -976,6 +1026,7 @@ impl LlmProvider for OpenAiCompatProvider {
                 let data = trimmed.strip_prefix("data:").map(|s| s.trim());
                 if let Some(payload) = data {
                     if payload == "[DONE]" {
+                        saw_done = true;
                         break 'stream;
                     }
                     if payload.is_empty() {
@@ -1011,6 +1062,15 @@ impl LlmProvider for OpenAiCompatProvider {
                                         })
                                         .await;
                                 }
+                            }
+                            // Any non-null finish_reason on any choice is a
+                            // terminal signal, even if no [DONE] ever follows.
+                            if parsed
+                                .choices
+                                .iter()
+                                .any(|choice| choice.finish_reason.is_some())
+                            {
+                                saw_finish_reason = true;
                             }
                             for choice in parsed.choices.into_iter().take(1) {
                                 if matches!(choice.finish_reason.as_deref(), Some("content_filter")) {
@@ -1095,6 +1155,18 @@ impl LlmProvider for OpenAiCompatProvider {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
+        // Clean EOF with neither a finish_reason nor [DONE] means the
+        // stream was truncated -- whether or not any complete delta
+        // was parsed before EOF (empty stream, an unterminated first
+        // SSE frame, or partial deltas / buffered tool-call
+        // fragments): fail loudly instead of silently saving an
+        // empty/partial response or emitting the buffered tool calls
+        // and reporting success.
+        if reached_clean_eof && !saw_finish_reason && !saw_done {
+            return Err(ProviderError::Protocol(
+                "Incomplete stream: the provider ended the response before sending a finish reason or [DONE] (truncated stream).".to_string(),
+            ));
+        }
         for (_, (mut id, name, arguments)) in tool_calls {
             if name.is_empty() {
                 continue;
@@ -1148,10 +1220,12 @@ fn curated_opencode_go_models() -> Vec<DiscoveredModel> {
 #[cfg(test)]
 mod tests {
     use super::{
-        clean_http_error, parse_error_body, AssistantToolCall, Kind, LlmProvider,
-        OpenAiCompatProvider, ProviderError, StreamEvent, ToolDefinition, UnifiedChatRequest,
-        UnifiedMessage, KIND_OPENCODE_GO,
+        clean_http_error, first_chunk_timeout, is_loopback_base_url, parse_error_body,
+        AssistantToolCall, Kind, LlmProvider, OpenAiCompatProvider, ProviderError,
+        StreamEvent, ToolDefinition, UnifiedChatRequest, UnifiedMessage, KIND_CUSTOM_OPENAI,
+        KIND_OPENCODE_GO,
     };
+    use crate::providers::ImagePart;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -1336,6 +1410,238 @@ mod tests {
                     r#"{"query":"other"}"#.into()
                 ),
             ]
+        );
+    }
+
+    /// Serve `chunks` as a chunked SSE body, close cleanly (no [DONE]
+    /// unless a chunk contains one), and collect the stream outcome
+    /// plus every emitted event.
+    async fn run_sse_chunks(chunks: Vec<Vec<u8>>) -> (Result<(), ProviderError>, Vec<StreamEvent>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push_str(&line.to_ascii_lowercase());
+            }
+            let content_length: usize = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0; content_length];
+            if content_length > 0 {
+                reader.read_exact(&mut body).await.unwrap();
+            }
+            let socket = reader.get_mut();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            for chunk in &chunks {
+                socket
+                    .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                    .await
+                    .unwrap();
+                socket.write_all(chunk).await.unwrap();
+                socket.write_all(b"\r\n").await.unwrap();
+            }
+            socket.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+
+        let provider = OpenAiCompatProvider::new(
+            Kind::CustomOpenAi,
+            KIND_CUSTOM_OPENAI,
+            format!("http://{address}"),
+            None,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let result = provider
+            .stream_chat(
+                UnifiedChatRequest {
+                    messages: vec![UnifiedMessage::text("user", "hi")],
+                    model_id: "test-model".to_string(),
+                    effort: None,
+                    system_prompt: None,
+                    session_id: None,
+                    tools: Vec::new(),
+                },
+                tx,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        server.await.unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        (result, events)
+    }
+
+    fn sse_data_chunk(payload: serde_json::Value) -> Vec<u8> {
+        format!("data: {payload}\r\n").into_bytes()
+    }
+
+    #[tokio::test]
+    async fn incomplete_sse_clean_eof_errors_without_emitting_buffered_tool_calls() {
+        // Partial text plus a buffered tool-call fragment, then the
+        // server closes the body cleanly with neither a finish_reason
+        // nor [DONE]: that is a truncated stream, not a success.
+        let (result, events) = run_sse_chunks(vec![
+            sse_data_chunk(serde_json::json!(
+                {"choices": [{"delta": {"content": "partial "}}]}
+            )),
+            sse_data_chunk(serde_json::json!(
+                {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "web_search", "arguments": "{\"query\": "}}]}}]}
+            )),
+        ])
+        .await;
+
+        let ProviderError::Protocol(message) = result.unwrap_err() else {
+            panic!("expected a Protocol error for a truncated stream");
+        };
+        let lowered = message.to_ascii_lowercase();
+        assert!(lowered.contains("incomplete"), "unexpected error: {message}");
+        assert!(lowered.contains("truncated"), "unexpected error: {message}");
+        // The already-streamed text may stand, but no buffered tool
+        // call may be emitted for a stream that never terminated.
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::TextDelta { delta, .. } if delta == "partial ")),
+            "expected the partial text delta to have streamed"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::ToolCallStart { .. })),
+            "buffered tool calls must not be emitted on truncated EOF"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_sse_clean_eof_errors_as_incomplete_stream() {
+        // No SSE frames at all, then a clean EOF: no terminal event
+        // (finish_reason or [DONE]) was ever received, so this is a
+        // truncated stream, not a successful empty response.
+        let (result, events) = run_sse_chunks(vec![]).await;
+
+        let ProviderError::Protocol(message) = result.unwrap_err() else {
+            panic!("expected a Protocol error for an empty stream at EOF");
+        };
+        let lowered = message.to_ascii_lowercase();
+        assert!(lowered.contains("incomplete"), "unexpected error: {message}");
+        assert!(lowered.contains("truncated"), "unexpected error: {message}");
+        assert!(
+            events.is_empty(),
+            "an empty truncated stream must not emit any events, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unterminated_first_sse_frame_clean_eof_errors_as_incomplete_stream() {
+        // A single SSE frame cut off mid-payload (no newline, no
+        // closing JSON) followed by a clean EOF: no complete delta
+        // was ever parsed and no terminal event arrived, so this is
+        // a truncated stream, not a successful empty response.
+        let (result, events) = run_sse_chunks(vec![
+            br#"data: {"choices":[{"delta":{"content":"unterminated"#.to_vec(),
+        ])
+        .await;
+
+        let ProviderError::Protocol(message) = result.unwrap_err() else {
+            panic!(
+                "expected a Protocol error for an unterminated first frame at EOF"
+            );
+        };
+        let lowered = message.to_ascii_lowercase();
+        assert!(lowered.contains("incomplete"), "unexpected error: {message}");
+        assert!(lowered.contains("truncated"), "unexpected error: {message}");
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                StreamEvent::TextDelta { .. } | StreamEvent::ToolCallStart { .. }
+            )),
+            "an unterminated first frame must not emit text or tool calls, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_clean_eof_after_finish_reason_without_done_succeeds() {
+        // A non-null finish_reason is itself terminal: clean EOF with
+        // no [DONE] afterwards is still a successful turn.
+        let (result, events) = run_sse_chunks(vec![
+            sse_data_chunk(serde_json::json!(
+                {"choices": [{"delta": {"content": "done text"}}]}
+            )),
+            sse_data_chunk(serde_json::json!(
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+            )),
+        ])
+        .await;
+
+        result.unwrap();
+        let mut text = String::new();
+        for event in &events {
+            if let StreamEvent::TextDelta { delta, .. } = event {
+                text.push_str(delta);
+            }
+        }
+        assert_eq!(text, "done text");
+    }
+
+    #[test]
+    fn loopback_image_first_chunk_timeout_is_180s_and_90s_otherwise() {
+        use std::time::Duration;
+
+        // Mirror the production has-image probe over a real request.
+        let mut image_message = UnifiedMessage::text("user", "what is on screen?");
+        image_message.images.push(ImagePart {
+            mime_type: "image/png".to_string(),
+            data_base64: "iVBORw0KGgo=".to_string(),
+        });
+        let request = UnifiedChatRequest {
+            messages: vec![UnifiedMessage::text("user", "hi"), image_message],
+            model_id: "strata-vision".to_string(),
+            effort: None,
+            system_prompt: None,
+            session_id: None,
+            tools: Vec::new(),
+        };
+        let has_image = request.messages.iter().any(|m| !m.images.is_empty());
+        assert!(has_image);
+
+        assert!(is_loopback_base_url("http://127.0.0.1:8000/v1"));
+        assert!(is_loopback_base_url("http://localhost:8000/v1"));
+        assert!(is_loopback_base_url("127.0.0.1:8000/v1"));
+        assert!(!is_loopback_base_url("https://openrouter.ai/api/v1"));
+        assert!(!is_loopback_base_url("http://127.0.0.1.evil.example/v1"));
+
+        // Loopback + image: CPU vision cold load gets 180s.
+        assert_eq!(
+            first_chunk_timeout("http://127.0.0.1:8000/v1", has_image),
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            first_chunk_timeout("http://localhost:8000/v1", has_image),
+            Duration::from_secs(180)
+        );
+        // Loopback without an image, and remote endpoints even with
+        // one, keep the standard 90s wait.
+        assert_eq!(
+            first_chunk_timeout("http://127.0.0.1:8000/v1", false),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            first_chunk_timeout("https://api.openai.com/v1", has_image),
+            Duration::from_secs(90)
         );
     }
 }

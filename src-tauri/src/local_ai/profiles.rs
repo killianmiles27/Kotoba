@@ -84,18 +84,21 @@ impl VramProfile {
         }
     }
 
-    /// Requested context window in tokens.
+    /// Requested context window in tokens (PolyStrata `nvfp4` KV: 576 B/row,
+    /// 45.5% smaller than `q8_0`).
     pub const fn max_context(self) -> i64 {
         match self {
-            Self::Compact8Gb => 16_384,
-            Self::Compact10Gb | Self::Balanced64k => 32_768,
-            Self::Fast112k => 65_536,
+            Self::Compact8Gb => 32_768,
+            Self::Compact10Gb => 65_536,
+            Self::Balanced64k => 131_072,
+            Self::Fast112k => 262_144,
         }
     }
 
-    /// Qwen4 uses int8 KV cache for every tier.
+    /// PolyStrata's `nvfp4` KV cache: the proven format on SM 8.0+ cards.
+    /// [`kv_format_for_compute`] downgrades to `q8_0` below Ampere.
     pub const fn kv_format(self) -> &'static str {
-        "int8"
+        "nvfp4"
     }
 
     /// KV offload is disabled in every supported tier: experts never spill to host.
@@ -998,15 +1001,56 @@ pub fn verify_startup_health(
 // ---------------------------------------------------------------------------
 
 /// Context used below 10 GB of VRAM.
-pub const CONSERVATIVE_CONTEXT_SMALL: i64 = 16_384;
+pub const CONSERVATIVE_CONTEXT_SMALL: i64 = 32_768;
 /// Context used by 10-12 GB cards.
-pub const CONSERVATIVE_CONTEXT_MEDIUM: i64 = 32_768;
-/// Context used by 12 GB+ cards (a validated RTX 4060 Ti 16 GB runs plain 64K at ~70 tok/s).
-pub const CONSERVATIVE_CONTEXT_LARGE: i64 = 65_536;
+pub const CONSERVATIVE_CONTEXT_MEDIUM: i64 = 65_536;
+/// Context used by 12-14.5 GB cards.
+pub const CONSERVATIVE_CONTEXT_LARGE: i64 = 131_072;
+/// Context used by 14.5 GB+ cards (an RTX 4060 Ti 16 GB holds 256K
+/// `nvfp4` at 140.7 tok/s with the Dec 7/8 MTP head).
+pub const CONSERVATIVE_CONTEXT_MAX: i64 = 262_144;
 
 /// Hard floor/ceiling for any measured recommendation.
 pub const SERVING_CONTEXT_FLOOR: i64 = 8_192;
-pub const SERVING_CONTEXT_CEILING: i64 = 65_536;
+pub const SERVING_CONTEXT_CEILING: i64 = 262_144;
+
+/// Lowest compute capability that has native FP4 tensor throughput: Ampere
+/// (SM 8.0) and newer run PolyStrata's `nvfp4` KV cache.
+pub const NVFP4_MIN_COMPUTE: (u32, u32) = (8, 0);
+
+/// Effective floor for `q8_0` fallback contexts: halving in
+/// [`ServeSettings::with_compute`] never drops below 16,384 tokens (which is
+/// itself `>= SERVING_CONTEXT_FLOOR`).
+pub const Q8_0_CONTEXT_FLOOR: i64 = 16_384;
+
+/// Legacy-engine context tiers: 16K below 10 GB, 32K from 10 GB, and 64K
+/// from the balanced tier up. The legacy engines cap at 64K, so the large
+/// PolyStrata tiers (128K/256K) never apply here.
+pub const LEGACY_CONTEXT_SMALL: i64 = 16_384;
+/// Legacy-engine context for 10-11.8 GB cards.
+pub const LEGACY_CONTEXT_MEDIUM: i64 = 32_768;
+/// Legacy-engine context ceiling for 11.8 GB+ cards (never above this).
+pub const LEGACY_CONTEXT_LARGE: i64 = 65_536;
+/// Hard cap for any legacy-engine context.
+pub const LEGACY_CONTEXT_MAX: i64 = LEGACY_CONTEXT_LARGE;
+
+/// KV cache format for this GPU's compute capability.
+///
+/// `nvfp4` on SM 8.0+ (Ampere / Ada / Blackwell); `q8_0` on Turing and older,
+/// and whenever the capability is unknown (an unreadable `nvidia-smi` must
+/// never risk an engine that cannot start).
+///
+/// `strata-poly.exe --help` explicitly specifies `nvfp4` for CUDA SM80+:
+/// FP4 kernels exist only from Ampere (SM 8.0) upward, so below that —
+/// and whenever the compute capability cannot be read — the engine must
+/// be started on `q8_0` instead.
+pub fn kv_format_for_compute(compute_cap: Option<&str>) -> &'static str {
+    let compute = compute_cap.and_then(crate::local_ai::managed::parse_compute_cap);
+    match compute {
+        Some(compute) if compute >= NVFP4_MIN_COMPUTE => "nvfp4",
+        _ => "q8_0",
+    }
+}
 
 /// A benchmark below this is not a usable Local AI answer speed.
 pub const PERFORMANCE_MIN_TOKENS_PER_SECOND: f64 = 1.0;
@@ -1025,21 +1069,79 @@ pub struct ServeSettings {
 }
 
 impl ServeSettings {
-    /// Plain decoding, no speculative drafter, at the card's conservative context.
-    pub fn conservative(vram_mib: u64, _mtp_available: bool) -> Self {
+    /// The PolyStrata preset: the card's tier context, `nvfp4` KV, and the
+    /// baked-in MTP head on by default (44.5 MiB, +2x decode, 0 VRAM pressure).
+    pub fn conservative(vram_mib: u64, mtp_available: bool) -> Self {
         let max_context = if vram_mib < 10_000 {
             CONSERVATIVE_CONTEXT_SMALL
         } else if vram_mib < 11_800 {
             CONSERVATIVE_CONTEXT_MEDIUM
-        } else {
+        } else if vram_mib < 14_500 {
             CONSERVATIVE_CONTEXT_LARGE
+        } else {
+            CONSERVATIVE_CONTEXT_MAX
         };
         Self {
             max_context,
+            kv_format: "nvfp4",
+            parallel: 1,
+            mtp_enabled: mtp_available,
+        }
+    }
+
+    /// Legacy-engine context for a VRAM size: the conservative tiers halved
+    /// (16K / 32K / 64K), capped at [`LEGACY_CONTEXT_MAX`]. The first two
+    /// breakpoints match [`ServeSettings::conservative`]; 11.8 GB+ stays at
+    /// the 64K legacy ceiling instead of growing to 128K/256K.
+    fn legacy_context(vram_mib: u64) -> i64 {
+        if vram_mib < 10_000 {
+            LEGACY_CONTEXT_SMALL
+        } else if vram_mib < 11_800 {
+            LEGACY_CONTEXT_MEDIUM
+        } else {
+            LEGACY_CONTEXT_LARGE
+        }
+    }
+
+    /// Legacy Inkling preset (`strata-inkling.exe`, v0.1.4 layout): `int8`
+    /// KV and a conservative 16K/32K/64K tier by VRAM (never `nvfp4`, never
+    /// 128K/256K). Inkling has no MTP head, so MTP is always off.
+    pub fn legacy_inkling(vram_mib: u64) -> Self {
+        Self {
+            max_context: Self::legacy_context(vram_mib),
             kv_format: "int8",
             parallel: 1,
             mtp_enabled: false,
         }
+    }
+
+    /// Legacy Qwen4 preset (`strata-q4-lite.exe`): `int8` KV and a
+    /// conservative 16K/32K/64K tier by VRAM (never `nvfp4`, never
+    /// 128K/256K). MTP follows `mtp_available`.
+    pub fn legacy_qwen4(vram_mib: u64, mtp_available: bool) -> Self {
+        Self {
+            max_context: Self::legacy_context(vram_mib),
+            kv_format: "int8",
+            parallel: 1,
+            mtp_enabled: mtp_available,
+        }
+    }
+
+    /// Downgrade `nvfp4` to `q8_0` when this GPU cannot run FP4 kernels.
+    ///
+    /// `q8_0` KV rows are substantially larger than `nvfp4`, so a fallback
+    /// also halves the context (clamped at `>= SERVING_CONTEXT_FLOOR`,
+    /// effectively 16,384): an 8 GB Turing card runs 16K `q8_0` instead of
+    /// OOMing at 32K, a 10 GB card 32K, 12 GB 64K, and 16 GB 128K. SM 8.0+
+    /// keeps the full `nvfp4` tiers unchanged.
+    pub fn with_compute(mut self, compute_cap: Option<&str>) -> Self {
+        self.kv_format = kv_format_for_compute(compute_cap);
+        if self.kv_format == "q8_0" {
+            self.max_context = (self.max_context / 2)
+                .max(SERVING_CONTEXT_FLOOR)
+                .max(Q8_0_CONTEXT_FLOOR);
+        }
+        self
     }
 
     /// Clamp an arbitrary (e.g. measured) setting into the supported envelope.
@@ -1184,26 +1286,26 @@ mod tests {
     fn vram_profiles_match_benchmarked_tiers_and_legacy_ids() {
         let small = VramProfile::from_vram_mib(7_800);
         assert_eq!(small, VramProfile::Compact8Gb);
-        assert_eq!(small.max_context(), 16_384);
+        assert_eq!(small.max_context(), 32_768);
         assert_eq!(VramProfile::from_vram_mib(9_999), small);
         let compact = VramProfile::from_vram_mib(10_240);
         assert_eq!(compact, VramProfile::Compact10Gb);
         assert_eq!(compact.id(), "compact_10gb");
-        assert_eq!(compact.max_context(), 32_768);
-        assert_eq!(compact.kv_format(), "int8");
+        assert_eq!(compact.max_context(), 65_536);
+        assert_eq!(compact.kv_format(), "nvfp4");
         assert_eq!(compact.kv_offload(), "off");
         assert_eq!(compact.vram_experts_gb(), "4.5");
 
         let balanced = VramProfile::from_vram_mib(12_288);
         assert_eq!(balanced, VramProfile::Balanced64k);
-        assert_eq!(balanced.max_context(), 32_768);
-        assert_eq!(balanced.kv_format(), "int8");
+        assert_eq!(balanced.max_context(), 131_072);
+        assert_eq!(balanced.kv_format(), "nvfp4");
         assert_eq!(balanced.vram_experts_gb(), "6.0");
 
         let fast = VramProfile::from_vram_mib(16_380);
         assert_eq!(fast, VramProfile::Fast112k);
-        assert_eq!(fast.kv_format(), "int8");
-        assert_eq!(fast.max_context(), 65_536);
+        assert_eq!(fast.kv_format(), "nvfp4");
+        assert_eq!(fast.max_context(), 262_144);
         assert_eq!(fast.vram_experts_gb(), "8.6");
 
         // Existing public TuningProfile ids are untouched.
@@ -1497,20 +1599,25 @@ mod tests {
     #[test]
     fn conservative_serving_is_plain_and_scales_with_vram() {
         let small = ServeSettings::conservative(8_192, true);
-        assert_eq!(small.max_context, 16_384);
+        assert_eq!(small.max_context, 32_768);
         assert!(
-            !small.mtp_enabled,
-            "plain decoding is the conservative default"
+            small.mtp_enabled,
+            "PolyStrata defaults MTP on when available (44.5 MiB Q4 head)"
         );
-        assert_eq!(small.kv_format, "int8");
+        assert_eq!(small.kv_format, "nvfp4");
         assert_eq!(small.parallel, 1);
 
+        let small_no_mtp = ServeSettings::conservative(8_192, false);
+        assert!(!small_no_mtp.mtp_enabled);
+
         let medium = ServeSettings::conservative(10_240, true);
-        assert_eq!(medium.max_context, 32_768);
+        assert_eq!(medium.max_context, 65_536);
+        let balanced = ServeSettings::conservative(12_288, true);
+        assert_eq!(balanced.max_context, 131_072);
         let large = ServeSettings::conservative(16_380, true);
         assert_eq!(
-            large.max_context, 65_536,
-            "validated RTX 4060 Ti 16 GB: plain 64K ~70 tok/s"
+            large.max_context, 262_144,
+            "validated RTX 4060 Ti 16 GB: PolyStrata 256K nvfp4 + Dec 7 MTP"
         );
 
         // A measured setting is clamped; MTP requires the sidecar to exist.
@@ -1535,6 +1642,102 @@ mod tests {
             .max_context
                 == SERVING_CONTEXT_CEILING
         );
+    }
+
+    #[test]
+    fn with_compute_halves_context_on_turing_and_unknown_cap() {
+        // Turing (SM 7.5) must fall back to `q8_0` at half the `nvfp4` tier:
+        // 8 GB -> 16K (not OOM at 32K), 10 GB -> 32K, 12 GB -> 64K, 16 GB -> 128K.
+        for (vram_mib, expected) in [
+            (8_192u64, 16_384i64),
+            (10_240, 32_768),
+            (12_288, 65_536),
+            (16_380, 131_072),
+        ] {
+            let turing = ServeSettings::conservative(vram_mib, true).with_compute(Some("7.5"));
+            assert_eq!(turing.kv_format, "q8_0", "vram={vram_mib}");
+            assert_eq!(turing.max_context, expected, "vram={vram_mib}");
+        }
+
+        // Unknown / unreadable compute capability takes the same safe path.
+        for unknown in [None, Some("not-a-number"), Some("7.0"), Some("6.1")] {
+            let fallback = ServeSettings::conservative(8_192, true).with_compute(unknown);
+            assert_eq!(fallback.kv_format, "q8_0", "compute={unknown:?}");
+            assert_eq!(fallback.max_context, 16_384, "compute={unknown:?}");
+        }
+
+        // Halving never drops below the 16,384 floor (>= SERVING_CONTEXT_FLOOR).
+        let floored = ServeSettings {
+            max_context: 16_384,
+            kv_format: "nvfp4",
+            parallel: 1,
+            mtp_enabled: true,
+        }
+        .with_compute(Some("7.5"));
+        assert_eq!(floored.kv_format, "q8_0");
+        assert_eq!(floored.max_context, Q8_0_CONTEXT_FLOOR);
+        assert!(floored.max_context >= SERVING_CONTEXT_FLOOR);
+    }
+
+    #[test]
+    fn with_compute_keeps_full_nvfp4_tiers_on_sm80_plus() {
+        for cap in ["8.0", "8.6", "8.9", "12.0"] {
+            let small = ServeSettings::conservative(8_192, true).with_compute(Some(cap));
+            assert_eq!(small.kv_format, "nvfp4", "cap={cap}");
+            assert_eq!(small.max_context, 32_768, "cap={cap}");
+
+            let large = ServeSettings::conservative(16_380, true).with_compute(Some(cap));
+            assert_eq!(large.kv_format, "nvfp4", "cap={cap}");
+            assert_eq!(large.max_context, 262_144, "cap={cap}");
+        }
+    }
+
+    #[test]
+    fn legacy_presets_use_int8_and_capped_context_tiers() {
+        // 16K / 32K / 64K tiers by VRAM, `int8` KV, single slot.
+        for (vram_mib, expected) in [
+            (0u64, 16_384i64),
+            (8_192, 16_384),
+            (10_240, 32_768),
+            (12_288, 65_536),
+            (16_380, 65_536),
+            (32_768, 65_536),
+        ] {
+            let inkling = ServeSettings::legacy_inkling(vram_mib);
+            assert_eq!(inkling.kv_format, "int8", "vram={vram_mib}");
+            assert_eq!(inkling.max_context, expected, "vram={vram_mib}");
+            assert_eq!(inkling.parallel, 1);
+            assert!(!inkling.mtp_enabled, "Inkling has no MTP head");
+
+            let qwen4 = ServeSettings::legacy_qwen4(vram_mib, true);
+            assert_eq!(qwen4.kv_format, "int8", "vram={vram_mib}");
+            assert_eq!(qwen4.max_context, expected, "vram={vram_mib}");
+            assert_eq!(qwen4.parallel, 1);
+            assert!(qwen4.mtp_enabled);
+        }
+
+        // Legacy Qwen4 MTP follows availability; Inkling never enables it.
+        assert!(!ServeSettings::legacy_qwen4(16_380, false).mtp_enabled);
+        assert!(!ServeSettings::legacy_inkling(16_380).mtp_enabled);
+
+        // At no VRAM size may a legacy preset reach `nvfp4` or 128K+.
+        for vram_mib in [
+            0u64, 4_096, 8_192, 10_000, 11_800, 14_500, 16_380, 24_576, 65_536,
+        ] {
+            for settings in [
+                ServeSettings::legacy_inkling(vram_mib),
+                ServeSettings::legacy_qwen4(vram_mib, true),
+            ] {
+                assert_eq!(settings.kv_format, "int8", "vram={vram_mib}");
+                assert_ne!(settings.kv_format, "nvfp4");
+                assert!(
+                    settings.max_context >= 16_384 && settings.max_context <= LEGACY_CONTEXT_MAX,
+                    "vram={vram_mib} ctx={}",
+                    settings.max_context
+                );
+                assert_ne!(settings.max_context, 262_144);
+            }
+        }
     }
 
     #[test]

@@ -7,9 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const RECIPE: &str = "qwen4-tuning-v1";
+const RECIPE: &str = "qwen4-polystrata-v2";
 const MIN_CONTEXT: i64 = 16_384;
-const MAX_CONTEXT: i64 = 65_536;
+const MAX_CONTEXT: i64 = 262_144;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Measurement {
@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn tuning_keeps_context_and_requires_a_relevant_verified_speedup() {
         let root = std::env::temp_dir().join(format!("kotoba-tuning-{}", uuid::Uuid::new_v4()));
-        let key = "test-gpu:driver-123:cuda13:strata-0.1.77:qwen4-mtp-ptq";
+        let key = "test-gpu:driver-123:cuda13:polystrata-0.2.20-poly.12:gsq-rco-iq3xxs-mtp";
         let baseline = Recommendation {
             max_ctx: 32_768,
             mtp: false,

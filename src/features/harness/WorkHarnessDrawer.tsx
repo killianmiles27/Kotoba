@@ -65,6 +65,32 @@ export const WorkHarnessDrawer: React.FC<WorkHarnessDrawerProps> = ({
   const [activeTab, setActiveTab] = useState<WorkHarnessTab>(normalizedInitialTab);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  // WAI-ARIA tablist keyboard grammar (automatic activation): arrows move
+  // selection + focus with wrap-around; Home/End jump to the ends.
+  const onTabKeyDown = (event: React.KeyboardEvent, index: number) => {
+    let nextIndex: number | null = null;
+    switch (event.key) {
+      case "ArrowRight":
+        nextIndex = (index + 1) % TABS.length;
+        break;
+      case "ArrowLeft":
+        nextIndex = (index - 1 + TABS.length) % TABS.length;
+        break;
+      case "Home":
+        nextIndex = 0;
+        break;
+      case "End":
+        nextIndex = TABS.length - 1;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    setActiveTab(TABS[nextIndex].id);
+    tabRefs.current[nextIndex]?.focus();
+  };
 
   // Use the shared dialog stack: Escape closes only the frontmost overlay,
   // Tab stays inside the drawer, and focus returns to the pill that opened it.
@@ -155,16 +181,23 @@ export const WorkHarnessDrawer: React.FC<WorkHarnessDrawerProps> = ({
             aria-label="Work harness sections"
             className="mt-[4px] flex min-w-0 flex-wrap items-center gap-[6px] px-6 pb-[14px]"
           >
-            {TABS.map((tab) => {
+            {TABS.map((tab, index) => {
               const selected = tab.id === activeTab;
               return (
                 <button
                   key={tab.id}
+                  ref={(el) => {
+                    tabRefs.current[index] = el;
+                  }}
+                  id={`work-harness-tab-${tab.id}`}
                   type="button"
                   role="tab"
                   aria-selected={selected}
+                  aria-controls={`work-harness-panel-${tab.id}`}
+                  tabIndex={selected ? 0 : -1}
                   data-testid={`work-harness-tab-${tab.id}`}
                   onClick={() => setActiveTab(tab.id)}
+                  onKeyDown={(event) => onTabKeyDown(event, index)}
                   className="font-mono-code kt-transition max-w-full truncate rounded-full px-[10px] py-[5px] text-[12px] leading-[16px] font-medium tracking-[0.01em]"
                   style={{
                     color: selected ? "var(--ink)" : "var(--ink-secondary)",
@@ -180,8 +213,10 @@ export const WorkHarnessDrawer: React.FC<WorkHarnessDrawerProps> = ({
         </div>
 
         <div
+          id={`work-harness-panel-${activeTab}`}
           role="tabpanel"
-          aria-label={TABS.find((tab) => tab.id === activeTab)?.label}
+          tabIndex={0}
+          aria-labelledby={`work-harness-tab-${activeTab}`}
           className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-6 pt-[16px] pb-[24px]"
         >
           <Suspense fallback={<HarnessLoading />}>

@@ -16,6 +16,7 @@ mod runtime_js;
 #[cfg(test)]
 mod tests;
 
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,24 @@ pub const DEMO_SLEEP_STUDY_URL: &str = "kotoba://demo/sleep-study";
 pub const DEFAULT_BROWSER_BOUNDS: (f64, f64, f64, f64) = (280.0, 36.0, 900.0, 600.0);
 
 static LIVE_ACTION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+static TAB_NAVIGATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Serialize live-browser tab open/switch/close navigation.
+///
+/// Tool batches execute concurrently, so a tab tool that speculatively
+/// records or switches a tab, awaits its navigation, and then commits or
+/// rolls back must hold this lock for the whole operation; otherwise a
+/// concurrent tab mutation can land between the speculation and the
+/// rollback and be clobbered by it. Holders should still roll back with
+/// the targeted [`rollback_tab_open`] / [`rollback_tab_switch`] helpers
+/// so a failure undoes only its own mutation.
+///
+/// Lock ordering: this lock is always acquired before `LIVE_ACTION_LOCK`
+/// (which `open_live_page` takes internally) and never while holding it.
+pub async fn lock_tab_navigation() -> tokio::sync::MutexGuard<'static, ()> {
+    TAB_NAVIGATION_LOCK.lock().await
+}
 
 /// Maximum event-driven settlement budget for an in-page commit (SPA DOM
 /// mutation + resource-timing network idle). No blind fixed sleeps remain in
@@ -99,16 +118,46 @@ fn browser_tabs() -> &'static Mutex<Vec<BrowserTabRecord>> {
 /// Returns `(tab_id, replaced_oldest_inactive)` where the bool is `true`
 /// when an inactive tab was evicted to stay within [`MAX_BROWSER_TABS`].
 pub fn record_tab_open(url: &str, title: &str) -> (String, bool) {
+    let recorded = record_tab_open_inner(url, title);
+    (recorded.tab_id, recorded.evicted.is_some())
+}
+
+/// Opaque token capturing exactly what one [`record_tab_open_for_rollback`]
+/// changed — the new tab, any tab it evicted (with its position), and the
+/// previously active tab — so [`rollback_tab_open`] can undo only that
+/// mutation without touching concurrent changes to other tabs.
+#[derive(Debug, Clone)]
+pub struct TabOpenUndo {
+    tab_id: String,
+    evicted: Option<(usize, BrowserTabRecord)>,
+    prior_active_id: Option<String>,
+}
+
+impl TabOpenUndo {
+    /// Id of the tab whose open this token can roll back.
+    pub fn tab_id(&self) -> &str {
+        &self.tab_id
+    }
+}
+
+struct RecordedTabOpen {
+    tab_id: String,
+    evicted: Option<(usize, BrowserTabRecord)>,
+    prior_active_id: Option<String>,
+}
+
+fn record_tab_open_inner(url: &str, title: &str) -> RecordedTabOpen {
     let id = uuid::Uuid::new_v4().to_string();
     let mut tabs = browser_tabs().lock().unwrap_or_else(|e| e.into_inner());
-    let mut replaced = false;
+    let prior_active_id = tabs.iter().find(|t| t.active).map(|t| t.id.clone());
+    let mut evicted = None;
     if tabs.len() >= MAX_BROWSER_TABS {
-        if let Some(pos) = tabs.iter().position(|t| !t.active) {
-            tabs.remove(pos);
-            replaced = true;
-        } else if !tabs.is_empty() {
-            tabs.remove(0);
-            replaced = true;
+        let pos = tabs
+            .iter()
+            .position(|t| !t.active)
+            .or_else(|| (!tabs.is_empty()).then_some(0));
+        if let Some(pos) = pos {
+            evicted = Some((pos, tabs.remove(pos)));
         }
     }
     for tab in tabs.iter_mut() {
@@ -120,7 +169,63 @@ pub fn record_tab_open(url: &str, title: &str) -> (String, bool) {
         title: title.to_string(),
         active: true,
     });
-    (id, replaced)
+    RecordedTabOpen {
+        tab_id: id,
+        evicted,
+        prior_active_id,
+    }
+}
+
+/// Like [`record_tab_open`], but also returns a [`TabOpenUndo`] token that
+/// captures the evicted tab (if any) and the previously active tab so a
+/// failed navigation can be rolled back with [`rollback_tab_open`].
+pub fn record_tab_open_for_rollback(url: &str, title: &str) -> (String, TabOpenUndo) {
+    let recorded = record_tab_open_inner(url, title);
+    let undo = TabOpenUndo {
+        tab_id: recorded.tab_id.clone(),
+        evicted: recorded.evicted,
+        prior_active_id: recorded.prior_active_id,
+    };
+    (recorded.tab_id, undo)
+}
+
+/// Undo one failed [`record_tab_open_for_rollback`] open: remove only the
+/// tab it created, re-insert only the tab it evicted (at its original
+/// position), and re-activate only the previously active tab. Every other
+/// tab — including concurrent opens, closes, and title/URL updates made
+/// while the failed navigation was in flight — is left untouched.
+pub fn rollback_tab_open(undo: &TabOpenUndo) {
+    let mut tabs = browser_tabs().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = tabs.iter().position(|t| t.id == undo.tab_id) {
+        tabs.remove(pos);
+    }
+    if let Some((pos, evicted)) = &undo.evicted {
+        if !tabs.iter().any(|t| t.id == evicted.id) {
+            let at = (*pos).min(tabs.len());
+            tabs.insert(at, evicted.clone());
+        }
+    }
+    let preferred = undo
+        .prior_active_id
+        .clone()
+        .filter(|id| tabs.iter().any(|t| &t.id == id))
+        .or_else(|| {
+            if undo.prior_active_id.is_some() {
+                tabs.first().map(|t| t.id.clone())
+            } else {
+                None
+            }
+        });
+    activate_only_tab(&mut tabs, preferred.as_deref());
+}
+
+/// Mark exactly the tab with `id` active (or no tab when `id` is `None` or
+/// unknown). Used by targeted rollbacks to restore one tab's active flag
+/// without rewriting the rest of the registry.
+fn activate_only_tab(tabs: &mut [BrowserTabRecord], id: Option<&str>) {
+    for tab in tabs.iter_mut() {
+        tab.active = Some(tab.id.as_str()) == id;
+    }
 }
 
 /// List open tabs as compact `{index, id, url, title, active}` objects
@@ -166,9 +271,37 @@ fn resolve_tab_pos(tabs: &[BrowserTabRecord], target: &str) -> Option<usize> {
         })
 }
 
+/// Opaque token capturing what one [`switch_tab_for_rollback`] changed —
+/// the tab it activated and the tab that was active before — so
+/// [`rollback_tab_switch`] can restore the previous active flag without
+/// touching concurrent changes to other tabs.
+#[derive(Debug, Clone)]
+pub struct TabSwitchUndo {
+    tab_id: String,
+    prior_active_id: Option<String>,
+}
+
+impl TabSwitchUndo {
+    /// Id of the tab this switch activated.
+    pub fn tab_id(&self) -> &str {
+        &self.tab_id
+    }
+}
+
 /// Switch the active tab to `target` (1-based index, tab id, or substring
 /// of title/url). Returns the URL the caller should navigate to.
 pub fn switch_tab(target: &str) -> Result<String, String> {
+    Ok(switch_tab_inner(target)?.0)
+}
+
+/// Like [`switch_tab`], but also returns a [`TabSwitchUndo`] token capturing
+/// the previously active tab so a failed navigation can be rolled back with
+/// [`rollback_tab_switch`]. Resolution errors leave the registry untouched.
+pub fn switch_tab_for_rollback(target: &str) -> Result<(String, TabSwitchUndo), String> {
+    switch_tab_inner(target)
+}
+
+fn switch_tab_inner(target: &str) -> Result<(String, TabSwitchUndo), String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err("Missing tab selector".into());
@@ -179,10 +312,40 @@ pub fn switch_tab(target: &str) -> Result<String, String> {
     }
     let pos = resolve_tab_pos(&tabs, trimmed)
         .ok_or_else(|| format!("No open browser tab matches '{trimmed}' — call browser_list_tabs to see open tabs"))?;
+    let prior_active_id = tabs.iter().find(|t| t.active).map(|t| t.id.clone());
     for (i, tab) in tabs.iter_mut().enumerate() {
         tab.active = i == pos;
     }
-    Ok(tabs[pos].url.clone())
+    Ok((
+        tabs[pos].url.clone(),
+        TabSwitchUndo {
+            tab_id: tabs[pos].id.clone(),
+            prior_active_id,
+        },
+    ))
+}
+
+/// Undo one failed [`switch_tab_for_rollback`] switch: re-activate only the
+/// tab that was active before the switch (or, if that tab is gone, keep
+/// the switched-to tab active so some tab stays active). Every other tab
+/// — including concurrent opens, closes, and title/URL updates made while
+/// the failed navigation was in flight — is left untouched.
+pub fn rollback_tab_switch(undo: &TabSwitchUndo) {
+    let mut tabs = browser_tabs().lock().unwrap_or_else(|e| e.into_inner());
+    let preferred = undo
+        .prior_active_id
+        .clone()
+        .filter(|id| tabs.iter().any(|t| &t.id == id))
+        .or_else(|| {
+            if tabs.iter().any(|t| t.id == undo.tab_id) {
+                Some(undo.tab_id.clone())
+            } else if undo.prior_active_id.is_some() {
+                tabs.first().map(|t| t.id.clone())
+            } else {
+                None
+            }
+        });
+    activate_only_tab(&mut tabs, preferred.as_deref());
 }
 
 /// Close the tab matching `target` (1-based index, tab id, or substring of
@@ -239,6 +402,33 @@ pub fn sync_active_tab(url: &str, title: &str) {
             }
         }
     }
+}
+
+/// Snapshot the whole tab registry (tab list order + active flags).
+///
+/// Prefer the targeted [`rollback_tab_open`] / [`rollback_tab_switch`]
+/// helpers for speculative open/switch rollback: restoring a whole
+/// snapshot across an awaited navigation can erase or resurrect tabs a
+/// concurrent call changed meanwhile. A wholesale snapshot/restore pair
+/// is only safe while holding the [`lock_tab_navigation`] guard for the
+/// entire operation (used by tests). Without rollback a failed open
+/// leaves a phantom active tab (and may have permanently evicted a real
+/// tab to stay within [`MAX_BROWSER_TABS`]), and a failed switch leaves
+/// the wrong tab marked active.
+pub fn snapshot_tab_registry() -> Vec<BrowserTabRecord> {
+    browser_tabs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Restore a registry snapshot taken by [`snapshot_tab_registry`], replacing
+/// the current tab list and active flags wholesale. Only safe while
+/// holding the [`lock_tab_navigation`] guard across the whole operation;
+/// production rollback uses [`rollback_tab_open`] / [`rollback_tab_switch`].
+pub fn restore_tab_registry(snapshot: Vec<BrowserTabRecord>) {
+    let mut tabs = browser_tabs().lock().unwrap_or_else(|e| e.into_inner());
+    *tabs = snapshot;
 }
 
 /// True when `url` points at a `.pdf` (ignoring query/fragment).
@@ -489,6 +679,104 @@ pub(crate) async fn viewport_metrics(app: &AppHandle) -> Option<(u32, u32, f64)>
     Some((w, h, dpr))
 }
 
+/// Maximum number of files retained in the captures directory. Saving a
+/// new capture prunes the oldest files beyond this count (see
+/// [`prune_capture_dir`]) so `captures/` never grows unbounded.
+pub const MAX_CAPTURE_FILES: usize = 100;
+
+/// Maximum total size retained in the captures directory (128 MiB). Saving
+/// a new capture prunes oldest-first until the total is within this budget.
+pub const MAX_CAPTURE_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum size of a capture PNG returned by [`load_capture_png`] (16 MiB).
+/// Larger files are rejected without being read into memory.
+pub const MAX_CAPTURE_PNG_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Prune `dir` oldest-first until it holds at most `max_files` files and at
+/// most `max_total_bytes` bytes in total, returning how many files were
+/// removed. Only regular files directly inside `dir` are considered;
+/// subdirectories are left untouched. Oldest means earliest modification
+/// time, tie-broken by path so the order is deterministic. A missing
+/// directory is a no-op (`Ok(0)`). Callers invoke this after saving a new
+/// capture and treat failures as best-effort (a failed prune must never
+/// fail the capture that triggered it).
+pub(crate) fn prune_capture_dir(
+    dir: &Path,
+    max_files: usize,
+    max_total_bytes: u64,
+) -> Result<usize, String> {
+    use std::time::SystemTime;
+
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(read_dir) => read_dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(format!(
+                "Failed to list captures dir {}: {e}",
+                dir.display()
+            ))
+        }
+    };
+    struct CaptureEntry {
+        path: PathBuf,
+        len: u64,
+        modified: SystemTime,
+    }
+    let mut entries: Vec<CaptureEntry> = Vec::new();
+    for entry in read_dir {
+        let entry = entry.map_err(|e| {
+            format!("Failed to read captures dir {}: {e}", dir.display())
+        })?;
+        // A capture removed concurrently between listing and metadata is
+        // simply skipped; the bounds still converge on the next save.
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        entries.push(CaptureEntry {
+            path: entry.path(),
+            len: metadata.len(),
+            modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        });
+    }
+    entries.sort_by(|a, b| {
+        a.modified
+            .cmp(&b.modified)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut total_bytes: u64 = entries
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.len));
+    let mut removed = 0usize;
+    for entry in &entries {
+        let remaining_files = entries.len() - removed;
+        if remaining_files <= max_files && total_bytes <= max_total_bytes {
+            break;
+        }
+        match std::fs::remove_file(&entry.path) {
+            Ok(()) => {
+                total_bytes = total_bytes.saturating_sub(entry.len);
+                removed += 1;
+            }
+            // Raced with another removal: count it toward the bounds.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                total_bytes = total_bytes.saturating_sub(entry.len);
+                removed += 1;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to prune capture {}: {e}",
+                    entry.path.display()
+                ))
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// Capture the live browser WebView as a PNG screenshot.
 ///
 /// Returns `(capture_id, file_path, width, height)` where `file_path` is the
@@ -681,6 +969,9 @@ pub(crate) async fn capture_screenshot(
     }
     std::fs::write(&file_path, &png)
         .map_err(|e| format!("Failed to save screenshot to {}: {e}", file_path.display()))?;
+    // Bound captures/ retention (100 files / 128 MiB). Best-effort: a
+    // failed prune never fails a capture that was just saved.
+    let _ = prune_capture_dir(&captures_dir, MAX_CAPTURE_FILES, MAX_CAPTURE_TOTAL_BYTES);
     Ok((capture_id, file_path.to_string_lossy().to_string(), width, height))
 }
 
@@ -694,8 +985,25 @@ pub(crate) async fn capture_screenshot(
 /// Load a previously captured screenshot PNG by capture id.
 ///
 /// Rejects ids outside `[a-zA-Z0-9_-]+` so the id can never escape the
-/// captures directory (no path separators, dots, or traversal).
+/// captures directory (no path separators, dots, or traversal), and
+/// rejects PNGs over [`MAX_CAPTURE_PNG_BYTES`] (16 MiB) without reading
+/// them into memory.
 pub(crate) fn load_capture_png(app: &AppHandle, capture_id: &str) -> Result<Vec<u8>, String> {
+    let captures_dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("captures");
+    load_capture_png_from_dir(&captures_dir, capture_id)
+}
+
+/// Load `<dir>/<capture_id>.png`, rejecting files over
+/// [`MAX_CAPTURE_PNG_BYTES`] (16 MiB). The size is checked from metadata
+/// before reading, and the read itself is capped at limit+1 bytes so a
+/// file that grows between the check and the read is still bounded.
+fn load_capture_png_from_dir(dir: &Path, capture_id: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
     if capture_id.is_empty()
         || !capture_id
             .chars()
@@ -703,13 +1011,29 @@ pub(crate) fn load_capture_png(app: &AppHandle, capture_id: &str) -> Result<Vec<
     {
         return Err("Invalid capture id".to_string());
     }
-    let captures_dir = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("captures");
-    let path = captures_dir.join(format!("{capture_id}.png"));
-    std::fs::read(&path).map_err(|e| format!("Failed to load capture '{capture_id}': {e}"))
+    let path = dir.join(format!("{capture_id}.png"));
+    let metadata = std::fs::metadata(&path)
+        .map_err(|e| format!("Failed to load capture '{capture_id}': {e}"))?;
+    if metadata.len() > MAX_CAPTURE_PNG_BYTES {
+        return Err(format!(
+            "Capture '{capture_id}' exceeds the {} MiB size limit ({} bytes)",
+            MAX_CAPTURE_PNG_BYTES / (1024 * 1024),
+            metadata.len()
+        ));
+    }
+    let file = std::fs::File::open(&path)
+        .map_err(|e| format!("Failed to load capture '{capture_id}': {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CAPTURE_PNG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to load capture '{capture_id}': {e}"))?;
+    if bytes.len() as u64 > MAX_CAPTURE_PNG_BYTES {
+        return Err(format!(
+            "Capture '{capture_id}' exceeds the {} MiB size limit",
+            MAX_CAPTURE_PNG_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(bytes)
 }
 
 /// A web image downloaded by [`fetch_image_asset`].
@@ -849,6 +1173,9 @@ pub async fn fetch_image_asset(app: &AppHandle, url: &str) -> Result<FetchedImag
     let byte_len = bytes.len();
     std::fs::write(&file_path, &bytes)
         .map_err(|e| format!("Failed to save fetched image to {}: {e}", file_path.display()))?;
+    // Bound captures/ retention (100 files / 128 MiB). Best-effort: a
+    // failed prune never fails an image that was just saved.
+    let _ = prune_capture_dir(&captures_dir, MAX_CAPTURE_FILES, MAX_CAPTURE_TOTAL_BYTES);
     let embed_hint = format!(r#"<img src="capture://{capture_id}" alt="Fetched image">"#);
     Ok(FetchedImage {
         capture_id,
@@ -1391,4 +1718,309 @@ pub(crate) async fn fetch_public_page(
     tokio::time::timeout(Duration::from_secs(15), fetch(url, open))
         .await
         .map_err(|_| "Source request timed out".to_string())?
+}
+
+#[cfg(test)]
+mod tab_capture_rollback_tests {
+    use super::*;
+
+    /// Serializes tests that mutate the global tab registry.
+    static TAB_REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_tab_registry() -> std::sync::MutexGuard<'static, ()> {
+        TAB_REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn tab_record(id: &str, url: &str, title: &str, active: bool) -> BrowserTabRecord {
+        BrowserTabRecord {
+            id: id.to_string(),
+            url: url.to_string(),
+            title: title.to_string(),
+            active,
+        }
+    }
+
+    fn registry_tuples() -> Vec<(String, String, String, bool)> {
+        snapshot_tab_registry()
+            .into_iter()
+            .map(|t| (t.id, t.url, t.title, t.active))
+            .collect()
+    }
+
+    fn active_id() -> Option<String> {
+        snapshot_tab_registry()
+            .into_iter()
+            .find(|t| t.active)
+            .map(|t| t.id)
+    }
+
+    struct TempCaptureDir(std::path::PathBuf);
+
+    impl TempCaptureDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "kotoba-{label}-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp captures dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempCaptureDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_capture(dir: &Path, name: &str, bytes: &[u8]) {
+        std::fs::write(dir.join(name), bytes).expect("write capture file");
+    }
+
+    #[test]
+    fn prune_capture_dir_removes_oldest_files_over_count_limit() {
+        let dir = TempCaptureDir::new("prune-count");
+        for i in 0..5 {
+            write_capture(&dir.0, &format!("cap-0{i}.png"), &vec![b'x'; 10]);
+        }
+        // A subdirectory (and its contents) must never be pruned.
+        let subdir = dir.0.join("keep");
+        std::fs::create_dir_all(&subdir).expect("create subdir");
+        write_capture(&subdir, "nested.png", b"nested");
+
+        let removed =
+            prune_capture_dir(&dir.0, 2, u64::MAX).expect("prune by count");
+        assert_eq!(removed, 3);
+        assert!(!dir.0.join("cap-00.png").exists());
+        assert!(!dir.0.join("cap-01.png").exists());
+        assert!(!dir.0.join("cap-02.png").exists());
+        assert!(dir.0.join("cap-03.png").exists());
+        assert!(dir.0.join("cap-04.png").exists());
+        assert!(subdir.join("nested.png").exists());
+    }
+
+    #[test]
+    fn prune_capture_dir_removes_oldest_files_over_total_bytes() {
+        let dir = TempCaptureDir::new("prune-bytes");
+        for i in 0..4 {
+            write_capture(&dir.0, &format!("cap-0{i}.png"), &vec![b'y'; 100]);
+        }
+        // 400 bytes total, budget 250: exactly the two oldest must go.
+        let removed = prune_capture_dir(&dir.0, 100, 250).expect("prune by bytes");
+        assert_eq!(removed, 2);
+        assert!(!dir.0.join("cap-00.png").exists());
+        assert!(!dir.0.join("cap-01.png").exists());
+        assert!(dir.0.join("cap-02.png").exists());
+        assert!(dir.0.join("cap-03.png").exists());
+    }
+
+    #[test]
+    fn prune_capture_dir_is_noop_within_limits_and_for_missing_dir() {
+        let dir = TempCaptureDir::new("prune-noop");
+        write_capture(&dir.0, "cap-a.png", b"aaaa");
+        write_capture(&dir.0, "cap-b.png", b"bbbb");
+        let removed =
+            prune_capture_dir(&dir.0, MAX_CAPTURE_FILES, MAX_CAPTURE_TOTAL_BYTES)
+                .expect("prune within limits");
+        assert_eq!(removed, 0);
+        assert!(dir.0.join("cap-a.png").exists());
+        assert!(dir.0.join("cap-b.png").exists());
+
+        let missing = dir.0.join("does-not-exist");
+        assert_eq!(prune_capture_dir(&missing, 1, 1), Ok(0));
+        assert_eq!(MAX_CAPTURE_FILES, 100);
+        assert_eq!(MAX_CAPTURE_TOTAL_BYTES, 128 * 1024 * 1024);
+    }
+
+    #[test]
+    fn load_capture_png_from_dir_enforces_16_mib_size_cap() {
+        assert_eq!(MAX_CAPTURE_PNG_BYTES, 16 * 1024 * 1024);
+        let dir = TempCaptureDir::new("load-cap");
+
+        write_capture(&dir.0, "small.png", b"png-bytes");
+        assert_eq!(
+            load_capture_png_from_dir(&dir.0, "small").expect("small png loads"),
+            b"png-bytes"
+        );
+
+        // Exactly at the cap loads; one byte over is rejected.
+        write_capture(
+            &dir.0,
+            "exact.png",
+            &vec![7u8; MAX_CAPTURE_PNG_BYTES as usize],
+        );
+        let exact = load_capture_png_from_dir(&dir.0, "exact").expect("at-cap png loads");
+        assert_eq!(exact.len() as u64, MAX_CAPTURE_PNG_BYTES);
+
+        write_capture(
+            &dir.0,
+            "big.png",
+            &vec![7u8; MAX_CAPTURE_PNG_BYTES as usize + 1],
+        );
+        let err = load_capture_png_from_dir(&dir.0, "big")
+            .expect_err("over-cap png must be rejected");
+        assert!(err.contains("16 MiB"), "unexpected error: {err}");
+
+        // Traversal ids are still rejected before any path is built, and a
+        // missing capture reports a load failure (not a size error).
+        assert_eq!(
+            load_capture_png_from_dir(&dir.0, "../secret").unwrap_err(),
+            "Invalid capture id"
+        );
+        let missing_err =
+            load_capture_png_from_dir(&dir.0, "missing").expect_err("missing png");
+        assert!(
+            missing_err.contains("Failed to load capture"),
+            "unexpected error: {missing_err}"
+        );
+    }
+
+    #[test]
+    fn failed_tab_open_rolls_back_eviction_and_active_tab() {
+        let _lock = lock_tab_registry();
+        // Fill the registry to the cap with t2 active, mirroring the state
+        // browser_open_tab sees before record_tab_open evicts a tab.
+        restore_tab_registry(vec![
+            tab_record("t1", "https://example.com/1", "One", false),
+            tab_record("t2", "https://example.com/2", "Two", true),
+            tab_record("t3", "https://example.com/3", "Three", false),
+            tab_record("t4", "https://example.com/4", "Four", false),
+            tab_record("t5", "https://example.com/5", "Five", false),
+        ]);
+        let prior = snapshot_tab_registry();
+
+        // Simulate browser_open_tab: record first (evicts oldest inactive,
+        // t1), then the navigation fails and the caller rolls back only
+        // its own mutation.
+        let (phantom_id, undo) =
+            record_tab_open_for_rollback("https://example.com/new", "New");
+        assert!(undo.evicted.is_some(), "opening at the cap must evict");
+        assert_eq!(active_id().as_deref(), Some(phantom_id.as_str()));
+        assert!(
+            !snapshot_tab_registry().iter().any(|t| t.id == "t1"),
+            "t1 evicted by the recorded open"
+        );
+
+        let expected: Vec<(String, String, String, bool)> = prior
+            .iter()
+            .map(|t| (t.id.clone(), t.url.clone(), t.title.clone(), t.active))
+            .collect();
+        rollback_tab_open(&undo);
+        assert_eq!(registry_tuples(), expected);
+        assert_eq!(active_id().as_deref(), Some("t2"));
+        assert!(
+            !snapshot_tab_registry().iter().any(|t| t.id == phantom_id),
+            "phantom tab must not survive rollback"
+        );
+
+        restore_tab_registry(Vec::new());
+    }
+
+    #[test]
+    fn failed_tab_switch_rolls_back_active_tab() {
+        let _lock = lock_tab_registry();
+        restore_tab_registry(vec![
+            tab_record("t1", "https://example.com/1", "One", true),
+            tab_record("t2", "https://example.com/2", "Two", false),
+            tab_record("t3", "https://example.com/3", "Three", false),
+        ]);
+        // Simulate browser_switch_tab: switch first, navigation then fails,
+        // caller rolls back only the active-flag flip.
+        let (url, undo) = switch_tab_for_rollback("2").expect("switch resolves");
+        assert_eq!(url, "https://example.com/2");
+        assert_eq!(active_id().as_deref(), Some("t2"));
+
+        rollback_tab_switch(&undo);
+        assert_eq!(active_id().as_deref(), Some("t1"));
+        let restored = registry_tuples();
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored[0].0, "t1");
+        assert_eq!(restored[1].0, "t2");
+        assert_eq!(restored[2].0, "t3");
+        assert!(restored[0].3 && !restored[1].3 && !restored[2].3);
+
+        restore_tab_registry(Vec::new());
+    }
+
+    #[test]
+    fn tab_rollbacks_preserve_concurrent_mutations() {
+        let _lock = lock_tab_registry();
+        restore_tab_registry(vec![
+            tab_record("t1", "https://example.com/1", "One", false),
+            tab_record("t2", "https://example.com/2", "Two", true),
+            tab_record("t3", "https://example.com/3", "Three", false),
+            tab_record("t4", "https://example.com/4", "Four", false),
+            tab_record("t5", "https://example.com/5", "Five", false),
+        ]);
+
+        // A failed open at the cap evicts t1 and activates a phantom tab.
+        // While its navigation is in flight, a concurrent call closes t5
+        // and retitles t2. Rolling back must remove only the phantom and
+        // restore only t1 (at its original position): t5 stays closed and
+        // t2 keeps its new title instead of being clobbered by a stale
+        // whole-registry snapshot.
+        let (phantom_id, open_undo) =
+            record_tab_open_for_rollback("https://example.com/new", "New");
+        assert_eq!(close_tab("t5").expect("close t5"), "t5");
+        update_tab("t2", "https://example.com/2-changed", "Two changed");
+        rollback_tab_open(&open_undo);
+        let tabs = snapshot_tab_registry();
+        assert!(
+            !tabs.iter().any(|t| t.id == phantom_id),
+            "phantom tab must not survive rollback"
+        );
+        assert!(
+            !tabs.iter().any(|t| t.id == "t5"),
+            "concurrently closed tab must not be resurrected"
+        );
+        assert_eq!(
+            tabs.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t1", "t2", "t3", "t4"],
+            "evicted tab restored at its original position, others untouched"
+        );
+        assert_eq!(tabs[1].url, "https://example.com/2-changed");
+        assert_eq!(tabs[1].title, "Two changed");
+        assert_eq!(active_id().as_deref(), Some("t2"));
+
+        // Same for a failed switch: a concurrent close of t4 and retitle
+        // of t1 survive the rollback of the active-flag flip.
+        let (url, switch_undo) = switch_tab_for_rollback("3").expect("switch resolves");
+        assert_eq!(url, "https://example.com/3");
+        assert_eq!(close_tab("t4").expect("close t4"), "t4");
+        update_tab("t1", "https://example.com/1-changed", "One changed");
+        rollback_tab_switch(&switch_undo);
+        let tabs = snapshot_tab_registry();
+        assert_eq!(
+            tabs.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t1", "t2", "t3"],
+            "concurrently closed tab must not be resurrected"
+        );
+        assert_eq!(tabs[0].title, "One changed");
+        assert_eq!(active_id().as_deref(), Some("t2"));
+
+        restore_tab_registry(Vec::new());
+    }
+
+    #[tokio::test]
+    async fn tab_navigation_lock_blocks_concurrent_holders() {
+        let guard = lock_tab_navigation().await;
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            lock_tab_navigation(),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "a second tab navigation must wait while the first holds the lock"
+        );
+        drop(guard);
+        let _second = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            lock_tab_navigation(),
+        )
+        .await
+        .expect("lock must be free once the first guard is dropped");
+    }
 }

@@ -4,7 +4,7 @@
 //! storage / secrets layers. All errors are flattened to `String` for Tauri.
 
 mod agent_tools;
-pub use agent_tools::{GOLDFISH_REVIEW_PROMPT, SYSTEM_PROMPT};
+pub use agent_tools::{definitions as agent_tool_definitions, GOLDFISH_REVIEW_PROMPT, SYSTEM_PROMPT};
 
 pub mod harness;
 pub use harness::*;
@@ -246,7 +246,7 @@ fn select_tools_for_turn(content: &str, has_artifact: bool, has_attachments: boo
     !has_artifact && !has_attachments && !plan_mode && content.chars().count() <= 300 && content.split_whitespace().count() <= 40 && !has_keyword
 }
 
-fn lean_tool_definitions() -> Vec<providers::ToolDefinition> {
+pub fn lean_tool_definitions() -> Vec<providers::ToolDefinition> {
     const CORE: &[&str] = &["web_search", "read_urls_batch", "browser_open_and_read", "create_doc", "create_slides", "create_sheet"];
     agent_tools::definitions().into_iter().filter(|tool| CORE.contains(&tool.name.as_str())).collect()
 }
@@ -695,6 +695,78 @@ fn image_parts_for_turn(attachments: &[AttachmentRecord]) -> Vec<providers::Imag
         })
         .collect()
 }
+
+/// Short note appended to a message whose images were stripped because the
+/// active model explicitly lacks the `vision` capability.
+const VISION_UNSUPPORTED_NOTE: &str = "[Note: image(s) omitted — the active model does not support image input (no `vision` capability).]";
+
+/// Parse a stored `Model.capabilities` string.
+///
+/// Storage writes a JSON array (`["tools","vision"]`, `'[]'` when unknown);
+/// plain/token forms are tolerated for hand-edited rows. An empty result
+/// means "unknown", which callers must treat as vision-capable.
+fn parse_model_capabilities(capabilities: &str) -> Vec<String> {
+    let trimmed = capabilities.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(values) = serde_json::from_str::<Vec<String>>(trimmed) {
+        return values.into_iter().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect();
+    }
+    trimmed
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.')
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+/// True only when the model declares explicit non-empty capabilities that do
+/// not include `vision`. Empty/unknown capabilities keep images untouched.
+fn model_vision_explicitly_unsupported(capabilities: &str) -> bool {
+    let parsed = parse_model_capabilities(capabilities);
+    !parsed.is_empty() && !parsed.iter().any(|cap| cap.eq_ignore_ascii_case("vision"))
+}
+
+/// Token-char estimate for image payloads: base64 length / 4 approximates
+/// the decoded byte (and roughly token) weight without decoding megabytes.
+fn image_char_weight(images: &[providers::ImagePart]) -> usize {
+    images.iter().map(|img| img.data_base64.len() / 4).sum()
+}
+
+fn message_char_weight(message: &UnifiedMessage) -> usize {
+    message.content.len()
+        + message.reasoning_content.as_ref().map_or(0, |s| s.len())
+        + image_char_weight(&message.images)
+}
+
+fn messages_char_weight(messages: &[UnifiedMessage]) -> usize {
+    messages.iter().map(message_char_weight).sum()
+}
+
+/// Strip `images` from every message when the model explicitly lacks
+/// `vision`, appending `VISION_UNSUPPORTED_NOTE` to each stripped message
+/// (once). Returns whether anything was stripped. No-op (and images kept)
+/// when capabilities are empty/unknown or contain `vision`.
+fn strip_images_for_vision_unsupported(messages: &mut [UnifiedMessage], capabilities: &str) -> bool {
+    if !model_vision_explicitly_unsupported(capabilities) {
+        return false;
+    }
+    let mut stripped = false;
+    for message in messages.iter_mut() {
+        if !message.images.is_empty() {
+            message.images.clear();
+            stripped = true;
+            if !message.content.contains(VISION_UNSUPPORTED_NOTE) {
+                if !message.content.is_empty() && !message.content.ends_with('\n') {
+                    message.content.push('\n');
+                }
+                message.content.push_str(VISION_UNSUPPORTED_NOTE);
+            }
+        }
+    }
+    stripped
+}
+
 
 /// Read the autonomy setting controlling tool-call approvals.
 /// The frontend persists `autonomyMode`; `autonomy` is accepted as a
@@ -1174,14 +1246,13 @@ pub async fn send_chat_message(
                 latest_user.images = image_parts;
             }
         }
+        // Vision capability gating: never send images to a model that
+        // explicitly lacks `vision` (unknown/empty capabilities keep them).
+        strip_images_for_vision_unsupported(&mut messages, &model.capabilities);
         // #7: Context compaction — keep long sessions under model limits.
-        let total_chars: usize = messages
-            .iter()
-            .map(|message| {
-                message.content.len()
-                    + message.reasoning_content.as_ref().map_or(0, |s| s.len())
-            })
-            .sum();
+        // Image payloads count at base64.len()/4 so image-heavy turns
+        // trigger compaction instead of silently blowing the context window.
+        let total_chars: usize = messages_char_weight(&messages);
         if total_chars > 180_000 && messages.len() > 10 {
             let split = messages.len() / 2;
             let oldest = &messages[..split];
@@ -1247,6 +1318,10 @@ pub async fn send_chat_message(
         // Index of the single live "visual inspection" message carrying the
         // latest browser screenshot (see the round loop below).
         let mut vision_inspection_index: Option<usize> = None;
+        // The initial user message's attachment images are deliberately
+        // retained for every tool round: provider requests are stateless,
+        // so later rounds must re-send them or the model loses the visual
+        // context needed to answer after tool calls.
         let mut first_token_at: Option<std::time::Instant> = None;
         let mut streamed_chars: usize = 0;
         let mut reported_output_tokens: u64 = 0;
@@ -1265,6 +1340,11 @@ pub async fn send_chat_message(
         };
         let result: Result<(), String> = async {
             for round in 0..MAX_ROUNDS {
+                // Defense in depth: strip images before every `stream_chat`
+                // call when the model explicitly lacks `vision` (both user
+                // attachments and `browser_screenshot` visual-inspection
+                // turns are covered here; see also the attach-time gates).
+                strip_images_for_vision_unsupported(&mut request.messages, &model.capabilities);
                 // Soft deadline: warn the model to wrap up while it still
                 // has 3 tool rounds left, instead of losing its work at
                 // the hard limit below.
@@ -1529,6 +1609,11 @@ pub async fn send_chat_message(
                     append_synthesis_nudge(&mut exchange);
                 }
                 request.messages.extend(exchange);
+                // Do NOT clear the initial user images here (even after
+                // round 0): later requests are stateless and must re-send
+                // them, or answers after tool calls lose visual context.
+                // Only the vision-capability gate at the top of the loop
+                // may strip them.
                 // Vision-guided self-verification: when browser_screenshot succeeds, feed the
                 // captured PNG back to multimodal models so they can inspect the live page visually.
                 let mut screenshot_images = Vec::new();
@@ -1578,7 +1663,16 @@ pub async fn send_chat_message(
                             screenshot_notes.join("; ")
                         ),
                     );
-                    vision_msg.images = screenshot_images;
+                    if model_vision_explicitly_unsupported(&model.capabilities) {
+                        // Text-only `browser_screenshot` turn: never attach
+                        // the PNG for a model without `vision`; note it
+                        // instead and drop `screenshot_images` so the base64
+                        // is not retained/cloned into later rounds.
+                        vision_msg.content.push('\n');
+                        vision_msg.content.push_str(VISION_UNSUPPORTED_NOTE);
+                    } else {
+                        vision_msg.images = screenshot_images;
+                    }
                     request.messages.push(vision_msg);
                     vision_inspection_index = Some(request.messages.len() - 1);
                 }
@@ -1589,6 +1683,7 @@ pub async fn send_chat_message(
             {
                 let mut wrapup_request = request.clone();
                 wrapup_request.tools = Vec::new();
+                strip_images_for_vision_unsupported(&mut wrapup_request.messages, &model.capabilities);
                 wrapup_request.messages.push(UnifiedMessage::text(
                     "user",
                     "This is the final wrap-up. Tool calling is now disabled — provide the complete final answer based on everything gathered so far.",
@@ -1767,6 +1862,11 @@ pub async fn run_chat_turn_headless(
         session_id: Some(conv_id.clone()),
         tools: tool_definitions,
     };
+    // Headless turns are text-only today; keep the same vision gate as
+    // interactive chat so any future image-bearing history/message can
+    // never leak to a non-vision model. Images are otherwise retained
+    // across tool rounds (stateless requests must re-send them).
+    strip_images_for_vision_unsupported(&mut request.messages, &model.capabilities);
     let cancel = stream_guard.token_cloned();
     let _pending_approvals = state.pending_approvals.clone();
     let model = model.clone();
@@ -1781,6 +1881,7 @@ pub async fn run_chat_turn_headless(
     let emit = |event: StreamEvent| { let _ = app.emit("chat://stream", event); };
     let run_result: Result<(), String> = async {
         for round in 0..MAX_ROUNDS {
+            strip_images_for_vision_unsupported(&mut request.messages, &model.capabilities);
             if round == MAX_ROUNDS - 3 {
                 request.messages.push(UnifiedMessage::text("user", "3 tool rounds remaining — finish gathering and create any requested artifacts/final response now."));
             }
@@ -1897,6 +1998,8 @@ pub async fn run_chat_turn_headless(
                 append_synthesis_nudge(&mut exchange);
             }
             request.messages.extend(exchange);
+            // Do NOT clear the initial user images after round 0: later
+            // stateless requests must re-send them (see interactive loop).
         }
         // Graceful wrap-up (same tools-free final call as interactive
         // chat): on round cap, scheduled runs still produce a final
@@ -1904,6 +2007,7 @@ pub async fn run_chat_turn_headless(
         {
             let mut wrapup_request = request.clone();
             wrapup_request.tools = Vec::new();
+            strip_images_for_vision_unsupported(&mut wrapup_request.messages, &model.capabilities);
             wrapup_request.messages.push(UnifiedMessage::text("user", "This is the final wrap-up. Tool calling is now disabled — provide the complete final answer based on everything gathered so far."));
             let (tx, mut rx) = tokio::sync::mpsc::channel(64);
             let mut wrapup_stream_error: Option<String> = None;
@@ -2223,6 +2327,114 @@ fn attachment_images_are_scoped_to_their_own_turn() {
         image_parts_for_turn(&second).is_empty(),
         "turn 1 image must not be reattached on a text-only turn 2"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::ImagePart;
+
+    fn msg_with_image(role: &str, content: &str, base64_len: usize) -> UnifiedMessage {
+        let mut message = UnifiedMessage::text(role, content);
+        message.images = vec![ImagePart {
+            mime_type: "image/png".to_string(),
+            data_base64: "a".repeat(base64_len),
+        }];
+        message
+    }
+
+    #[test]
+    fn vision_gating_strips_images_only_when_explicitly_unsupported() {
+        // Empty/unknown capabilities: images untouched, no note.
+        for caps in ["", "[]", "   "] {
+            assert!(!model_vision_explicitly_unsupported(caps), "{caps:?}");
+            let mut messages = vec![msg_with_image("user", "what is this?", 400)];
+            assert!(!strip_images_for_vision_unsupported(&mut messages, caps));
+            assert_eq!(messages[0].images.len(), 1);
+            assert_eq!(messages[0].content, "what is this?");
+        }
+        // Explicit `vision` capability (any case): images untouched.
+        for caps in [r#"["tools","vision"]"#, r#"["Vision"]"#] {
+            let mut messages = vec![msg_with_image("user", "what is this?", 400)];
+            assert!(!strip_images_for_vision_unsupported(&mut messages, caps), "{caps}");
+            assert_eq!(messages[0].images.len(), 1);
+            assert_eq!(messages[0].content, "what is this?");
+        }
+        // Explicit non-empty capabilities without `vision`: strip every
+        // image-bearing message (user attachment AND screenshot turn) and
+        // append the explanatory note, preserving the original text.
+        for caps in [r#"["tools"]"#, r#"["tools","reasoning"]"#] {
+            assert!(model_vision_explicitly_unsupported(caps), "{caps}");
+            let mut messages = vec![
+                msg_with_image("user", "what is this?", 400),
+                UnifiedMessage::text("assistant", "no image here"),
+                msg_with_image("user", "Visual inspection of your screenshot", 800),
+            ];
+            assert!(strip_images_for_vision_unsupported(&mut messages, caps));
+            assert!(messages[0].images.is_empty());
+            assert!(messages[0].content.starts_with("what is this?"));
+            assert!(messages[0].content.contains(VISION_UNSUPPORTED_NOTE));
+            assert!(messages[0].content.contains("does not support image input"));
+            assert_eq!(messages[1].content, "no image here");
+            assert!(messages[2].images.is_empty());
+            assert!(messages[2].content.contains(VISION_UNSUPPORTED_NOTE));
+            // Idempotent: a second pass (e.g. next tool round) adds no
+            // duplicate note and reports nothing stripped.
+            assert!(!strip_images_for_vision_unsupported(&mut messages, caps));
+            assert_eq!(messages[0].content.matches(VISION_UNSUPPORTED_NOTE).count(), 1);
+        }
+    }
+
+    #[test]
+    fn image_weight_counts_toward_message_char_accounting() {
+        let mut message = msg_with_image("user", "hello", 400);
+        message.reasoning_content = Some("think".to_string());
+        assert_eq!(image_char_weight(&message.images), 100); // 400 / 4
+        assert_eq!(message_char_weight(&message), 5 + 5 + 100);
+        // An image-heavy turn crosses the 180k compaction threshold on
+        // image weight alone, even with tiny text.
+        let heavy = msg_with_image("user", "tiny", 800_000);
+        assert!(heavy.content.len() < 10);
+        assert!(messages_char_weight(&[heavy]) > 180_000);
+        // No images: weight is just text (+ reasoning), i.e. the previous
+        // compaction accounting is unchanged for text-only turns.
+        let text_only = UnifiedMessage::text("user", "hello");
+        assert_eq!(message_char_weight(&text_only), 5);
+    }
+
+    #[test]
+    fn initial_user_images_preserved_across_tool_rounds() {
+        // Shape at tool-loop start: history, then this turn's user message
+        // (the last user message) carrying the attachment images.
+        let mut messages = vec![
+            msg_with_image("user", "earlier turn", 40),
+            UnifiedMessage::text("assistant", "earlier answer"),
+            msg_with_image("user", "look at this attachment", 8000),
+        ];
+        // P1 regression: provider requests are stateless, so rounds after
+        // round 0 must NOT strip the original user images — the model
+        // would otherwise answer post-tool questions without the image.
+        // Simulate two completed tool rounds appending their exchange.
+        for _round in 0..2 {
+            messages.push(UnifiedMessage::text("assistant", "checking"));
+            messages.push(UnifiedMessage::text("tool", "{\"ok\":true}"));
+            assert_eq!(
+                messages[2].images.len(),
+                1,
+                "original attachment must survive every tool round"
+            );
+            assert_eq!(messages[2].content, "look at this attachment");
+            assert_eq!(messages[0].images.len(), 1);
+        }
+        // The only sanctioned removal is the vision-capability gate:
+        // a vision-capable model keeps the images...
+        assert!(!strip_images_for_vision_unsupported(&mut messages, r#"["tools","vision"]"#));
+        assert_eq!(messages[2].images.len(), 1);
+        // ...while an explicitly non-vision model still has them stripped.
+        assert!(strip_images_for_vision_unsupported(&mut messages, r#"["tools"]"#));
+        assert!(messages[2].images.is_empty());
+        assert!(messages[2].content.contains("does not support image input"));
+    }
 }
 
 /// P0: project-knowledge uploads must carry real bytes, and mounts must point

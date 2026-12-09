@@ -24,7 +24,14 @@ pub(super) async fn execute_browser_tool(app: &AppHandle, name: &str, args_json:
             let page = enrich_pdf_page(page, url).await;
             let final_url = page["url"].as_str().unwrap_or(url).to_string();
             let title = page["title"].as_str().unwrap_or(url).to_string();
-            let (tab_id, _replaced) = browser::record_tab_open(&final_url, &title);
+            // Serialize the registry mutation against any in-flight tab
+            // open/switch/close holding the navigation lock: recording
+            // between its speculation and rollback could evict a tab that
+            // rollback is about to restore.
+            let (tab_id, _replaced) = {
+                let _tab_guard = browser::lock_tab_navigation().await;
+                browser::record_tab_open(&final_url, &title)
+            };
             Ok(ToolResult {
                 summary: if live { format!("Opened and read {title}") } else { format!("Read {title} using the static reader") },
                 output: json!({"ok": true, "live": live, "tab_id": tab_id, "page": page}),
@@ -33,11 +40,28 @@ pub(super) async fn execute_browser_tool(app: &AppHandle, name: &str, args_json:
         "browser_open_tab" => {
             let url = required("url")?;
             guard_web_fetch_url("browser_open_tab", &url)?;
-            let (tab_id, _replaced) = browser::record_tab_open(url, url);
-            let (page, live) = browser::open_live_page(app, url, |final_url| {
+            // Serialize tab navigation: holding the lock across the awaited
+            // navigation means no concurrent open/switch/close can
+            // interleave between this speculative record and its outcome.
+            // record_tab_open makes the new tab active and may evict the
+            // oldest inactive tab to stay within MAX_BROWSER_TABS; on
+            // failure, roll back only this mutation (new tab out, evicted
+            // tab back at its position, previous tab re-activated) instead
+            // of restoring a whole-registry snapshot, which could erase or
+            // resurrect tabs a concurrent call changed meanwhile.
+            let _tab_guard = browser::lock_tab_navigation().await;
+            let (tab_id, undo) = browser::record_tab_open_for_rollback(url, url);
+            let opened = browser::open_live_page(app, url, |final_url| {
                 let _ = app.emit("agent://ui", json!({"type": "open_browser_tab", "id": tab_id.clone(), "url": final_url}));
             })
-            .await?;
+            .await;
+            let (page, live) = match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    browser::rollback_tab_open(&undo);
+                    return Err(error);
+                }
+            };
             let page = enrich_pdf_page(page, url).await;
             let final_url = page["url"].as_str().unwrap_or(url).to_string();
             let title = page["title"].as_str().unwrap_or(url).to_string();
@@ -49,17 +73,30 @@ pub(super) async fn execute_browser_tool(app: &AppHandle, name: &str, args_json:
         }
         "browser_switch_tab" => {
             let tab = required("tab")?;
-            let url = browser::switch_tab(tab)?;
-            guard_web_fetch_url("browser_switch_tab", &url)?;
-            let tab_id = browser::list_tabs()
-                .into_iter()
-                .find(|t| t.get("active").and_then(Value::as_bool).unwrap_or(false))
-                .and_then(|t| t.get("id").and_then(Value::as_str).map(str::to_string))
-                .unwrap_or_default();
-            let (page, live) = browser::open_live_page(app, &url, |final_url| {
+            // Serialize tab navigation (see browser_open_tab). switch_tab
+            // flips the active flags before navigation settles and leaves
+            // the registry untouched on resolution errors; a guard
+            // rejection or failed open rolls back only that flip via the
+            // undo token, restoring the previously active tab without
+            // clobbering concurrent tab mutations.
+            let _tab_guard = browser::lock_tab_navigation().await;
+            let (url, undo) = browser::switch_tab_for_rollback(tab)?;
+            if let Err(error) = guard_web_fetch_url("browser_switch_tab", &url) {
+                browser::rollback_tab_switch(&undo);
+                return Err(error);
+            }
+            let tab_id = undo.tab_id().to_string();
+            let opened = browser::open_live_page(app, &url, |final_url| {
                 let _ = app.emit("agent://ui", json!({"type": "switch_browser_tab", "id": tab_id.clone(), "url": final_url}));
             })
-            .await?;
+            .await;
+            let (page, live) = match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    browser::rollback_tab_switch(&undo);
+                    return Err(error);
+                }
+            };
             let page = enrich_pdf_page(page, &url).await;
             let final_url = page["url"].as_str().unwrap_or(&url).to_string();
             let title = page["title"].as_str().unwrap_or(&url).to_string();
@@ -71,6 +108,10 @@ pub(super) async fn execute_browser_tool(app: &AppHandle, name: &str, args_json:
         }
         "browser_close_tab" => {
             let tab = required("tab")?;
+            // Serialize with in-flight opens/switches so a close cannot
+            // land between another call's speculative tab mutation and
+            // its commit/rollback.
+            let _tab_guard = browser::lock_tab_navigation().await;
             let closed_id = browser::close_tab(tab)?;
             let _ = app.emit("agent://ui", json!({"type": "close_browser_tab", "id": closed_id}));
             Ok(ToolResult {
