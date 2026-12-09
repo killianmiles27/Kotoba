@@ -47,7 +47,7 @@ impl SecretStore {
     pub fn save_secret(&self, key: &str, value: &str) -> Result<(), String> {
         self.memory
             .lock()
-            .expect("secrets mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(key.to_string(), value.to_string());
         if self.qa_mode {
             return Ok(());
@@ -95,7 +95,10 @@ impl SecretStore {
     }
 
     pub fn has_secret(&self, key: &str) -> Result<bool, String> {
-        Ok(self.get_secret(key)?.map(|v| !v.is_empty()).unwrap_or(false))
+        Ok(self
+            .get_secret(key)?
+            .map(|v| !v.is_empty())
+            .unwrap_or(false))
     }
 
     /// Read a secret value, or `None` when absent. Used by provider
@@ -104,7 +107,7 @@ impl SecretStore {
         if let Some(cached) = self
             .memory
             .lock()
-            .expect("secrets mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .get(key)
             .cloned()
         {
@@ -128,7 +131,8 @@ impl SecretStore {
             let mut full = String::new();
             for idx in 0..count {
                 let chunk_key = format!("{key}#{idx}");
-                let chunk_entry = keyring::Entry::new(SERVICE, &chunk_key).map_err(|e| e.to_string())?;
+                let chunk_entry =
+                    keyring::Entry::new(SERVICE, &chunk_key).map_err(|e| e.to_string())?;
                 match chunk_entry.get_password() {
                     Ok(part) => full.push_str(&part),
                     Err(e) => {
@@ -144,7 +148,7 @@ impl SecretStore {
 
         self.memory
             .lock()
-            .expect("secrets mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(key.to_string(), resolved.clone());
         Ok(Some(resolved))
     }
@@ -152,7 +156,7 @@ impl SecretStore {
     pub fn delete_secret(&self, key: &str) -> Result<(), String> {
         self.memory
             .lock()
-            .expect("secrets mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(key);
         if self.qa_mode {
             return Ok(());
@@ -188,9 +192,7 @@ mod tests {
             .expect("save_secret must succeed against OS keyring");
 
         let reader = SecretStore::new(false);
-        let loaded = reader
-            .get_secret(&key)
-            .expect("get_secret must not error");
+        let loaded = reader.get_secret(&key).expect("get_secret must not error");
         assert_eq!(loaded.as_deref(), Some("kotoba-keyring-roundtrip-value"));
 
         reader

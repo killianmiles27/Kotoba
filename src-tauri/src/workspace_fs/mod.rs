@@ -80,12 +80,62 @@ fn writable(mode: MountMode) -> Result<(), String> {
     }
 }
 
+/// Display label for the mount root itself, so an error string never reads
+/// `cannot read : …` when `rel_path` is empty.
+fn rel_label(rel_path: &str) -> &str {
+    if rel_path.is_empty() {
+        "."
+    } else {
+        rel_path
+    }
+}
+
+/// Create the missing ancestors of an already-scoped `path` one component at a
+/// time, re-canonicalizing after each step. `resolve_scoped_path` has already
+/// rejected pre-existing symlink escapes; this narrows the remaining TOCTOU
+/// window so a directory swapped for a symlink mid-way cannot be used to write
+/// outside the mount root.
+fn create_parent_dirs(root: &Path, path: &Path) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let root = fs::canonicalize(root).map_err(|e| format!("invalid root: {e}"))?;
+    if !parent.starts_with(&root) {
+        return Err("path escapes the root".into());
+    }
+    let relative = parent
+        .strip_prefix(&root)
+        .map_err(|_| "path escapes the root".to_string())?;
+    let mut current = root.clone();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err("invalid path component".into());
+        };
+        current.push(part);
+        if !current.is_dir() {
+            fs::create_dir(&current)
+                .map_err(|e| format!("cannot create directory {}: {e}", current.display()))?;
+        }
+        let resolved = fs::canonicalize(&current)
+            .map_err(|e| format!("cannot resolve directory {}: {e}", current.display()))?;
+        if !resolved.starts_with(&root) {
+            return Err("path escapes the root".into());
+        }
+        current = resolved;
+    }
+    Ok(())
+}
+
 pub fn fs_list(root: &Path, rel_path: &str, max_entries: usize) -> Result<Value, String> {
-    let path = resolve_scoped_path(root, rel_path, true)?;
+    let label = rel_label(rel_path);
+    let path = resolve_scoped_path(root, rel_path, true)
+        .map_err(|e| format!("cannot list {label}: {e}"))?;
     let mut entries = Vec::new();
-    for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let ty = entry.file_type().map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(&path).map_err(|e| format!("cannot list {label}: {e}"))? {
+        let entry = entry.map_err(|e| format!("cannot list {label}: {e}"))?;
+        let ty = entry
+            .file_type()
+            .map_err(|e| format!("cannot list {label}: {e}"))?;
         entries.push(json!({"name": entry.file_name().to_string_lossy(), "is_dir": ty.is_dir(), "is_file": ty.is_file(), "is_symlink": ty.is_symlink()}));
     }
     entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
@@ -95,16 +145,21 @@ pub fn fs_list(root: &Path, rel_path: &str, max_entries: usize) -> Result<Value,
 }
 
 pub fn fs_read(root: &Path, rel_path: &str, max_bytes: usize) -> Result<Value, String> {
-    let path = resolve_scoped_path(root, rel_path, true)?;
-    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let label = rel_label(rel_path);
+    let path = resolve_scoped_path(root, rel_path, true)
+        .map_err(|e| format!("cannot read {label}: {e}"))?;
+    let file = fs::File::open(&path).map_err(|e| format!("cannot read {label}: {e}"))?;
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("cannot read {label}: {e}"))?;
     if bytes.len() > max_bytes {
-        return Err("File exceeds maximum size".into());
+        return Err(format!(
+            "cannot read {label}: file is larger than the {max_bytes} byte limit"
+        ));
     }
-    let content = String::from_utf8(bytes).map_err(|e| format!("File is not UTF-8: {e}"))?;
+    let content = String::from_utf8(bytes)
+        .map_err(|e| format!("cannot read {label}: file is not UTF-8: {e}"))?;
     Ok(json!({"content": content}))
 }
 
@@ -115,8 +170,13 @@ pub fn fs_write(
     content: &str,
 ) -> Result<Value, String> {
     writable(mode)?;
-    let path = resolve_scoped_path(root, rel_path, false)?;
-    fs::write(path, content).map_err(|e| e.to_string())?;
+    let label = rel_label(rel_path);
+    let path = resolve_scoped_path(root, rel_path, false)
+        .map_err(|e| format!("cannot write {label}: {e}"))?;
+    // Agents routinely create files in folders that do not exist yet; make the
+    // missing ancestors inside the root instead of failing with a bare OS error.
+    create_parent_dirs(root, &path).map_err(|e| format!("cannot write {label}: {e}"))?;
+    fs::write(&path, content).map_err(|e| format!("cannot write {label}: {e}"))?;
     Ok(json!({"success": true, "bytes_written": content.len()}))
 }
 
@@ -131,12 +191,15 @@ pub fn fs_edit_patch(
     if old_str.is_empty() {
         return Err("Search text cannot be empty".into());
     }
-    let path = resolve_scoped_path(root, rel_path, true)?;
-    let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let label = rel_label(rel_path);
+    let path = resolve_scoped_path(root, rel_path, true)
+        .map_err(|e| format!("cannot edit {label}: {e}"))?;
+    let content = fs::read_to_string(&path).map_err(|e| format!("cannot edit {label}: {e}"))?;
     if content.match_indices(old_str).count() != 1 {
         return Err("Search text must occur exactly once".into());
     }
-    fs::write(path, content.replacen(old_str, new_str, 1)).map_err(|e| e.to_string())?;
+    fs::write(&path, content.replacen(old_str, new_str, 1))
+        .map_err(|e| format!("cannot edit {label}: {e}"))?;
     Ok(json!({"success": true}))
 }
 
@@ -150,16 +213,20 @@ pub fn fs_move(
     if mode != MountMode::ReadWrite {
         return Err("Mount does not permit moving or deleting".into());
     }
-    let from = resolve_scoped_path(root, from_rel, true)?;
-    let to = resolve_scoped_path(root, to_rel, false)?;
-    let canonical_root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let from_label = rel_label(from_rel);
+    let to_label = rel_label(to_rel);
+    let failed = |e: String| format!("cannot move {from_label} to {to_label}: {e}");
+    let from = resolve_scoped_path(root, from_rel, true).map_err(failed)?;
+    let to = resolve_scoped_path(root, to_rel, false).map_err(failed)?;
+    let canonical_root = fs::canonicalize(root)
+        .map_err(|e| format!("cannot move {from_label} to {to_label}: {e}"))?;
     if from == canonical_root || to == canonical_root {
         return Err("Cannot move the mount root".into());
     }
     if to.exists() {
         return Err("Destination already exists".into());
     }
-    fs::rename(from, to).map_err(|e| e.to_string())?;
+    fs::rename(from, to).map_err(|e| failed(e.to_string()))?;
     Ok(json!({"success": true}))
 }
 
@@ -167,8 +234,10 @@ pub fn fs_delete(root: &Path, mode: MountMode, rel_path: &str) -> Result<Value, 
     if mode != MountMode::ReadWrite {
         return Err("Mount does not permit deleting".into());
     }
-    let path = resolve_scoped_path(root, rel_path, true)?;
-    if path == fs::canonicalize(root).map_err(|e| e.to_string())? {
+    let label = rel_label(rel_path);
+    let path = resolve_scoped_path(root, rel_path, true)
+        .map_err(|e| format!("cannot delete {label}: {e}"))?;
+    if path == fs::canonicalize(root).map_err(|e| format!("cannot delete {label}: {e}"))? {
         return Err("Cannot delete the mount root".into());
     }
     if path.is_dir() {
@@ -176,7 +245,7 @@ pub fn fs_delete(root: &Path, mode: MountMode, rel_path: &str) -> Result<Value, 
     } else {
         fs::remove_file(path)
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| format!("cannot delete {label}: {e}"))?;
     Ok(json!({"success": true}))
 }
 
@@ -305,5 +374,57 @@ mod tests {
         }
         assert!(fs_read(p, "a", 2).is_err());
         assert!(fs_delete(p, MountMode::ReadWrite, "").is_err());
+    }
+
+    #[test]
+    fn write_creates_missing_parent_directories_inside_the_root() {
+        let t = Temp::new();
+        let p = &t.0;
+        let written = fs_write(p, MountMode::ReadWrite, "src/deep/new.rs", "hello").unwrap();
+        assert_eq!(written["bytes_written"], 5);
+        assert_eq!(
+            fs::read_to_string(p.join("src").join("deep").join("new.rs")).unwrap(),
+            "hello"
+        );
+        // The new tree is reachable through the scoped reader and lister too.
+        assert!(p.join("src").is_dir());
+        assert_eq!(
+            fs_read(p, "src/deep/new.rs", 64).unwrap()["content"],
+            "hello"
+        );
+        assert!(fs_list(p, "src/deep", 10).is_ok());
+        // Creating directories must not open a write path for read-only mounts
+        // or for anything that tries to leave the root.
+        assert!(fs_write(p, MountMode::ReadOnly, "ro/deep/x", "x").is_err());
+        assert!(!p.join("ro").exists());
+        assert!(fs_write(p, MountMode::ReadWrite, "../escape/x", "x").is_err());
+    }
+
+    #[test]
+    fn io_errors_name_the_relative_path() {
+        let t = Temp::new();
+        let p = &t.0;
+        // A file in the way of the parent directory must surface the path the
+        // model asked to write, not a bare OS message.
+        fs::write(p.join("blocker"), "not a directory").unwrap();
+        let error = fs_write(p, MountMode::ReadWrite, "blocker/child.txt", "x").unwrap_err();
+        assert!(error.contains("blocker/child.txt"), "{error}");
+        // Reading a directory as a file fails at the OS level; the path stays.
+        fs::create_dir(p.join("folder")).unwrap();
+        let error = fs_read(p, "folder", 16).unwrap_err();
+        assert!(error.contains("folder"), "{error}");
+        // A resolve failure is labelled the same way.
+        let error = fs_read(p, "missing.txt", 16).unwrap_err();
+        assert!(error.contains("missing.txt"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_refuses_a_symlinked_parent_directory() {
+        let t = Temp::new();
+        let outside = Temp::new();
+        std::os::unix::fs::symlink(&outside.0, t.0.join("link")).unwrap();
+        assert!(fs_write(&t.0, MountMode::ReadWrite, "link/deep/x", "x").is_err());
+        assert!(!outside.0.join("deep").exists());
     }
 }

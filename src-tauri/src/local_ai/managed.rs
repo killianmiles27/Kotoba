@@ -27,6 +27,7 @@
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -389,6 +390,13 @@ pub const PLE_ARTIFACT: PinnedArtifact = PinnedArtifact {
 
 /// Vision projector for `strata-vision.exe`: 0 MiB of VRAM until a picture
 /// arrives, so it never evicts routed experts on an 8-16 GB card.
+///
+/// Kept in the install set: Control's picture reader is `strata-vision.exe`
+/// started on demand beside the engine, and it needs this mmproj. Only the
+/// `strata` program takes `--vision`; the engine Kotoba pins (`strata-poly.exe`)
+/// rejects that flag with exit 2, so a run profile must not carry a `vision`
+/// section while the engine is `strata-poly.exe` (see `build_polystrata_plan`
+/// in `local_ai::mod`, and `probe: strata-poly --vision` in engine-last.log).
 pub const MMPROJ_ARTIFACT: PinnedArtifact = PinnedArtifact {
     role: ArtifactRole::Vision,
     local_name: MMPROJ_FILE_NAME,
@@ -710,6 +718,75 @@ pub fn decide_resume(
         return Ok(ResumeDecision::Restart);
     }
     Ok(ResumeDecision::Append)
+}
+
+/// Attempts one artifact gets before the setup job reports a failure. A
+/// dropped connection resumes from the `.part` file, so a retry costs the
+/// missing bytes, not the whole multi-gigabyte file.
+pub const DOWNLOAD_ATTEMPTS: u32 = 4;
+
+/// What a failed download attempt means for the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadFailure {
+    /// A dropped connection, a timeout, a 5xx/408/429 answer or a body that
+    /// ended early: the `.part` file is intact, so the next attempt asks only
+    /// for the bytes that are still missing.
+    Transient,
+    /// A bad pin (SHA-256 mismatch), a disk error, air-gap mode or a
+    /// cancellation: asking again changes nothing.
+    Permanent,
+}
+
+/// The HTTP status named in a download error (`… (HTTP 404).`), if any.
+pub fn http_status_in(message: &str) -> Option<u16> {
+    let at = message.find("(HTTP ")?;
+    let rest = &message[at + "(HTTP ".len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// Classify a failed attempt from the message the download loop builds.
+///
+/// The shapes are the ones `local_ai::mod::download_once` produces, and a unit
+/// test pins each of them: whatever changes there must come back here.
+pub fn classify_download_failure(message: &str) -> DownloadFailure {
+    // The connection ended before the pinned byte count was reached: the
+    // `.part` file holds a valid prefix, so resuming is exactly what is needed.
+    if message.contains("connection closed early") {
+        return DownloadFailure::Transient;
+    }
+    // A pinned-size overrun or a SHA-256 mismatch means the bytes on disk are
+    // not the pinned file: downloading the same bytes again would not help.
+    if message.starts_with("LOCAL_AI_CHECKSUM") {
+        return DownloadFailure::Permanent;
+    }
+    if message.starts_with("LOCAL_AI_IO") || message.starts_with("LOCAL_AI_CANCEL") {
+        return DownloadFailure::Permanent;
+    }
+    if message.starts_with("LOCAL_AI_HTTP") {
+        return match http_status_in(message) {
+            // The server has no bytes past what is already on disk (a stale or
+            // oversized part): the caller drops the part and starts over.
+            Some(416) => DownloadFailure::Transient,
+            // Back off and try again: throttling or a restarting mirror.
+            Some(408 | 425 | 429) => DownloadFailure::Transient,
+            Some(status) if (500..600).contains(&status) => DownloadFailure::Transient,
+            // A 4xx (404 moved/withdrawn, 403, 451…) will answer the same way.
+            Some(_) => DownloadFailure::Permanent,
+            // No status: the request never completed (DNS, connect, TLS, read
+            // timeout, connection reset mid-body).
+            None => DownloadFailure::Transient,
+        };
+    }
+    // Anything unexpected is final: retrying a bug hides it.
+    DownloadFailure::Permanent
+}
+
+/// Wait before attempt `failed_attempt + 1`: 2 s, 4 s, 8 s (capped), so a
+/// flaky minute of a large download is ridden out without hammering the host.
+pub fn download_retry_delay(failed_attempt: u32) -> Duration {
+    let doublings = failed_attempt.saturating_sub(1).min(3);
+    Duration::from_secs(2u64 << doublings)
 }
 
 /// Human-readable decimal GB, matching the Settings card and README.
@@ -1110,11 +1187,9 @@ fn versioned_pair_is_complete(dir: &Path) -> bool {
     // (`strata-vision.exe`) beside `strata-poly.exe`: without it the pair is
     // incomplete and the plan must repair (re-fetch) the runtime. Legacy
     // `strata-q4-lite` pairs never ship a vision binary and are exempt.
-    let vision_ok = !is_polystrata_engine(&engine)
-        || dir.join(ENGINE_SUBDIR).join(VISION_EXE_NAME).is_file();
-    is_control_dir(&dir.join(CONTROL_SUBDIR))
-        && dir.join(PAIR_MANIFEST_FILE).is_file()
-        && vision_ok
+    let vision_ok =
+        !is_polystrata_engine(&engine) || dir.join(ENGINE_SUBDIR).join(VISION_EXE_NAME).is_file();
+    is_control_dir(&dir.join(CONTROL_SUBDIR)) && dir.join(PAIR_MANIFEST_FILE).is_file() && vision_ok
 }
 
 type PairProbe = (
@@ -2100,10 +2175,7 @@ mod tests {
                 &format!("{MODEL_SUBDIR}/{}", PLE_ARTIFACT.local_name),
                 b"shard2",
             );
-            self.write(
-                &format!("{MODEL_SUBDIR}/{MMPROJ_FILE_NAME}"),
-                b"mmproj",
-            );
+            self.write(&format!("{MODEL_SUBDIR}/{MMPROJ_FILE_NAME}"), b"mmproj");
             for artifact in TOKENIZER_ARTIFACTS.iter().filter(|a| a.required) {
                 self.write(
                     &format!("{TOKENIZER_SUBDIR}/{}", artifact.local_name),
@@ -2225,9 +2297,7 @@ mod tests {
             engine_exe_in(&engine).as_deref(),
             Some(engine.join(LEGACY_QWEN4_ENGINE_EXE).as_path())
         );
-        assert!(!is_polystrata_engine(
-            &engine.join(LEGACY_QWEN4_ENGINE_EXE)
-        ));
+        assert!(!is_polystrata_engine(&engine.join(LEGACY_QWEN4_ENGINE_EXE)));
 
         fs::write(engine.join(ENGINE_EXE_NAME), b"poly").unwrap();
         assert_eq!(
@@ -2380,6 +2450,96 @@ mod tests {
     }
 
     #[test]
+    fn dropped_connections_resume_but_bad_bytes_do_not() {
+        // The exact shapes `local_ai::mod::download_once` builds.
+        assert_eq!(
+            classify_download_failure(
+                "LOCAL_AI_HTTP: download interrupted: error decoding response body"
+            ),
+            DownloadFailure::Transient,
+            "a dropped body resumes from the .part file"
+        );
+        assert_eq!(
+            classify_download_failure("LOCAL_AI_HTTP: download failed: error sending request"),
+            DownloadFailure::Transient,
+            "a connect/DNS/TLS failure is worth another try"
+        );
+        assert_eq!(
+            classify_download_failure(
+                "LOCAL_AI_CHECKSUM: mmproj-BF16.gguf is 1200 bytes, expected 902822144 — the connection closed early. Retry to resume the download."
+            ),
+            DownloadFailure::Transient,
+            "a short body is a resume, not a corrupt file"
+        );
+        // Throttling and a restarting mirror back off and try again.
+        for message in [
+            "LOCAL_AI_HTTP: download failed for x.gguf (HTTP 429).",
+            "LOCAL_AI_HTTP: download failed for x.gguf (HTTP 408).",
+            "LOCAL_AI_HTTP: download failed for x.gguf (HTTP 503).",
+        ] {
+            assert_eq!(
+                classify_download_failure(message),
+                DownloadFailure::Transient,
+                "{message}"
+            );
+        }
+        assert_eq!(http_status_in("… (HTTP 503)."), Some(503));
+        assert_eq!(http_status_in("no status here"), None);
+        assert_eq!(
+            classify_download_failure(
+                "LOCAL_AI_HTTP: download failed for x.gguf (HTTP 416); restarting the file."
+            ),
+            DownloadFailure::Transient,
+            "416 drops the part and starts over"
+        );
+        // Things another attempt cannot fix.
+        assert_eq!(
+            classify_download_failure(
+                "LOCAL_AI_CHECKSUM: x.gguf failed SHA-256 verification. The file was discarded; please retry."
+            ),
+            DownloadFailure::Permanent,
+            "the same bytes would hash the same way"
+        );
+        assert_eq!(
+            classify_download_failure("LOCAL_AI_HTTP: download failed for x.gguf (HTTP 404)."),
+            DownloadFailure::Permanent,
+            "a withdrawn file will still be gone on the next attempt"
+        );
+        assert_eq!(
+            classify_download_failure("LOCAL_AI_HTTP: download failed for x.gguf (HTTP 400)."),
+            DownloadFailure::Permanent,
+            "a request the host refuses will be refused again"
+        );
+        assert_eq!(
+            classify_download_failure("LOCAL_AI_IO: disk write error: no space left on device"),
+            DownloadFailure::Permanent
+        );
+        assert_eq!(
+            classify_download_failure("LOCAL_AI_CANCEL: Setup was cancelled."),
+            DownloadFailure::Permanent
+        );
+        assert_eq!(
+            classify_download_failure("something nobody wrote"),
+            DownloadFailure::Permanent,
+            "an unrecognised failure is surfaced, never retried into a loop"
+        );
+    }
+
+    #[test]
+    fn retry_backoff_starts_short_and_stops_growing() {
+        assert_eq!(download_retry_delay(1), Duration::from_secs(2));
+        assert_eq!(download_retry_delay(2), Duration::from_secs(4));
+        assert_eq!(download_retry_delay(3), Duration::from_secs(8));
+        assert_eq!(download_retry_delay(4), Duration::from_secs(16));
+        assert_eq!(download_retry_delay(9), Duration::from_secs(16));
+        assert_eq!(download_retry_delay(0), Duration::from_secs(2));
+        assert!(
+            DOWNLOAD_ATTEMPTS >= 3,
+            "one flaky minute should not end a 27 GB download"
+        );
+    }
+
+    #[test]
     fn space_helpers_parse_df_and_only_block_on_known_shortfall() {
         let df = "Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/nvme0n1p1 1000000 400000 600000 40% /\n";
         assert_eq!(parse_df_output(df), Some(600_000 * 1024));
@@ -2472,7 +2632,11 @@ mod tests {
             b"engine",
         )
         .unwrap();
-        fs::write(staging12.join(ENGINE_SUBDIR).join(VISION_EXE_NAME), b"vision").unwrap();
+        fs::write(
+            staging12.join(ENGINE_SUBDIR).join(VISION_EXE_NAME),
+            b"vision",
+        )
+        .unwrap();
         write_pair_manifest(
             &staging12,
             CudaVariant::Cuda12,
@@ -2662,7 +2826,10 @@ mod tests {
         let v12 = TempRoot::new("plan-v12-to-v13");
         let pair_rel = format!("{RUNTIME_DIR}/{MANAGED_RUNTIME_VERSION}-cuda12");
         v12.fake_control(&pair_rel);
-        v12.write(&format!("{pair_rel}/{ENGINE_SUBDIR}/{LEGACY_QWEN4_ENGINE_EXE}"), b"engine");
+        v12.write(
+            &format!("{pair_rel}/{ENGINE_SUBDIR}/{LEGACY_QWEN4_ENGINE_EXE}"),
+            b"engine",
+        );
         write_pair_manifest(
             &v12.path().join(&pair_rel),
             CudaVariant::Cuda12,
@@ -2682,13 +2849,7 @@ mod tests {
         };
         write_state_atomic(v12.path(), &state).unwrap();
         v12.fake_legacy_weight_family();
-        let upgrade = build_plan(
-            v12.path(),
-            true,
-            false,
-            CudaVariant::Cuda13,
-            Some("581.15"),
-        );
+        let upgrade = build_plan(v12.path(), true, false, CudaVariant::Cuda13, Some("581.15"));
         assert!(upgrade.needs_runtime);
         assert_eq!(upgrade.cuda_variant.as_deref(), Some("cuda13"));
         assert_eq!(upgrade.weight_family, Some(WeightFamily::Gguf));
@@ -2986,11 +3147,17 @@ mod tests {
         exe: &str,
         vision: bool,
     ) -> (PairRef, PathBuf) {
-        let rel = format!("{RUNTIME_DIR}/{MANAGED_RUNTIME_VERSION}-{}", variant.as_str());
+        let rel = format!(
+            "{RUNTIME_DIR}/{MANAGED_RUNTIME_VERSION}-{}",
+            variant.as_str()
+        );
         root.fake_control(&rel);
         root.write(&format!("{rel}/{ENGINE_SUBDIR}/{exe}"), b"engine");
         if vision {
-            root.write(&format!("{rel}/{ENGINE_SUBDIR}/{VISION_EXE_NAME}"), b"vision");
+            root.write(
+                &format!("{rel}/{ENGINE_SUBDIR}/{VISION_EXE_NAME}"),
+                b"vision",
+            );
         }
         let dir = root.path().join(&rel);
         write_pair_manifest(&dir, variant, &"a".repeat(64), &"b".repeat(64)).unwrap();
@@ -3030,7 +3197,8 @@ mod tests {
         let legacy = TempRoot::new("rollback-strata-missing");
         legacy.fake_control("");
         legacy.fake_engine_package("", CudaVariant::Cuda12);
-        let legacy_pair = PairRef::legacy_qwen4(UPSTREAM_RUNTIME_VERSION, Some(CudaVariant::Cuda12));
+        let legacy_pair =
+            PairRef::legacy_qwen4(UPSTREAM_RUNTIME_VERSION, Some(CudaVariant::Cuda12));
         assert!(!pair_ref_is_complete(legacy.path(), &legacy_pair));
         legacy.fake_legacy_weight_family();
         assert!(pair_ref_is_complete(legacy.path(), &legacy_pair));
@@ -3072,7 +3240,13 @@ mod tests {
         set_state(&root, Some(pair), None);
         root.fake_weight_family();
         fs::remove_file(model_dir(root.path()).join(MMPROJ_FILE_NAME)).unwrap();
-        let online = build_plan(root.path(), true, false, CudaVariant::Cuda13, Some("581.15"));
+        let online = build_plan(
+            root.path(),
+            true,
+            false,
+            CudaVariant::Cuda13,
+            Some("581.15"),
+        );
         assert!(!online.needs_runtime);
         assert!(online.needs_vision, "vision exe present, projector missing");
         assert!(online.update_available);
@@ -3139,7 +3313,13 @@ mod tests {
         let probe = probe_install(root.path());
         assert_eq!(probe.layout, InstallLayout::None);
         assert!(!probe.pair_complete);
-        let plan = build_plan(root.path(), true, false, CudaVariant::Cuda13, Some("581.15"));
+        let plan = build_plan(
+            root.path(),
+            true,
+            false,
+            CudaVariant::Cuda13,
+            Some("581.15"),
+        );
         assert!(plan.needs_runtime, "missing vision binary triggers repair");
 
         // Restoring `strata-vision.exe` makes the same pair complete again.
@@ -3148,7 +3328,13 @@ mod tests {
         let probe = probe_install(root.path());
         assert!(matches!(probe.layout, InstallLayout::Versioned { .. }));
         assert!(probe.pair_complete);
-        let plan = build_plan(root.path(), true, false, CudaVariant::Cuda13, Some("581.15"));
+        let plan = build_plan(
+            root.path(),
+            true,
+            false,
+            CudaVariant::Cuda13,
+            Some("581.15"),
+        );
         assert!(!plan.needs_runtime);
         assert!(!plan.needs_vision);
 
@@ -3176,11 +3362,18 @@ mod tests {
     fn reclaimable_legacy_bytes_only_when_gguf_installed() {
         let root = TempRoot::new("reclaimable");
         // No GGUF family yet: legacy bytes are still in use, reclaimable = 0.
-        root.write(&format!("{MODEL_SUBDIR}/{LEGACY_WEIGHTS_FILE_NAME}"), &[b'x'; 100]);
+        root.write(
+            &format!("{MODEL_SUBDIR}/{LEGACY_WEIGHTS_FILE_NAME}"),
+            &[b'x'; 100],
+        );
         assert_eq!(reclaimable_legacy_bytes(root.path()), 0);
 
         root.fake_weight_family();
-        assert_eq!(reclaimable_legacy_bytes(root.path()), 100, "only trunk exists");
+        assert_eq!(
+            reclaimable_legacy_bytes(root.path()),
+            100,
+            "only trunk exists"
+        );
         root.write(
             &format!("{MODEL_SUBDIR}/{}", LEGACY_PLE_ARTIFACT.local_name),
             &[b'y'; 50],
@@ -3189,24 +3382,37 @@ mod tests {
         assert_eq!(reclaimable_legacy_bytes(root.path()), 175);
 
         // The plan exposes the same total...
-        let plan = build_plan(root.path(), true, false, CudaVariant::Cuda13, Some("581.15"));
+        let plan = build_plan(
+            root.path(),
+            true,
+            false,
+            CudaVariant::Cuda13,
+            Some("581.15"),
+        );
         assert_eq!(plan.reclaimable_legacy_bytes, 175);
         // ...round-trips through serde...
-        let decoded: LocalAiUpgradePlan = serde_json::from_slice(
-            &serde_json::to_vec(&plan).unwrap(),
-        )
-        .unwrap();
+        let decoded: LocalAiUpgradePlan =
+            serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
         assert_eq!(decoded.reclaimable_legacy_bytes, 175);
         // ...and defaults to 0 for JSON persisted before the field existed.
         let mut value = serde_json::to_value(&plan).unwrap();
-        value.as_object_mut().unwrap().remove("reclaimable_legacy_bytes");
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("reclaimable_legacy_bytes");
         let legacy_json: LocalAiUpgradePlan = serde_json::from_value(value).unwrap();
         assert_eq!(legacy_json.reclaimable_legacy_bytes, 0);
 
         // Losing a GGUF shard makes the legacy family un-reclaimable again.
         fs::remove_file(model_dir(root.path()).join(PLE_ARTIFACT.local_name)).unwrap();
         assert_eq!(reclaimable_legacy_bytes(root.path()), 0);
-        let plan = build_plan(root.path(), true, false, CudaVariant::Cuda13, Some("581.15"));
+        let plan = build_plan(
+            root.path(),
+            true,
+            false,
+            CudaVariant::Cuda13,
+            Some("581.15"),
+        );
         assert_eq!(plan.reclaimable_legacy_bytes, 0);
     }
 }

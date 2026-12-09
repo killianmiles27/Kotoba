@@ -6,6 +6,7 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -21,6 +22,17 @@ const AUTH_FAILED_MSG: &str =
     "Authentication failed — check your API key or sign in again in Settings";
 /// Human-readable message shown in the chat UI when the provider rate-limits us.
 const RATE_LIMIT_MSG: &str = "Rate limit reached — wait a moment or switch models";
+
+/// Longest idle wait for the first streamed chunk before the provider is
+/// treated as stalled (mirrors `openai_compat.rs`; a loopback vision
+/// endpoint may cold-load before its first token).
+const STREAM_FIRST_TOKEN_TIMEOUT: Duration = Duration::from_secs(180);
+/// Longest idle wait between streamed chunks once the turn is flowing.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Message returned (as a retryable [`ProviderError::Network`]) when the
+/// stream goes idle past the budgets above, so a stalled provider can
+/// never hang the conversation lock forever.
+const STREAM_TIMEOUT_MSG: &str = "The AI stream timed out waiting for the next token.";
 
 /// Extract a human-readable message from a provider JSON error body.
 ///
@@ -143,7 +155,10 @@ impl AnthropicProvider {
                 .clone()
                 .unwrap_or_else(|| "https://api.anthropic.com/v1".to_string()),
             api_key: secret,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 
@@ -292,6 +307,7 @@ impl LlmProvider for AnthropicProvider {
             .client
             .get(&url)
             .headers(headers)
+            .timeout(Duration::from_secs(12))
             .send()
             .await
             .map_err(|e| ProviderError::Network(e.to_string()))?;
@@ -415,8 +431,32 @@ impl LlmProvider for AnthropicProvider {
         let mut buffer = String::new();
         let mut current_event: Vec<String> = Vec::new();
         let mut pending_tools = HashMap::new();
+        let mut saw_chunk = false;
 
-        while let Some(chunk) = stream.next().await {
+        'stream: loop {
+            // Idle timeout per chunk (180s before the first chunk, 90s
+            // between later chunks) so a provider that holds the
+            // connection open but sends nothing fails the turn instead
+            // of hanging forever. Mirrors `openai_compat.rs`.
+            let chunk_wait = if saw_chunk {
+                STREAM_IDLE_TIMEOUT
+            } else {
+                STREAM_FIRST_TOKEN_TIMEOUT
+            };
+            let next_chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                res = tokio::time::timeout(chunk_wait, stream.next()) => res,
+            };
+            let chunk = match next_chunk {
+                Ok(Some(c)) => c,
+                Ok(None) => break 'stream,
+                Err(_) if cancel.is_cancelled() => return Err(ProviderError::Cancelled),
+                Err(_) => {
+                    return Err(ProviderError::Network(STREAM_TIMEOUT_MSG.to_string()));
+                }
+            };
+            saw_chunk = true;
             if cancel.is_cancelled() {
                 return Err(ProviderError::Cancelled);
             }
@@ -580,8 +620,8 @@ async fn handle_event(
             }
         }
         Some("error") => {
-            let error = parse_error_body(payload)
-                .unwrap_or_else(|| "Anthropic stream failed".into());
+            let error =
+                parse_error_body(payload).unwrap_or_else(|| "Anthropic stream failed".into());
             let _ = tx
                 .send(StreamEvent::Error {
                     conversation_id: conv_id.into(),
@@ -596,15 +636,28 @@ async fn handle_event(
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_http_error, parse_error_body, ProviderError};
+    use super::{
+        clean_http_error, parse_error_body, ProviderError, STREAM_FIRST_TOKEN_TIMEOUT,
+        STREAM_IDLE_TIMEOUT, STREAM_TIMEOUT_MSG,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn stream_timeout_budgets_match_openai_compat() {
+        // 180s before the first chunk, 90s between later chunks.
+        assert_eq!(STREAM_FIRST_TOKEN_TIMEOUT, Duration::from_secs(180));
+        assert_eq!(STREAM_IDLE_TIMEOUT, Duration::from_secs(90));
+        assert_eq!(
+            STREAM_TIMEOUT_MSG,
+            "The AI stream timed out waiting for the next token."
+        );
+    }
 
     #[test]
     fn parse_error_body_and_clean_http_error_are_human_readable() {
         assert_eq!(
-            parse_error_body(
-                r#"{"error":{"type":"invalid_request_error","message":"model: x"}}"#
-            )
-            .as_deref(),
+            parse_error_body(r#"{"error":{"type":"invalid_request_error","message":"model: x"}}"#)
+                .as_deref(),
             Some("model: x")
         );
         assert_eq!(

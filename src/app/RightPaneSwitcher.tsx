@@ -64,11 +64,22 @@ const SwitchTab: React.FC<SwitchTabProps> = ({
     onClick={onClick}
     aria-current={active ? "page" : undefined}
     title={title}
-    className={`kt-transition kt-press group relative flex h-[26px] max-w-[180px] shrink-0 items-center gap-[6px] rounded-[4px] px-[8px] text-[12px] leading-[16px] font-medium ${
+    data-active={active ? "true" : undefined}
+    className={`kt-transition kt-press group relative flex h-[28px] max-w-[180px] shrink-0 items-center gap-[6px] rounded-t-[var(--radius-control)] px-[8px] text-[12px] leading-[16px] font-medium ${
       active
         ? "text-[var(--ink)]"
         : "text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
     }`}
+    style={
+      active
+        ? {
+            backgroundColor: "var(--surface)",
+            borderTop: "1px solid var(--border)",
+            borderLeft: "1px solid var(--border)",
+            borderRight: "1px solid var(--border)",
+          }
+        : undefined
+    }
   >
     <span
       className="shrink-0 transition-transform duration-150 group-hover:scale-110"
@@ -87,8 +98,8 @@ const SwitchTab: React.FC<SwitchTabProps> = ({
     <span className="min-w-0 flex-1 truncate">{label}</span>
     {active && (
       <span
-        className="absolute inset-x-[8px] bottom-0 h-[2px]"
-        style={{ backgroundColor: "var(--accent)" }}
+        className="absolute inset-x-[6px] bottom-0 h-[2px] rounded-full"
+        style={{ backgroundColor: iconColor }}
         aria-hidden="true"
       />
     )}
@@ -155,7 +166,7 @@ export const RightPaneSwitcher: React.FC = () => {
     <nav
         aria-label="Workspace artifact switcher"
         data-testid="right-pane-switcher"
-        className="flex h-[34px] shrink-0 items-center gap-[2px] overflow-x-auto px-[8px]"
+        className="flex h-[34px] shrink-0 items-end gap-[2px] overflow-x-auto px-[8px]"
         style={{
           backgroundColor: "var(--bg-rail)",
           borderBottom: "1px solid var(--border)",
@@ -176,7 +187,7 @@ export const RightPaneSwitcher: React.FC = () => {
                 aria-hidden="true"
               />
             }
-            iconColor="var(--accent)"
+            iconColor="var(--studio-doc)"
             label={openPdf ? openPdf.name : "PDF"}
           />
         )}
@@ -193,7 +204,7 @@ export const RightPaneSwitcher: React.FC = () => {
                 aria-hidden="true"
               />
             }
-            iconColor="var(--studio-sheet)"
+            iconColor="var(--studio-browser)"
             label="Browser"
             live={browserOpen}
           />

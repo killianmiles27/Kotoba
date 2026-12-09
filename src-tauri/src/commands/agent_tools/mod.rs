@@ -7,9 +7,9 @@ mod quality_dispatch;
 mod studio_tools;
 mod web_tools;
 
-pub use definitions::{GOLDFISH_REVIEW_PROMPT, SYSTEM_PROMPT};
+pub use definitions::{definitions, GOLDFISH_REVIEW_PROMPT, SYSTEM_PROMPT};
 #[allow(unused_imports)]
-pub(super) use definitions::{definitions, definitions_with_mcp, DOC_PROSE_GUIDANCE};
+pub(super) use definitions::{definitions_with_mcp, DOC_PROSE_GUIDANCE};
 pub(super) use quality_dispatch::quality_audit_summary;
 
 use crate::{
@@ -25,9 +25,8 @@ use crate::{
 };
 use serde_json::{json, Value};
 use studio_tools::{
-    build_whiteboard_elements, escape_attribute, plain_text_word_count,
-    resolve_captures_in_html, sanitize_html, slide_html, Sheet, Slide, WhiteboardEdge,
-    WhiteboardNode,
+    build_whiteboard_elements, escape_attribute, plain_text_word_count, resolve_captures_in_html,
+    sanitize_html, slide_html, Sheet, Slide, WhiteboardEdge, WhiteboardNode,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -39,10 +38,14 @@ fn is_readonly_mcp_tool(tool_name: &str) -> bool {
         return false;
     };
     // Tool names are `mcp__{short_id}__{tool}`; inspect the final segment.
-    let suffix = rest.rsplit("__").next().unwrap_or(rest).to_ascii_lowercase();
+    let suffix = rest
+        .rsplit("__")
+        .next()
+        .unwrap_or(rest)
+        .to_ascii_lowercase();
     [
-        "search", "find", "read", "get", "list", "fetch", "query", "lookup",
-        "inspect", "browse", "scrape", "extract", "describe", "show", "view",
+        "search", "find", "read", "get", "list", "fetch", "query", "lookup", "inspect", "browse",
+        "scrape", "extract", "describe", "show", "view",
     ]
     .iter()
     .any(|verb| suffix.contains(verb))
@@ -241,24 +244,42 @@ fn tool_policy_destination(name: &str, args: &Value, hook: HookPoint) -> String 
 
 fn tool_policy_hook(name: &str) -> HookPoint {
     match name {
-        "fs_list" | "fs_read" | "browser_read"
-        | "lint_prose_and_structure" | "verify_claims_and_citations"
-        | "recalculate_and_audit_sheet" | "audit_slide_deck_layout"
-        | "diff_and_redline_doc" | "independent_review_pass" => HookPoint::PreRead,
-        "fs_write" | "fs_edit_patch" | "fs_move"
-        | "create_doc" | "create_slides" | "create_sheet" | "create_design"
-        | "create_whiteboard" | "update_doc" | "update_slides" | "update_sheet"
-        | "update_design" => HookPoint::PreWrite,
+        "fs_list"
+        | "fs_read"
+        | "browser_read"
+        | "lint_prose_and_structure"
+        | "verify_claims_and_citations"
+        | "recalculate_and_audit_sheet"
+        | "audit_slide_deck_layout"
+        | "diff_and_redline_doc"
+        | "independent_review_pass" => HookPoint::PreRead,
+        "fs_write" | "fs_edit_patch" | "fs_move" | "create_doc" | "create_slides"
+        | "create_sheet" | "create_design" | "create_whiteboard" | "update_doc"
+        | "update_slides" | "update_sheet" | "update_design" => HookPoint::PreWrite,
         "fs_delete" => HookPoint::PreDelete,
         "export_artifact" => HookPoint::PreExport,
         "execute_code" => HookPoint::PreExec,
-        "web_search" | "deep_research" | "read_urls_batch" | "fetch_image_asset"
-        | "browser_open_and_read" | "browser_open_tab" | "browser_switch_tab"
-        | "browser_close_tab" | "browser_list_tabs" | "browser_scroll"
-        | "browser_click" | "browser_click_at" | "browser_type"
-        | "browser_select" | "browser_press_key" | "browser_back"
-        | "browser_highlight" | "browser_wait" | "browser_screenshot"
-        | "browser_request_human_help" | "resolve_academic_and_regulatory_ids" => HookPoint::PreNetwork,
+        "web_search"
+        | "deep_research"
+        | "read_urls_batch"
+        | "fetch_image_asset"
+        | "browser_open_and_read"
+        | "browser_open_tab"
+        | "browser_switch_tab"
+        | "browser_close_tab"
+        | "browser_list_tabs"
+        | "browser_scroll"
+        | "browser_click"
+        | "browser_click_at"
+        | "browser_type"
+        | "browser_select"
+        | "browser_press_key"
+        | "browser_back"
+        | "browser_highlight"
+        | "browser_wait"
+        | "browser_screenshot"
+        | "browser_request_human_help"
+        | "resolve_academic_and_regulatory_ids" => HookPoint::PreNetwork,
         name if name.starts_with("mcp__") => {
             if is_readonly_mcp_tool(name) {
                 HookPoint::PreRead
@@ -303,7 +324,10 @@ fn infer_tool_classification(db: &Database, matter_id: &str, args: &Value) -> Da
             "matter_classification".to_string(),
             "data_classification".to_string(),
         ] {
-            if let Some(value) = settings.get(&key).and_then(|v| parse_data_classification(v)) {
+            if let Some(value) = settings
+                .get(&key)
+                .and_then(|v| parse_data_classification(v))
+            {
                 inferred = inferred.max(value);
             }
         }
@@ -339,7 +363,11 @@ fn infer_tool_classification(db: &Database, matter_id: &str, args: &Value) -> Da
     inferred.max(from_payload)
 }
 
-fn tool_policy_request(name: &str, args_json: &str, matter: Option<&ToolMatterContext>) -> PolicyRequest {
+fn tool_policy_request(
+    name: &str,
+    args_json: &str,
+    matter: Option<&ToolMatterContext>,
+) -> PolicyRequest {
     let args = tool_policy_args(args_json);
     let hook = tool_policy_hook(name);
     let destination = tool_policy_destination(name, &args, hook);
@@ -510,13 +538,22 @@ pub(super) async fn execute_tool(
     };
     let matter_id = tool_matter_id(db, conversation_id);
     let classification = infer_tool_classification(db, &matter_id, &tool_policy_args(args_json));
-    let matter = ToolMatterContext { matter_id, classification };
+    let matter = ToolMatterContext {
+        matter_id,
+        classification,
+    };
     let gate = evaluate_harness_tool_call_with_context(&harness, name, args_json, Some(&matter));
     if !gate.decision.is_allow() {
         let denial = policy_denial_result(name, &gate);
-        if let Err(error) =
-            record_tool_audit(&harness, &gate, name, args_json, conversation_id, None, "deny")
-        {
+        if let Err(error) = record_tool_audit(
+            &harness,
+            &gate,
+            name,
+            args_json,
+            conversation_id,
+            None,
+            "deny",
+        ) {
             return ToolResult::error(error);
         }
         return denial;
@@ -534,11 +571,23 @@ pub(super) async fn execute_tool(
             .await
             .unwrap_or_else(ToolResult::error)
     } else {
-        execute(db, conversation_id, name, args_json, Some(app), |payload| {
-            let _ = app.emit("agent://ui", payload);
-        }, |artifact, format| {
-            office::export_agent_artifact_to_file(&artifact.title, &artifact.content_json, format)
-        })
+        execute(
+            db,
+            conversation_id,
+            name,
+            args_json,
+            Some(app),
+            |payload| {
+                let _ = app.emit("agent://ui", payload);
+            },
+            |artifact, format| {
+                office::export_agent_artifact_to_file(
+                    &artifact.title,
+                    &artifact.content_json,
+                    format,
+                )
+            },
+        )
         .await
         .unwrap_or_else(ToolResult::error)
     };
@@ -560,9 +609,9 @@ pub(super) async fn execute_tool(
     dispatch
 }
 
-
 fn parse_args(args_json: &str) -> Result<Value, String> {
-    let args: Value = serde_json::from_str(args_json).map_err(|e| format!("Invalid arguments: {e}"))?;
+    let args: Value =
+        serde_json::from_str(args_json).map_err(|e| format!("Invalid arguments: {e}"))?;
     if !args.is_object() {
         return Err("Expected an arguments object".into());
     }
@@ -618,13 +667,21 @@ fn mounted_project_workspace(
             "No project folder is mounted for this conversation: mount a folder to the project first".to_string(),
         );
     };
-    Ok((std::path::PathBuf::from(path), MountMode::parse(&project.mount_mode)))
+    Ok((
+        std::path::PathBuf::from(path),
+        MountMode::parse(&project.mount_mode),
+    ))
 }
 
 /// First non-empty trimmed string among `fields` (accepts argument aliases).
 fn first_str(args: &Value, fields: &[&str]) -> Option<String> {
     for field in fields {
-        if let Some(s) = args.get(*field).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(s) = args
+            .get(*field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Some(s.to_string());
         }
     }
@@ -656,40 +713,92 @@ fn execute_fs_tool(
     let (root, mode) = mounted_project_workspace(db, conversation_id)?;
     match name {
         "fs_list" => {
-            let rel = first_str(args, &["path", "rel_path", "dir", "directory"]).unwrap_or_default();
+            let rel =
+                first_str(args, &["path", "rel_path", "dir", "directory"]).unwrap_or_default();
             let max = optional_u64(args, &["max_entries", "max", "limit"]).unwrap_or(200) as usize;
             let output = workspace_fs::fs_list(&root, &rel, max)?;
-            Ok(ToolResult { summary: format!("Listed {} entries in mounted workspace", output.get("entries").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0)), output: json!({"ok": true, "result": output}) })
+            Ok(ToolResult {
+                summary: format!(
+                    "Listed {} entries in mounted workspace",
+                    output
+                        .get("entries")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0)
+                ),
+                output: json!({"ok": true, "result": output}),
+            })
         }
         "fs_read" => {
             let rel = required_alias(args, &["path", "rel_path", "filename", "file"], "path")?;
-            let max = optional_u64(args, &["max_bytes", "max", "limit"]).unwrap_or(100_000) as usize;
+            let max =
+                optional_u64(args, &["max_bytes", "max", "limit"]).unwrap_or(100_000) as usize;
             let output = workspace_fs::fs_read(&root, &rel, max)?;
-            Ok(ToolResult { summary: format!("Read {} from mounted workspace", rel), output: json!({"ok": true, "path": rel, "result": output}) })
+            Ok(ToolResult {
+                summary: format!("Read {} from mounted workspace", rel),
+                output: json!({"ok": true, "path": rel, "result": output}),
+            })
         }
         "fs_write" => {
             let rel = required_alias(args, &["path", "rel_path", "filename", "file"], "path")?;
-            let content = args.get("content").and_then(Value::as_str).ok_or_else(|| "Missing nonempty content".to_string())?;
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing nonempty content".to_string())?;
             let output = workspace_fs::fs_write(&root, mode, &rel, content)?;
-            Ok(ToolResult { summary: format!("Wrote {} bytes to {} in mounted workspace", content.len(), rel), output: json!({"ok": true, "path": rel, "result": output}) })
+            Ok(ToolResult {
+                summary: format!(
+                    "Wrote {} bytes to {} in mounted workspace",
+                    content.len(),
+                    rel
+                ),
+                output: json!({"ok": true, "path": rel, "result": output}),
+            })
         }
         "fs_edit_patch" => {
             let rel = required_alias(args, &["path", "rel_path", "filename", "file"], "path")?;
-            let old_str = required_alias(args, &["old_str", "old_string", "old", "find", "search"], "old_str")?;
-            let new_str = args.get("new_str").or_else(|| args.get("new_string")).or_else(|| args.get("new")).or_else(|| args.get("replace")).and_then(Value::as_str).ok_or_else(|| "Missing nonempty new_str".to_string())?;
+            let old_str = required_alias(
+                args,
+                &["old_str", "old_string", "old", "find", "search"],
+                "old_str",
+            )?;
+            let new_str = args
+                .get("new_str")
+                .or_else(|| args.get("new_string"))
+                .or_else(|| args.get("new"))
+                .or_else(|| args.get("replace"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing nonempty new_str".to_string())?;
             let output = workspace_fs::fs_edit_patch(&root, mode, &rel, &old_str, new_str)?;
-            Ok(ToolResult { summary: format!("Patched {} in mounted workspace", rel), output: json!({"ok": true, "path": rel, "result": output}) })
+            Ok(ToolResult {
+                summary: format!("Patched {} in mounted workspace", rel),
+                output: json!({"ok": true, "path": rel, "result": output}),
+            })
         }
         "fs_move" => {
-            let from = required_alias(args, &["from", "from_path", "source", "src", "old_path"], "from")?;
-            let to = required_alias(args, &["to", "to_path", "destination", "dest", "dst", "new_path"], "to")?;
+            let from = required_alias(
+                args,
+                &["from", "from_path", "source", "src", "old_path"],
+                "from",
+            )?;
+            let to = required_alias(
+                args,
+                &["to", "to_path", "destination", "dest", "dst", "new_path"],
+                "to",
+            )?;
             let output = workspace_fs::fs_move(&root, mode, &from, &to)?;
-            Ok(ToolResult { summary: format!("Moved {} to {} in mounted workspace", from, to), output: json!({"ok": true, "from": from, "to": to, "result": output}) })
+            Ok(ToolResult {
+                summary: format!("Moved {} to {} in mounted workspace", from, to),
+                output: json!({"ok": true, "from": from, "to": to, "result": output}),
+            })
         }
         "fs_delete" => {
             let rel = required_alias(args, &["path", "rel_path", "filename", "file"], "path")?;
             let output = workspace_fs::fs_delete(&root, mode, &rel)?;
-            Ok(ToolResult { summary: format!("Deleted {} from mounted workspace", rel), output: json!({"ok": true, "path": rel, "result": output}) })
+            Ok(ToolResult {
+                summary: format!("Deleted {} from mounted workspace", rel),
+                output: json!({"ok": true, "path": rel, "result": output}),
+            })
         }
         _ => Err(format!("Unknown tool: {name}")),
     }
@@ -705,7 +814,10 @@ async fn execute_code_tool(
 ) -> Result<ToolResult, String> {
     let language = required_alias(args, &["language", "lang"], "language")?;
     let code_language = CodeLanguage::parse(&language)?;
-    let code = args.get("code").and_then(Value::as_str).ok_or_else(|| "Missing nonempty code".to_string())?;
+    let code = args
+        .get("code")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Missing nonempty code".to_string())?;
     if code.trim().is_empty() {
         return Err("Missing nonempty code".to_string());
     }
@@ -720,12 +832,17 @@ async fn execute_code_tool(
     } else if result.exit_code == 0 {
         format!("Code executed successfully ({}ms)", result.duration_ms)
     } else {
-        format!("Code exited with code {} ({}ms)", result.exit_code, result.duration_ms)
+        format!(
+            "Code exited with code {} ({}ms)",
+            result.exit_code, result.duration_ms
+        )
     };
     let result_value = serde_json::to_value(&result).unwrap_or(json!({"ok": false}));
-    Ok(ToolResult { summary, output: json!({"ok": true, "result": result_value}) })
+    Ok(ToolResult {
+        summary,
+        output: json!({"ok": true, "result": result_value}),
+    })
 }
-
 
 async fn execute(
     db: &Database,
@@ -741,8 +858,11 @@ async fn execute(
     // Web tools resolve the managed AppState (BYOK keys + provider) when the
     // call comes from the live app; tests call `execute` with no AppHandle
     // and get the keyless built-in tier instead.
-    let web_state: Option<crate::AppState> = app
-        .and_then(|handle| handle.try_state::<crate::AppState>().map(|s| s.inner().clone()));
+    let web_state: Option<crate::AppState> = app.and_then(|handle| {
+        handle
+            .try_state::<crate::AppState>()
+            .map(|s| s.inner().clone())
+    });
     let opt_str = |field: &str| -> Result<Option<String>, String> {
         match args.get(field) {
             None | Some(Value::Null) => Ok(None),
@@ -757,12 +877,25 @@ async fn execute(
         "web_search" => {
             let fresh = opt_str("fresh")?;
             let site = opt_str("site")?;
-            return web_tools::web_search(required("query")?, web_state.as_ref(), fresh.as_deref(), site.as_deref()).await;
+            return web_tools::web_search(
+                required("query")?,
+                web_state.as_ref(),
+                fresh.as_deref(),
+                site.as_deref(),
+            )
+            .await;
         }
         "deep_research" => return web_tools::deep_research(&args, web_state.as_ref()).await,
-        "lint_prose_and_structure" => return quality_dispatch::lint_prose_and_structure_tool(&args),
+        "lint_prose_and_structure" => {
+            return quality_dispatch::lint_prose_and_structure_tool(&args)
+        }
         "verify_claims_and_citations" => {
-            return quality_dispatch::verify_claims_and_citations_tool(app, db, conversation_id, &args);
+            return quality_dispatch::verify_claims_and_citations_tool(
+                app,
+                db,
+                conversation_id,
+                &args,
+            );
         }
         "recalculate_and_audit_sheet" => {
             return quality_dispatch::recalculate_and_audit_sheet_tool(db, conversation_id, &args);
@@ -773,7 +906,9 @@ async fn execute(
         "resolve_academic_and_regulatory_ids" => {
             return web_tools::resolve_academic_and_regulatory_ids_tool(&args).await;
         }
-        "diff_and_redline_doc" => return quality_dispatch::diff_and_redline_doc_tool(db, conversation_id, &args),
+        "diff_and_redline_doc" => {
+            return quality_dispatch::diff_and_redline_doc_tool(db, conversation_id, &args)
+        }
         "independent_review_pass" => {
             return quality_dispatch::independent_review_pass_tool(db, conversation_id, &args);
         }
@@ -782,19 +917,41 @@ async fn execute(
             let url = required("url")?;
             guard_web_fetch_url("fetch_image_asset", &url)?;
             let alt = opt_str("alt")?;
-            let app = app.ok_or_else(|| "fetch_image_asset requires the desktop app handle".to_string())?;
+            let app =
+                app.ok_or_else(|| "fetch_image_asset requires the desktop app handle".to_string())?;
             let fetched = browser::fetch_image_asset(app, url).await?;
-            let embed_hint = match alt.filter(|a| !a.is_empty()) { Some(a) => format!("<img src=\"capture://{}\" alt=\"{}\">", fetched.capture_id, escape_attribute(&a)), None => fetched.embed_hint.clone() };
-            return Ok(ToolResult { summary: format!("Fetched image ({} x {}, {})", fetched.width, fetched.height, fetched.mime_type), output: json!({"ok": true, "capture_id": fetched.capture_id, "mime_type": fetched.mime_type, "width": fetched.width, "height": fetched.height, "byte_len": fetched.byte_len, "source_url": fetched.source_url, "embed_hint": embed_hint}) });
+            let embed_hint = match alt.filter(|a| !a.is_empty()) {
+                Some(a) => format!(
+                    "<img src=\"capture://{}\" alt=\"{}\">",
+                    fetched.capture_id,
+                    escape_attribute(&a)
+                ),
+                None => fetched.embed_hint.clone(),
+            };
+            return Ok(ToolResult {
+                summary: format!(
+                    "Fetched image ({} x {}, {})",
+                    fetched.width, fetched.height, fetched.mime_type
+                ),
+                output: json!({"ok": true, "capture_id": fetched.capture_id, "mime_type": fetched.mime_type, "width": fetched.width, "height": fetched.height, "byte_len": fetched.byte_len, "source_url": fetched.source_url, "embed_hint": embed_hint}),
+            });
         }
         "fs_list" | "fs_read" | "fs_write" | "fs_edit_patch" | "fs_move" | "fs_delete" => {
             return execute_fs_tool(db, conversation_id, name, &args);
         }
         "execute_code" => return execute_code_tool(db, conversation_id, &args).await,
-        "update_doc" => return studio_tools::update_doc_tool(db, conversation_id, &args, app, emit),
-        "update_slides" => return studio_tools::update_slides_tool(db, conversation_id, &args, app, emit),
-        "update_sheet" => return studio_tools::update_sheet_tool(db, conversation_id, &args, app, emit),
-        "update_design" => return studio_tools::update_design_tool(db, conversation_id, &args, app, emit),
+        "update_doc" => {
+            return studio_tools::update_doc_tool(db, conversation_id, &args, app, emit)
+        }
+        "update_slides" => {
+            return studio_tools::update_slides_tool(db, conversation_id, &args, app, emit)
+        }
+        "update_sheet" => {
+            return studio_tools::update_sheet_tool(db, conversation_id, &args, app, emit)
+        }
+        "update_design" => {
+            return studio_tools::update_design_tool(db, conversation_id, &args, app, emit)
+        }
         "export_artifact" => {
             let id = required("artifact_id")?;
             let format = required("format")?
@@ -832,7 +989,8 @@ async fn execute(
             let _reason = required("reason")?;
             return Err("browser_request_human_help is a placeholder outside the interactive live-browser loop; it cannot pause for human input here. Open the page in the watchable live browser and ask the user to complete the CAPTCHA, sign-in, 2FA prompt, or interactive gate directly.".into());
         }
-        "create_doc" | "create_slides" | "create_design" | "create_sheet" | "create_whiteboard" => {}
+        "create_doc" | "create_slides" | "create_design" | "create_sheet" | "create_whiteboard" => {
+        }
         _ => return Err(format!("Unknown tool: {name}")),
     }
 
@@ -1008,7 +1166,10 @@ async fn execute(
     if let Some(words) = doc_word_count {
         output["word_count"] = json!(words);
     }
-    Ok(ToolResult { summary: format!("Created {detail}"), output })
+    Ok(ToolResult {
+        summary: format!("Created {detail}"),
+        output,
+    })
 }
 
 fn parse_field<T: serde::de::DeserializeOwned>(args: &Value, field: &str) -> Result<T, String> {

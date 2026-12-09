@@ -67,11 +67,28 @@ export const SplitPane: React.FC<SplitPaneProps> = ({
   useEffect(() => {
     const el = containerRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
-    const update = () => setContainerWidth(el.clientWidth);
-    update();
-    const ro = new ResizeObserver(update);
+    // Coalesced to one state update per frame and skipped when the width did
+    // not actually change: a window resize fires the observer many times per
+    // frame, and every update re-rendered both panes. Reading `clientWidth`
+    // inside the rAF callback also keeps the layout read out of the observer
+    // write path (no read/write interleaving with the panes' own resizes).
+    let raf = 0;
+    const commit = () => {
+      raf = 0;
+      const width = el.clientWidth;
+      setContainerWidth((prev) => (prev === width ? prev : width));
+    };
+    const schedule = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(commit);
+    };
+    commit();
+    const ro = new ResizeObserver(schedule);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
   }, []);
 
   const contentW = Math.max(0, containerWidth - SEPARATOR_WIDTH);
@@ -121,8 +138,11 @@ export const SplitPane: React.FC<SplitPaneProps> = ({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragging) return;
-    const rect = containerRef.current?.getBoundingClientRect();
-    if (!rect || rect.width <= SEPARATOR_WIDTH) return;
+    // Record the pointer and let the frame callback do the single layout read
+    // (`getBoundingClientRect`) for the whole frame. Reading it here, per
+    // pointermove, forced a synchronous layout on every mouse event — the
+    // classic drag thrash — while the value was thrown away whenever a frame
+    // was already pending.
     pendingClientXRef.current = e.clientX;
     if (dragRafRef.current !== null) return;
     dragRafRef.current = requestAnimationFrame(() => {

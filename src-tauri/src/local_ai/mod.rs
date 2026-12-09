@@ -63,10 +63,17 @@ const STARTUP_HEALTH_TIMEOUT_SECS: u64 = 90;
 const GENERATION_READY_TIMEOUT_SECS: u64 = 180;
 const DOWNLOAD_BAND_END: f64 = 90.0;
 
-/// Top-level model name registered for the Qwen runtime. It is also the
-/// `model_name` written into the Strata run profile so Control can identify
-/// the build (`qwen4-35b-a3b-compact` -> Compact).
+/// Control-facing `model_name` for the legacy `.strata` build (the CUDA 12
+/// `strata-q4-lite` lane). Control maps `qwen4-35b-a3b-compact` -> the
+/// `Compact` .strata tier and routes it to `strata_engine_args`, which is
+/// correct only for that engine.
 const QWEN_MODEL_NAME: &str = LOCAL_AI_MODEL_ID;
+/// Control-facing `model_name` for the PolyStrata GSQ-RCO-IQ3_XXS GGUF build.
+/// Control maps `qwen4-35b-a3b-gsq-rco-iq3_xxs` -> the `GSQ-RCO-IQ3_XXS` GGUF
+/// build and takes the generic (GGUF) start. Reusing the Compact name here
+/// misroutes Control into the .strata lane, which injects `--vram-reserve`
+/// (a flag `strata-poly.exe` rejects with "unknown option" + usage text).
+const POLYSTRATA_MODEL_NAME: &str = "qwen4-35b-a3b-gsq-rco-iq3_xxs";
 
 /// Env keys that can activate strict air-gap mode without requiring a change
 /// to the Tauri command surface. `defense_airgap` deployment profiles and any
@@ -481,8 +488,18 @@ impl ResolvedLocalPaths {
         }
     }
 
-    /// True when the on-demand picture reader and its projector are both
-    /// installed, so images can be read.
+    /// True when the on-demand picture reader (`strata-vision.exe`) and its
+    /// projector (`mmproj-BF16.gguf`) are both installed, so a chat turn can
+    /// carry screenshots.
+    ///
+    /// The run profile carries a `vision` section holding both paths; Control
+    /// starts the reader on the first picture (elastic, on the CPU: 0 MiB of
+    /// VRAM) and encodes there, so the engine itself needs no picture flag.
+    /// Control does append a bare `--vision` to the engine for such a section,
+    /// which `strata-poly.exe` answers with "unknown option" + exit 2, so
+    /// [`ensure_control_vision_guard`] teaches Control to ask the engine first
+    /// (see [`build_polystrata_plan`]). Both files only ever land beside a
+    /// Qwen4 engine (`resolve_local_paths` clears them for the Inkling lane).
     pub fn vision_ready(&self) -> bool {
         self.vision_exe.is_some() && self.mmproj_file.is_some()
     }
@@ -1410,11 +1427,7 @@ impl LocalAiManager {
         } else {
             None
         };
-        if settings.mtp_enabled
-            && mtp_path.is_none()
-            && !paths.legacy_inkling
-            && !polystrata
-        {
+        if settings.mtp_enabled && mtp_path.is_none() && !paths.legacy_inkling && !polystrata {
             self.set_last_error(Some(
                 "The speed booster (MTP) did not verify, so Local AI started without it. Re-run Set Up Local AI to repair it."
                     .to_string(),
@@ -1422,8 +1435,31 @@ impl LocalAiManager {
         }
 
         let profile = select_tuning_profile(hw.vram_mib);
+        // Control appends a bare `--vision` to the engine arguments for every
+        // run profile with a `vision` section, and `strata-poly.exe` answers
+        // that with "unknown option --vision" + usage text and exit 2. Teach
+        // this Control to ask the engine first (idempotent, once per install);
+        // until that holds, start text-only instead of failing the whole start.
+        let vision_guard = match ensure_control_vision_guard(&control_dir) {
+            Ok(state) => state,
+            Err(e) => {
+                eprintln!("Local AI: pictures stay off for this start: {e}");
+                VisionGuardState::ControlMissing
+            }
+        };
+        let text_only_paths;
+        let plan_paths: &ResolvedLocalPaths = if vision_guard.allows_vision_section() {
+            paths
+        } else {
+            text_only_paths = {
+                let mut without_pictures = paths.clone();
+                without_pictures.vision_exe = None;
+                without_pictures
+            };
+            &text_only_paths
+        };
         let run_profile = build_engine_plan(
-            paths,
+            plan_paths,
             &profile,
             settings,
             api_key,
@@ -1483,10 +1519,7 @@ impl LocalAiManager {
         }
 
         let child = cmd.spawn().map_err(|e| {
-            self.fail_startup(
-                format!("Could not start Local AI engine: {e}"),
-                &on_status,
-            )
+            self.fail_startup(format!("Could not start Local AI engine: {e}"), &on_status)
         })?;
         let pid = child.id();
 
@@ -1515,11 +1548,14 @@ impl LocalAiManager {
                 }
             };
             if exited {
-                let tail = read_log_tail(&log_path, 2_000);
+                let detail = engine_failure_detail(&log_path);
                 self.stop_sync();
                 let err = format!(
-                    "Local AI engine stopped unexpectedly while starting. Make sure no other local AI app is using all of your graphics memory.{}",
-                    tail.map(|t| format!("\n\nEngine log:\n{t}")).unwrap_or_default()
+                    "{}{}",
+                    engine_start_failure_message(detail.as_deref()),
+                    detail
+                        .map(|t| format!("\n\nEngine log:\n{t}"))
+                        .unwrap_or_default()
                 );
                 self.set_last_error(Some(err.clone()));
                 on_status();
@@ -1847,6 +1883,9 @@ impl LocalAiManager {
             Some(
                 reqwest::Client::builder()
                     .timeout(Duration::from_secs(3600))
+                    // A stalled connect must fail into the retry loop quickly
+                    // instead of holding the whole setup for an hour.
+                    .connect_timeout(Duration::from_secs(30))
                     .user_agent("Kotoba-LocalAI/0.2")
                     .build()
                     .map_err(|e| format!("HTTP client error: {e}"))?,
@@ -2072,11 +2111,8 @@ impl LocalAiManager {
         let smoke_paths = smoke_paths_for_pair(root, pair)?;
         let mtp_available = smoke_paths.mtp_available();
         let driver = self.gpu_driver();
-        let conservative = smoke_serve_settings(
-            hw.vram_mib,
-            mtp_available,
-            driver.compute_cap.as_deref(),
-        );
+        let conservative =
+            smoke_serve_settings(hw.vram_mib, mtp_available, driver.compute_cap.as_deref());
         let gpu_key = self.tuning_gpu_key_for_paths(&smoke_paths);
         let model_id = smoke_paths.model_id();
 
@@ -2317,10 +2353,11 @@ fn smoke_serve_settings(
         .clamped(mtp_available)
 }
 
-/// VRAM headroom `--vram-reserve-mib` keeps free for the desktop and the
-/// on-demand picture reader (the measured PolyStrata value).
+/// VRAM headroom `--vram-reserve-mib` keeps free for the desktop (the
+/// measured PolyStrata value).
 pub const POLYSTRATA_VRAM_RESERVE_MIB: u32 = 1024;
-/// `vision.max_tokens` and `vision.threads` in the run profile.
+/// `vision.max_tokens` and `vision.threads` in the run profile: the most one
+/// picture may expand to, and the reader's CPU threads.
 pub const VISION_MAX_TOKENS: u32 = 1024;
 pub const VISION_THREADS: u32 = 4;
 
@@ -2328,8 +2365,10 @@ pub const VISION_THREADS: u32 = 4;
 ///
 /// PolyStrata (the GGUF engine) takes the proven GGUF start: `--serve`,
 /// `--model`, `--max-context`, `--kv nvfp4`, `--vram-pool`, the Dec 7/8
-/// `--draft-head-q4` MTP head and, when the reader ships beside it, a `vision`
-/// section that starts `strata-vision.exe` on demand with 0 MiB of VRAM.
+/// `--draft-head-q4` MTP head and, when the reader ships beside the engine, a
+/// `vision` section that starts `strata-vision.exe` on demand. The `--vision`
+/// switch Control would add for that section is withheld from an engine that
+/// does not take it by [`ensure_control_vision_guard`].
 /// The legacy `strata-q4-lite` engine keeps its upstream Control fields
 /// (`--ple-gguf`, `--max-ctx`, `qwen4_mtp`), clamped to the context and `int8`
 /// KV it actually supports, and Inkling keeps its v0.1.4 `--native` arguments.
@@ -2393,7 +2432,14 @@ pub fn build_engine_plan(
 
     if managed::is_polystrata_engine(engine_exe) {
         return build_polystrata_plan(
-            paths, settings, api_key, control_dir, tokenizer_dir, engine_exe, model_file,
+            settings,
+            api_key,
+            control_dir,
+            tokenizer_dir,
+            engine_exe,
+            model_file,
+            paths.vision_exe.as_deref(),
+            paths.mmproj_file.as_deref(),
         );
     }
 
@@ -2438,13 +2484,14 @@ pub fn build_engine_plan(
 /// The PolyStrata start (`C:\DEV\qwen4-local-coding\launch\Start-Qwen4-GSQ.ps1`,
 /// measured at 133.8-140.7 tok/s on an RTX 4060 Ti 16 GB).
 fn build_polystrata_plan(
-    paths: &ResolvedLocalPaths,
     settings: ServeSettings,
     api_key: &str,
     control_dir: &Path,
     tokenizer_dir: &Path,
     engine_exe: &Path,
     model_file: &Path,
+    vision_exe: Option<&Path>,
+    mmproj_file: Option<&Path>,
 ) -> Result<serde_json::Value, String> {
     let mut args: Vec<String> = vec![
         "--serve".to_string(),
@@ -2483,15 +2530,26 @@ fn build_polystrata_plan(
         "parallel": 1,
         "drafting": if settings.mtp_enabled { "mtp" } else { "off" },
         "tokenizer": tokenizer_dir.to_string_lossy(),
-        "model_name": QWEN_MODEL_NAME,
+        "model_name": POLYSTRATA_MODEL_NAME,
         "arch": "qwen4exp_q4_lite",
         "backend": "cuda",
         "api_key": api_key,
     });
-    // Pictures: `gpu: false` keeps the reader on the CPU (0 MiB of VRAM, so it
-    // never evicts routed experts on an 8-16 GB card) and `elastic: true`
-    // starts it on the first screenshot/image and unloads it after idle.
-    if let (Some(vision_exe), Some(mmproj)) = (&paths.vision_exe, &paths.mmproj_file) {
+    // Pictures: Control starts `strata-vision.exe` from this section (the same
+    // binary whose DLLs sit in `cwd`), encodes a screenshot there and feeds the
+    // engine its image tokens, so `strata-poly.exe` never needs a picture flag
+    // of its own. `gpu: false` keeps the reader on the CPU - 0 MiB of VRAM, so
+    // it cannot evict routed experts on an 8-16 GB card - and `elastic: true`
+    // starts it on the first screenshot and unloads it after idle.
+    //
+    // Control would also append a bare `--vision` to the engine arguments for
+    // a section like this, which `strata-poly.exe` answers with
+    // `strata-poly: unknown option --vision` + usage text and exit 2 (the
+    // whole start dies). [`ensure_control_vision_guard`] patches that append to
+    // ask the engine first, which is why this section can be here at all; the
+    // launch refuses to hand Control a `vision` section when the patch could
+    // not be applied (`start_engine_for_paths`).
+    if let (Some(vision_exe), Some(mmproj)) = (vision_exe, mmproj_file) {
         profile["vision"] = serde_json::json!({
             "exe": vision_exe.to_string_lossy(),
             "mmproj": mmproj.to_string_lossy(),
@@ -2503,6 +2561,137 @@ fn build_polystrata_plan(
         });
     }
     Ok(profile)
+}
+
+// ---------------------------------------------------------------------------
+// Control's `--vision` append (the one thing about the pinned Control that has
+// to be taught before a PolyStrata start may carry a `vision` section)
+// ---------------------------------------------------------------------------
+
+/// The append as Control `0.2.20-poly.12` writes it in `serve/server.py`: a run
+/// profile with a `vision` section gets `--vision`, whether or not the engine
+/// under it takes the flag (`strata-poly.exe` does not, and exits 2).
+const CONTROL_VISION_UNGARDED: &str =
+    r#"if isinstance(cfg.get("vision"), dict) and "--vision" not in args:"#;
+
+/// Written above the guarded line; also the "already patched" check, so a
+/// second call never stacks a second guard.
+const CONTROL_VISION_GUARD_MARKER: &str = "kotoba-vision-guard";
+
+/// Comment lines written above the guarded condition (indented to match it).
+const CONTROL_VISION_GUARD_COMMENT: &[&str] = &[
+    "# kotoba-vision-guard: the engine that will start decides whether it takes `--vision`. Control used to add it for every",
+    "# run profile with a \"vision\" section, and an engine that does not know the option (strata-poly.exe: \"unknown option",
+    "# --vision\", exit 2) never started. The section itself still names the on-demand picture reader (strata-vision.exe), which",
+    "# Control starts and drives on its own, so pictures stay available: only the switch is withheld from a program without it.",
+    "# engine_has_text reads the program and answers None when it cannot be read; an engine that cannot be asked keeps the switch.",
+    "# A profile that names no engine at all gets none (nothing could start it anyway).",
+];
+
+/// What [`ensure_control_vision_guard`] found (and, for `Patched`, did).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionGuardState {
+    /// The unguarded append was found and now asks the engine first.
+    Patched,
+    /// An earlier run (or an upstream Control) already guards it; untouched.
+    AlreadyGuarded,
+    /// This Control has no unconditional append to guard (a newer Control, or
+    /// a restructured one). Nothing to do.
+    NoAppend,
+    /// `serve/server.py` is not in this control folder: an incomplete pair.
+    ControlMissing,
+}
+
+impl VisionGuardState {
+    /// True when Control can be handed a run profile with a `vision` section
+    /// without the engine being told a `--vision` it may not take.
+    pub fn allows_vision_section(self) -> bool {
+        !matches!(self, VisionGuardState::ControlMissing)
+    }
+}
+
+/// Teach the pinned Control to ask the engine before it appends `--vision`.
+///
+/// Idempotent: the marker line short-circuits a second call, and the write is
+/// a temp file renamed over `serve/server.py` so an interrupted call leaves the
+/// original intact. Called after Control is unpacked and before every launch
+/// (an existing install predates this code and is patched on its first start).
+pub fn ensure_control_vision_guard(control_dir: &Path) -> Result<VisionGuardState, String> {
+    let server_py = control_dir.join("serve").join("server.py");
+    let raw = match fs::read(&server_py) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(VisionGuardState::ControlMissing)
+        }
+        Err(e) => {
+            return Err(format!(
+                "LOCAL_AI_IO: could not read {}: {e}",
+                server_py.display()
+            ))
+        }
+    };
+    let source = String::from_utf8(raw)
+        .map_err(|_| format!("LOCAL_AI_IO: {} is not UTF-8 text", server_py.display()))?;
+    let patched = match guard_control_vision_append(&source) {
+        None if source.contains(CONTROL_VISION_GUARD_MARKER) => {
+            return Ok(VisionGuardState::AlreadyGuarded)
+        }
+        None => return Ok(VisionGuardState::NoAppend),
+        Some(patched) => patched,
+    };
+    let tmp = server_py.with_extension("py.kotoba-guard");
+    fs::write(&tmp, patched.as_bytes())
+        .map_err(|e| format!("LOCAL_AI_IO: could not write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, &server_py).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!(
+            "LOCAL_AI_IO: could not replace {}: {e}",
+            server_py.display()
+        )
+    })?;
+    Ok(VisionGuardState::Patched)
+}
+
+/// The pure half of [`ensure_control_vision_guard`]: `Some(patched source)`
+/// when an unguarded append was found, `None` when there is none to guard.
+/// Line endings are preserved (the bundle's file is CRLF); the condition turns
+/// into a two-line parenthesised test so the existing body keeps its
+/// indentation, which is what keeps the patch a three-line, reviewable edit.
+fn guard_control_vision_append(source: &str) -> Option<String> {
+    if source.contains(CONTROL_VISION_GUARD_MARKER) {
+        return None;
+    }
+    let mut out = String::with_capacity(source.len() + 1_024);
+    let mut patched = false;
+    for line in source.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let ending = &line[body.len()..];
+        let code = body.trim_start();
+        if code != CONTROL_VISION_UNGARDED {
+            out.push_str(line);
+            continue;
+        }
+        let indent = &body[..body.len() - code.len()];
+        for comment in CONTROL_VISION_GUARD_COMMENT {
+            out.push_str(indent);
+            out.push_str(comment);
+            out.push_str(ending);
+        }
+        // One condition, continued inside parentheses: the body below keeps
+        // the indentation it has.
+        out.push_str(indent);
+        out.push_str(
+            r#"if isinstance(cfg.get("vision"), dict) and "--vision" not in args and (exe or cfg.get("exe")) and ("#,
+        );
+        out.push_str(ending);
+        out.push_str(indent);
+        out.push_str(
+            "        engine_has_text(exe or cfg.get(\"exe\"), b\"--vision\") is not False):",
+        );
+        out.push_str(ending);
+        patched = true;
+    }
+    patched.then_some(out)
 }
 
 fn inject_profile_paths(mut profile: serde_json::Value, log_path: &Path) -> serde_json::Value {
@@ -2668,6 +2857,73 @@ async fn fetch_artifact(
         fs::create_dir_all(parent)
             .map_err(|e| format!("LOCAL_AI_IO: could not create {}: {e}", parent.display()))?;
     }
+    fetch_with_retries(job, client, artifact, dest).await
+}
+
+/// Download `artifact` into `dest`, riding out a dropped connection.
+///
+/// A multi-gigabyte fetch on a home connection dies now and then. The `.part`
+/// file always made that resumable, but only a whole new setup run ever picked
+/// it up; here the same attempt logic is re-entered a bounded number of times
+/// instead, so one flaky minute does not throw away an hour of downloading.
+async fn fetch_with_retries(
+    job: &mut SetupJob<'_>,
+    client: &reqwest::Client,
+    artifact: &managed::PinnedArtifact,
+    dest: &Path,
+) -> Result<(), String> {
+    // Everything before this file is already counted. Each attempt adds
+    // exactly what its `.part` now holds, so a retry can neither double-count a
+    // re-downloaded chunk nor leave the progress bar ahead of the disk.
+    let counted_before = job.done_bytes;
+    let mut attempt = 1u32;
+    loop {
+        job.done_bytes = counted_before;
+        match download_once(job, client, artifact, dest).await {
+            Ok(()) => return Ok(()),
+            Err(message) => {
+                let transient = managed::classify_download_failure(&message)
+                    == managed::DownloadFailure::Transient;
+                if !transient {
+                    return Err(message);
+                }
+                if attempt >= managed::DOWNLOAD_ATTEMPTS {
+                    return Err(format!(
+                        "{message} (gave up after {attempt} attempts — run Set Up Local AI again to resume where it stopped)"
+                    ));
+                }
+                let wait = managed::download_retry_delay(attempt);
+                job.progress(
+                    "downloading",
+                    &format!(
+                        "Connection lost — resuming {} in {}s (attempt {}/{})…",
+                        artifact.local_name,
+                        wait.as_secs(),
+                        attempt + 1,
+                        managed::DOWNLOAD_ATTEMPTS
+                    ),
+                    true,
+                );
+                let cancel = job.cancel;
+                tokio::select! {
+                    _ = cancel.cancelled() => job.check_cancelled()?,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// One attempt at `artifact`: resume from the bytes `<dest>.part` already
+/// holds when the server allows it, stream the rest, verify the pinned
+/// SHA-256 and rename the file into place.
+async fn download_once(
+    job: &mut SetupJob<'_>,
+    client: &reqwest::Client,
+    artifact: &managed::PinnedArtifact,
+    dest: &Path,
+) -> Result<(), String> {
     let part = managed::part_path(dest);
     let mut part_len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     if part_len > artifact.size {
@@ -2747,6 +3003,16 @@ async fn fetch_artifact(
         .await
         .map_err(|e| format!("LOCAL_AI_HTTP: download failed: {e}"))?;
     let status = resp.status();
+    if status.as_u16() == 416 {
+        // Nothing past what is already on disk: the part belongs to a different
+        // build, or it grew past the pinned size. Drop it and let the retry
+        // start the file over instead of failing the whole setup.
+        let _ = fs::remove_file(&part);
+        return Err(format!(
+            "LOCAL_AI_HTTP: {} no longer matches its pinned size on the server (HTTP 416); restarting the file.",
+            artifact.local_name
+        ));
+    }
     if !status.is_success() {
         return Err(format!(
             "LOCAL_AI_HTTP: download failed for {} (HTTP {}).",
@@ -2905,6 +3171,15 @@ async fn install_runtime_pair_staged(
     {
         return Err("LOCAL_AI_IO: the downloaded AI runtime is incomplete.".to_string());
     }
+    // Control appends a bare `--vision` to the engine arguments whenever the
+    // run profile carries a `vision` section, which `strata-poly.exe` rejects
+    // ("unknown option --vision", exit 2). Patch the pair now, while it is
+    // still staging: the manifest and the atomic rename below then adopt a
+    // runtime whose pictures work. A patch that cannot be applied never fails
+    // the install - the launch patches again and otherwise starts text-only.
+    if let Err(e) = ensure_control_vision_guard(&control_dir) {
+        eprintln!("Local AI setup: Control's --vision guard was not applied: {e}");
+    }
 
     // 2. Engine: the CUDA 13 DLLs / legacy engine first (PolyStrata's release
     //    carries only its two binaries), then the primary engine archive on
@@ -2934,9 +3209,7 @@ async fn install_runtime_pair_staged(
         managed::LEGACY_QWEN4_ENGINE_EXE
     };
     normalize_engine_dir(&engine_dir, primary_exe)?;
-    if variant == CudaVariant::Cuda13
-        && !engine_dir.join(managed::ENGINE_EXE_NAME).is_file()
-    {
+    if variant == CudaVariant::Cuda13 && !engine_dir.join(managed::ENGINE_EXE_NAME).is_file() {
         return Err(format!(
             "LOCAL_AI_IO: the downloaded GPU engine archive did not contain {}.",
             managed::ENGINE_EXE_NAME
@@ -3032,15 +3305,13 @@ fn copy_overwrite(source: &Path, dest: &Path) -> Result<(), String> {
         let from = entry.path();
         let to = dest.join(entry.file_name());
         if from.is_dir() {
-            fs::create_dir_all(&to).map_err(|e| {
-                format!("LOCAL_AI_IO: could not create {}: {e}", to.display())
-            })?;
+            fs::create_dir_all(&to)
+                .map_err(|e| format!("LOCAL_AI_IO: could not create {}: {e}", to.display()))?;
             copy_overwrite(&from, &to)?;
         } else {
             if to.exists() {
-                fs::remove_file(&to).map_err(|e| {
-                    format!("LOCAL_AI_IO: could not replace {}: {e}", to.display())
-                })?;
+                fs::remove_file(&to)
+                    .map_err(|e| format!("LOCAL_AI_IO: could not replace {}: {e}", to.display()))?;
             }
             fs::copy(&from, &to).map_err(|e| {
                 format!(
@@ -3275,6 +3546,43 @@ fn read_log_tail(path: &Path, max_chars: usize) -> Option<String> {
     let chars: Vec<char> = trimmed.chars().collect();
     let start = chars.len().saturating_sub(max_chars);
     Some(chars[start..].iter().collect())
+}
+
+/// First line of `log` naming a rejected engine option (`unknown option
+/// --flag` / `unknown argument: --flag`). Only that line is surfaced: the
+/// usage/help text that follows it is noise, and blaming VRAM for a CLI
+/// mismatch sends the user down the wrong path.
+fn engine_unknown_option(log: &str) -> Option<String> {
+    log.lines().find_map(|line| {
+        let trimmed = line.trim();
+        if trimmed.contains("unknown option") || trimmed.contains("unknown argument") {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// Startup-failure sentence for an engine that exited during start. A
+/// rejected CLI option is named plainly (with the bad flag) and never
+/// blamed on graphics memory; the VRAM hint is kept only for exits with no
+/// clearer cause in the log.
+fn engine_start_failure_message(log: Option<&str>) -> String {
+    if let Some(line) = log.and_then(engine_unknown_option) {
+        return format!(
+            "Local AI engine stopped while starting because it rejected an option ({line}). \
+             This is a Kotoba/runtime mismatch, not a graphics-memory problem — please retry, \
+             and if it repeats, reinstall Local AI."
+        );
+    }
+    "Local AI engine stopped unexpectedly while starting. Make sure no other local AI app is using all of your graphics memory.".to_string()
+}
+
+/// Engine-log excerpt for a startup failure: just the decisive line when the
+/// engine rejected an option, otherwise the usual tail.
+fn engine_failure_detail(log_path: &Path) -> Option<String> {
+    let tail = read_log_tail(log_path, 2_000)?;
+    engine_unknown_option(&tail).or(Some(tail))
 }
 
 // ---------------------------------------------------------------------------
@@ -3796,7 +4104,10 @@ mod tests {
         assert!(args.contains(&"--max-context"));
         assert!(!args.contains(&"--max-ctx"));
         assert!(!args.contains(&"--ple-gguf"));
-        assert_eq!(args[args.iter().position(|a| *a == "--kv").unwrap() + 1], "nvfp4");
+        assert_eq!(
+            args[args.iter().position(|a| *a == "--kv").unwrap() + 1],
+            "nvfp4"
+        );
         assert!(args.contains(&"--vram-pool"));
         assert_eq!(
             args[args
@@ -3828,7 +4139,7 @@ mod tests {
         assert_eq!(run["parallel"], 1);
         assert_eq!(run["arch"], "qwen4exp_q4_lite");
         assert_eq!(run["backend"], "cuda");
-        assert_eq!(run["model_name"], QWEN_MODEL_NAME);
+        assert_eq!(run["model_name"], POLYSTRATA_MODEL_NAME);
         assert_eq!(run["drafting"], "mtp");
         assert_eq!(run["host"], "127.0.0.1");
         assert_eq!(run["port"], LOCAL_AI_PORT);
@@ -3941,10 +4252,7 @@ mod tests {
         assert_eq!(without_vocab["drafting"], "mtp");
 
         // `<control>/data/draft_vocab_en.bin` is passed when Control ships it.
-        let dir = std::env::temp_dir().join(format!(
-            "kotoba-draft-vocab-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("kotoba-draft-vocab-{}", uuid::Uuid::new_v4()));
         let data = dir.join("data");
         std::fs::create_dir_all(&data).unwrap();
         let vocab = data.join(managed::DRAFT_VOCAB_FILE);
@@ -3994,7 +4302,41 @@ mod tests {
     }
 
     #[test]
-    fn polystrata_vision_block_needs_both_the_reader_and_the_projector() {
+    fn engine_startup_failure_names_rejected_options_not_vram() {
+        // The exact failure from the field: the engine exits printing its
+        // usage text. The message must name the bad flag and must not blame
+        // graphics memory; the usage dump must not be echoed back.
+        let log = "strata-poly: unknown option --vram-reserve\nusage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n  --max-context N tokens";
+        assert_eq!(
+            engine_unknown_option(log).as_deref(),
+            Some("strata-poly: unknown option --vram-reserve")
+        );
+        let msg = engine_start_failure_message(Some(log));
+        assert!(
+            msg.contains("--vram-reserve"),
+            "names the rejected flag: {msg}"
+        );
+        assert!(
+            !msg.contains("graphics memory"),
+            "never blames VRAM for a CLI error: {msg}"
+        );
+        assert!(
+            !msg.contains("usage:"),
+            "no usage dump in the headline: {msg}"
+        );
+        // A plain exit with no rejected option keeps the VRAM hint.
+        let plain = engine_start_failure_message(Some("CUDA error: out of memory"));
+        assert!(plain.contains("graphics memory"), "{plain}");
+        assert_eq!(engine_unknown_option("CUDA error: out of memory"), None);
+    }
+
+    #[test]
+    fn polystrata_plan_carries_the_vision_reader_section() {
+        // Pictures: the run profile names `strata-vision.exe` and its projector,
+        // and Control starts that reader on the first screenshot. The bare
+        // `--vision` Control would add for the section is withheld from
+        // `strata-poly.exe` by `ensure_control_vision_guard`, which the launch
+        // applies before Control is started.
         let paths = polystrata_paths_fixture();
         let control = paths.control_dir.clone().unwrap();
         let tokenizer = paths.tokenizer_dir.clone().unwrap();
@@ -4011,26 +4353,47 @@ mod tests {
         let vision = &base["vision"];
         assert_eq!(
             vision["exe"],
-            paths.vision_exe.as_ref().unwrap().to_string_lossy().as_ref()
+            paths
+                .vision_exe
+                .as_ref()
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
         );
         assert_eq!(
             vision["mmproj"],
-            paths.mmproj_file.as_ref().unwrap().to_string_lossy().as_ref()
+            paths
+                .mmproj_file
+                .as_ref()
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
         );
         assert_eq!(
             vision["model"],
-            paths.model_file.as_ref().unwrap().to_string_lossy().as_ref()
+            paths
+                .model_file
+                .as_ref()
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
         );
         // 0 MiB of VRAM until a picture arrives, then unloaded after idle.
         assert_eq!(vision["gpu"], false);
         assert_eq!(vision["elastic"], true);
         assert_eq!(vision["threads"], VISION_THREADS);
         assert_eq!(vision["max_tokens"], VISION_MAX_TOKENS);
+        assert!(
+            paths.vision_ready(),
+            "the reader and its projector are both installed"
+        );
+        assert_eq!(base["model_name"], POLYSTRATA_MODEL_NAME);
 
         // A text-only install (no reader, or no projector) never writes the
         // block, so Control keeps pictures off instead of failing the start.
         let mut no_reader = paths.clone();
         no_reader.vision_exe = None;
+        assert!(!no_reader.vision_ready());
         let plan = build_engine_plan(
             &no_reader,
             &select_tuning_profile(16_380),
@@ -4045,6 +4408,7 @@ mod tests {
 
         let mut no_mmproj = paths.clone();
         no_mmproj.mmproj_file = None;
+        assert!(!no_mmproj.vision_ready());
         let plan = build_engine_plan(
             &no_mmproj,
             &select_tuning_profile(16_380),
@@ -4056,6 +4420,117 @@ mod tests {
         )
         .unwrap();
         assert!(plan.get("vision").is_none());
+    }
+
+    #[test]
+    fn control_vision_guard_patches_the_unguarded_append_once() {
+        // The statement Control `0.2.20-poly.12` ships, verbatim, CRLF and all.
+        let source = concat!(
+            "def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:\r\n",
+            "    args = list(cfg[\"args\"])\r\n",
+            "    if isinstance(cfg.get(\"vision\"), dict) and \"--vision\" not in args:\r\n",
+            "        args.append(\"--vision\")\r\n",
+            "    return args\r\n",
+        );
+        let patched = guard_control_vision_append(source).expect("the append is guarded now");
+        assert!(patched.contains(CONTROL_VISION_GUARD_MARKER));
+        // The engine is asked before the switch is added, and the body (its
+        // indentation included) is untouched.
+        assert!(patched.contains(
+            "    if isinstance(cfg.get(\"vision\"), dict) and \"--vision\" not in args and (exe or cfg.get(\"exe\")) and (\r\n"
+        ));
+        assert!(patched.contains(
+            "        engine_has_text(exe or cfg.get(\"exe\"), b\"--vision\") is not False):\r\n"
+        ));
+        assert!(patched.contains("        args.append(\"--vision\")\r\n"));
+        // Line endings and every untouched line survive byte for byte.
+        let before: Vec<&str> = source.split("\r\n").collect();
+        let after: Vec<&str> = patched.split("\r\n").collect();
+        assert_eq!(after.len(), before.len() + 7, "6 comments + 1 wrapped line");
+        assert_eq!(after.last(), before.last());
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[1], before[1]);
+
+        // Idempotent: a second pass does nothing at all.
+        assert_eq!(guard_control_vision_append(&patched), None);
+
+        // An unguarded append at another indentation is guarded the same way.
+        let nested = "class A:\n    def go(self):\n        if isinstance(cfg.get(\"vision\"), dict) and \"--vision\" not in args:\n            args.append(\"--vision\")\n";
+        let nested_patched = guard_control_vision_append(nested).expect("nested append");
+        assert!(nested_patched.contains(
+            "            engine_has_text(exe or cfg.get(\"exe\"), b\"--vision\") is not False):\n"
+        ));
+        assert!(nested_patched.contains("            args.append(\"--vision\")\n"));
+        assert!(nested_patched.ends_with("            args.append(\"--vision\")\n"));
+
+        // Nothing to guard: an upstream Control that already asks the engine.
+        let already = concat!(
+            "    if isinstance(cfg.get(\"vision\"), dict) and \"--vision\" not in args and engine_has_text(exe, b\"--vision\") is not False:\n",
+            "        args.append(\"--vision\")\n",
+        );
+        assert_eq!(guard_control_vision_append(already), None);
+    }
+
+    #[test]
+    fn control_vision_guard_reports_what_it_found_on_disk() {
+        let root =
+            std::env::temp_dir().join(format!("kotoba-vision-guard-{}", uuid::Uuid::new_v4()));
+        let serve = root.join(managed::CONTROL_SUBDIR).join("serve");
+        std::fs::create_dir_all(&serve).unwrap();
+
+        // An incomplete pair is reported, never an error: the launch then
+        // starts text-only and the engine error says what is missing.
+        assert_eq!(
+            ensure_control_vision_guard(&root.join(managed::CONTROL_SUBDIR)),
+            Ok(VisionGuardState::ControlMissing)
+        );
+        assert!(!VisionGuardState::ControlMissing.allows_vision_section());
+
+        let server_py = serve.join("server.py");
+        std::fs::write(
+            &server_py,
+            concat!(
+                "def engine_args(cfg: dict, exe: str | None = None) -> list[str]:\n",
+                "    if isinstance(cfg.get(\"vision\"), dict) and \"--vision\" not in args:\n",
+                "        args.append(\"--vision\")\n",
+                "    return args\n",
+            ),
+        )
+        .unwrap();
+        let state = ensure_control_vision_guard(&root.join(managed::CONTROL_SUBDIR)).unwrap();
+        assert_eq!(state, VisionGuardState::Patched);
+        assert!(state.allows_vision_section());
+        let written = std::fs::read_to_string(&server_py).unwrap();
+        assert!(written.contains(CONTROL_VISION_GUARD_MARKER));
+        assert!(written
+            .contains("engine_has_text(exe or cfg.get(\"exe\"), b\"--vision\") is not False"));
+        // The temp file never survives the rename.
+        assert!(!server_py.with_extension("py.kotoba-guard").exists());
+
+        // Second start of the same install: recognized, file untouched.
+        let state = ensure_control_vision_guard(&root.join(managed::CONTROL_SUBDIR)).unwrap();
+        assert_eq!(state, VisionGuardState::AlreadyGuarded);
+        assert_eq!(
+            std::fs::read_to_string(&server_py).unwrap(),
+            written,
+            "an already-guarded Control is never rewritten"
+        );
+
+        // A Control with nothing to guard leaves no marker and still allows
+        // the section (there is no append to trigger).
+        std::fs::write(
+            &server_py,
+            "def engine_args(cfg, exe=None):\n    return list(cfg[\"args\"])\n",
+        )
+        .unwrap();
+        let state = ensure_control_vision_guard(&root.join(managed::CONTROL_SUBDIR)).unwrap();
+        assert_eq!(state, VisionGuardState::NoAppend);
+        assert!(state.allows_vision_section());
+        assert!(!std::fs::read_to_string(&server_py)
+            .unwrap()
+            .contains(CONTROL_VISION_GUARD_MARKER));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -4075,7 +4550,10 @@ mod tests {
         let poly = polystrata_paths_fixture();
         assert!(poly.mtp_available(), "the GGUF build bakes the MTP head in");
         assert!(poly.polystrata());
-        assert!(poly.vision_ready());
+        assert!(
+            poly.vision_ready(),
+            "strata-vision.exe + mmproj-BF16.gguf make pictures readable on PolyStrata"
+        );
 
         let legacy = qwen_paths_fixture();
         assert!(!legacy.polystrata());
@@ -4287,10 +4765,7 @@ mod tests {
             smoke_serve_settings(16_380, true, Some("8.6")).kv_format,
             "nvfp4"
         );
-        assert_eq!(
-            smoke_serve_settings(16_380, true, None).kv_format,
-            "q8_0"
-        );
+        assert_eq!(smoke_serve_settings(16_380, true, None).kv_format, "q8_0");
         // PolyStrata: no sidecar file, but the baked-in head means MTP is
         // available and the smoke runs with its real serving MTP setting.
         let poly = polystrata_paths_fixture();
@@ -4327,22 +4802,21 @@ mod tests {
 
     #[test]
     fn dead_q4_lite_engine_removed_only_when_polystrata_present() {
-        let dir = std::env::temp_dir().join(format!(
-            "kotoba-dead-q4lite-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("kotoba-dead-q4lite-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(managed::ENGINE_EXE_NAME), b"poly").unwrap();
-        std::fs::write(dir.join(managed::LEGACY_QWEN4_ENGINE_EXE), b"legacy")
-            .unwrap();
+        std::fs::write(dir.join(managed::LEGACY_QWEN4_ENGINE_EXE), b"legacy").unwrap();
         remove_dead_q4_lite_engine(&dir);
         assert!(dir.join(managed::ENGINE_EXE_NAME).is_file());
         assert!(!dir.join(managed::LEGACY_QWEN4_ENGINE_EXE).exists());
         // Guard: without a verified PolyStrata binary the legacy engine stays.
         let legacy_only = dir.join("legacy-only");
         std::fs::create_dir_all(&legacy_only).unwrap();
-        std::fs::write(legacy_only.join(managed::LEGACY_QWEN4_ENGINE_EXE), b"legacy")
-            .unwrap();
+        std::fs::write(
+            legacy_only.join(managed::LEGACY_QWEN4_ENGINE_EXE),
+            b"legacy",
+        )
+        .unwrap();
         remove_dead_q4_lite_engine(&legacy_only);
         assert!(legacy_only.join(managed::LEGACY_QWEN4_ENGINE_EXE).is_file());
         let _ = std::fs::remove_dir_all(&dir);
@@ -4413,10 +4887,8 @@ mod tests {
 
     #[test]
     fn normalize_engine_dir_flattens_a_wrapped_polystrata_zip_over_the_support_package() {
-        let dir = std::env::temp_dir().join(format!(
-            "kotoba-normalize-engine-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("kotoba-normalize-engine-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
         // The CUDA 13 support package already left `strata-q4-lite.exe` at the
@@ -4452,10 +4924,8 @@ mod tests {
 
     #[test]
     fn a_legacy_custom_folder_resolves_the_strata_weight_family() {
-        let root = std::env::temp_dir().join(format!(
-            "kotoba-resolve-legacy-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("kotoba-resolve-legacy-{}", uuid::Uuid::new_v4()));
         let control = root.join("control");
         std::fs::create_dir_all(control.join("python")).unwrap();
         std::fs::write(control.join("strata.py"), b"# control").unwrap();
@@ -4598,6 +5068,144 @@ mod tests {
             legacy_inkling: false,
             qwen_weights_present: true,
         }
+    }
+
+    /// Live: patch the installed Control and write the exact run profile the
+    /// boot test starts (PolyStrata + the `vision` section, port 18184):
+    ///   cargo test --manifest-path src-tauri/Cargo.toml --lib \
+    ///     local_ai::tests::live_vision_profile_for_the_installed_polystrata_runtime -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_vision_profile_for_the_installed_polystrata_runtime() {
+        let root = managed_local_ai_root();
+        let mut paths = resolve_local_paths();
+        if paths.control_dir.is_none() || paths.engine_exe.is_none() {
+            // A pair on disk whose adoption was never committed in state.json
+            // (hand-installed, or an interrupted setup): resolve the versioned
+            // folder the installer's own helpers name and use it directly.
+            let pair =
+                managed::versioned_pair_dir(&root, MANAGED_RUNTIME_VERSION, CudaVariant::Cuda13);
+            let engine_dir = pair.join(managed::ENGINE_SUBDIR);
+            let control_dir = pair.join(managed::CONTROL_SUBDIR);
+            let model_dir = managed::model_dir(&root);
+            let tokenizer = root.join("qwen4-serving-tokenizer-v1");
+            let (engine_exe, vision_exe) = (
+                managed::engine_exe_in(&engine_dir).expect("installed engine"),
+                managed::vision_exe_in(&engine_dir).expect("installed picture reader"),
+            );
+            let weights = model_dir.join(managed::WEIGHTS_FILE_NAME);
+            let ple = model_dir.join(managed::PLE_SHARD_FILE_NAME);
+            let mmproj = model_dir.join(managed::MMPROJ_FILE_NAME);
+            assert!(
+                control_dir.join("strata.py").is_file(),
+                "{} missing",
+                control_dir.display()
+            );
+            assert!(
+                weights.is_file() && ple.is_file() && mmproj.is_file(),
+                "weights"
+            );
+            assert!(tokenizer.join("tokenizer.json").is_file(), "tokenizer");
+            paths = ResolvedLocalPaths {
+                managed_root: root.clone(),
+                engine_exe: Some(engine_exe),
+                vision_exe: Some(vision_exe),
+                control_dir: Some(control_dir.clone()),
+                python_exe: Some(control_dir.join("python").join("python.exe")),
+                model_file: Some(weights),
+                drafter_file: None,
+                ple_file: Some(ple),
+                mmproj_file: Some(mmproj),
+                tokenizer_dir: Some(tokenizer),
+                reused_existing: true,
+                install_layout: InstallLayout::Versioned {
+                    version: MANAGED_RUNTIME_VERSION.to_string(),
+                    variant: CudaVariant::Cuda13,
+                    dir: pair,
+                },
+                runtime_version: None,
+                managed_revision: Some(MANAGED_RUNTIME_VERSION.to_string()),
+                cuda_variant: Some(CudaVariant::Cuda13),
+                legacy_inkling: false,
+                qwen_weights_present: true,
+            };
+        }
+        assert!(
+            paths.polystrata(),
+            "the live install must be PolyStrata: {paths:?}"
+        );
+        assert!(paths.runtime_pair_complete(), "installed runtime pair");
+        assert!(
+            paths.vision_ready(),
+            "strata-vision.exe + mmproj-BF16.gguf are installed"
+        );
+        let control = paths.control_dir.clone().expect("control dir");
+        let tokenizer = paths.tokenizer_dir.clone().expect("tokenizer dir");
+
+        // 1. Control asks the engine before it appends `--vision` (idempotent).
+        let state = ensure_control_vision_guard(&control).expect("patch Control");
+        println!("vision guard: {state:?} ({})", control.display());
+        assert!(
+            state.allows_vision_section(),
+            "Control may take a vision section"
+        );
+        let server_py = fs::read_to_string(control.join("serve").join("server.py"))
+            .expect("read serve/server.py");
+        if state != VisionGuardState::NoAppend {
+            assert!(server_py.contains(CONTROL_VISION_GUARD_MARKER));
+        }
+
+        // 2. The run profile the app writes: the known-good PolyStrata start
+        //    (32K context, nvfp4 KV, no MTP draft) plus the reader section.
+        let settings = ServeSettings {
+            max_context: 32_768,
+            kv_format: "nvfp4",
+            parallel: 1,
+            mtp_enabled: false,
+        };
+        let mut profile = build_engine_plan(
+            &paths,
+            &select_tuning_profile(16_380),
+            settings,
+            "",
+            None,
+            &control,
+            &tokenizer,
+        )
+        .expect("polystrata profile");
+        let args: Vec<&str> = profile["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            !args.contains(&"--vision"),
+            "the app never puts --vision in the arguments itself"
+        );
+        assert_eq!(
+            profile["vision"]["exe"],
+            paths
+                .vision_exe
+                .as_ref()
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        );
+        println!("args: {}", profile["args"]);
+        println!("vision: {}", profile["vision"]);
+
+        let out = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.herdr-evidence/tmp/vision-e2e/profile-18184.json");
+        fs::create_dir_all(out.parent().expect("scratch folder")).expect("scratch folder");
+        profile["port"] = serde_json::json!(18_184);
+        let profile = inject_profile_paths(profile, &out.with_file_name("engine-18184.log"));
+        fs::write(
+            &out,
+            serde_json::to_string_pretty(&profile).expect("profile json"),
+        )
+        .expect("write profile");
+        println!("profile: {}", out.display());
     }
 
     /// Live 5-case multi-tool hillclimb against the local Inkling-2-Mini SQ-10

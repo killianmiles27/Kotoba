@@ -1,9 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect x="14" y="14" width="484" height="484" rx="108" fill="#222e43"/>
-  <rect x="25" y="25" width="462" height="462" rx="97" fill="none" stroke="#60728c" stroke-width="6"/>
-  <g transform="translate(45 68) scale(8.8)">
-    <path d="M2 23l8-5c1-5 5-9 10-9 6-1 10 3 12 8l11-12c2-2 4-1 3 2l-4 17c0 9-7 15-17 15-8 0-15-4-16-13z" fill="#f3e4c9"/>
-    <path d="M21 25c4-5 11-6 17-5-2 8-7 12-13 12-3-1-6-4-4-7Z" fill="#ba804d"/>
-    <circle cx="17" cy="18" r="2.8" fill="#222e43"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="kb-bg" x1="36" y1="28" x2="476" y2="484" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2D62D4"/>
+      <stop offset="100%" stop-color="#1B4394"/>
+    </linearGradient>
+    <linearGradient id="kb-tab-teal" x1="384" y1="88" x2="464" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14B8A6"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <linearGradient id="kb-tab-amber" x1="384" y1="224" x2="464" y2="336" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5C443"/>
+      <stop offset="100%" stop-color="#D99B06"/>
+    </linearGradient>
+    <linearGradient id="kb-tab-coral" x1="384" y1="340" x2="464" y2="432" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB7128"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+  </defs>
+  <!-- Main Ultramarine Binder Board -->
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#kb-bg)"/>
+  <rect x="28" y="28" width="456" height="456" rx="108" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="8"/>
+  <!-- Frosted Milk-Acetate Sheet -->
+  <rect x="76" y="76" width="308" height="360" rx="52" fill="#F6F8FC"/>
+  <!-- Binder Ring Punches -->
+  <circle cx="144" cy="176" r="34" fill="#1E4AA8"/>
+  <circle cx="144" cy="176" r="24" fill="#2456B8"/>
+  <circle cx="144" cy="336" r="34" fill="#1E4AA8"/>
+  <circle cx="144" cy="336" r="24" fill="#2456B8"/>
+  <!-- Crisp Geometric K Lines on Sheet -->
+  <rect x="218" y="138" width="114" height="28" rx="14" fill="#111827"/>
+  <rect x="218" y="190" width="84" height="22" rx="11" fill="#3F4B61" fill-opacity="0.45"/>
+  <rect x="218" y="294" width="114" height="28" rx="14" fill="#2456B8"/>
+  <rect x="218" y="346" width="76" height="22" rx="11" fill="#3F4B61" fill-opacity="0.35"/>
+  <!-- Stepped Fore-Edge Studio Tabs -->
+  <path d="M384 104h42c16 0 28 12 28 28v56c0 16-12 28-28 28h-42V104z" fill="url(#kb-tab-teal)"/>
+  <path d="M384 226h36c16 0 28 12 28 28v48c0 16-12 28-28 28h-36V226z" fill="url(#kb-tab-amber)"/>
+  <path d="M384 340h30c16 0 28 12 28 28v30c0 16-12 28-28 28h-30V340z" fill="url(#kb-tab-coral)"/>
 </svg>

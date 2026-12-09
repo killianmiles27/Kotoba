@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import {
   X,
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -225,7 +226,7 @@ type ConnectView = "pick" | "configure" | "local";
 const STEP_INDEX: Record<Step, number> = { connect: 0, done: 1 };
 
 /** Hairline progress rail: two nodes, one rule, zero decoration. */
-const StepOrbit: React.FC<{ step: Step; labels: readonly string[] }> = ({ step, labels }) => {
+const StepRail: React.FC<{ step: Step; labels: readonly string[] }> = ({ step, labels }) => {
   const current = STEP_INDEX[step];
   return (
     <div className="flex items-center gap-[8px]" aria-label={`Step ${current + 1} of ${labels.length}`}>
@@ -238,7 +239,7 @@ const StepOrbit: React.FC<{ step: Step; labels: readonly string[] }> = ({ step, 
               <span
                 aria-hidden="true"
                 className="h-px w-[14px] shrink-0"
-                style={{ backgroundColor: i <= current ? "var(--presence-cyan)" : "var(--border)" }}
+                style={{ backgroundColor: i <= current ? "var(--accent)" : "var(--border)" }}
               />
             )}
             <span className="flex shrink-0 items-center gap-[5px]">
@@ -248,7 +249,7 @@ const StepOrbit: React.FC<{ step: Step; labels: readonly string[] }> = ({ step, 
                   backgroundColor: done
                     ? "var(--presence-mint)"
                     : active
-                      ? "var(--presence-cyan)"
+                      ? "var(--accent)"
                       : "transparent",
                   border: done || active ? "none" : "1px solid var(--border-strong)",
                 }}
@@ -734,7 +735,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
           onClick={() => chooseTemplate(tpl)}
           data-testid={`provider-card-${templateId(tpl)}`}
           data-recommended={recommended ? "true" : undefined}
-          className="group flex min-h-[104px] flex-col justify-between gap-[10px] rounded-[10px] p-[13px] text-left transition-colors hover:border-[var(--presence-cyan)] active:scale-[0.99]"
+          className="group flex min-h-[104px] flex-col justify-between gap-[10px] rounded-[var(--radius-card)] p-[13px] text-left transition-colors hover:border-[var(--accent)] active:scale-[0.99]"
           style={{
             backgroundColor: "var(--bg-elevated)",
             border: recommended ? "1.5px solid var(--accent)" : "1px solid var(--border)",
@@ -775,7 +776,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                 found
               </span>
             ) : (
-              <ArrowRight className="h-[13px] w-[13px] shrink-0 opacity-0 transition-opacity group-hover:opacity-100" strokeWidth={1.75} style={{ color: "var(--presence-cyan)" }} aria-hidden="true" />
+              <ArrowRight className="h-[13px] w-[13px] shrink-0 opacity-0 transition-opacity group-hover:opacity-100" strokeWidth={1.75} style={{ color: "var(--accent)" }} aria-hidden="true" />
             )}
           </div>
           <div>
@@ -804,7 +805,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
         onClick={() => chooseTemplate(tpl)}
         data-testid={`provider-card-${templateId(tpl)}`}
         title={tpl.tagline}
-        className="kt-transition flex min-h-[46px] w-full items-center justify-between gap-[8px] rounded-[6px] px-[8px] py-[5px] text-left hover:bg-[var(--surface-hover)] active:bg-[var(--surface-2)]"
+        className="kt-transition flex min-h-[46px] w-full items-center justify-between gap-[8px] rounded-[var(--radius-control)] px-[8px] py-[5px] text-left hover:bg-[var(--surface-hover)] active:bg-[var(--surface-2)]"
       >
         <div className="flex min-w-0 items-center gap-[9px]">
           <span
@@ -874,7 +875,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
       <div
         ref={panelRef}
         tabIndex={-1}
-        className="relative z-[61] flex max-h-[min(680px,calc(100vh-48px))] w-full max-w-[680px] flex-col overflow-hidden rounded-[14px]"
+        className="relative z-[61] flex max-h-[min(680px,calc(100vh-48px))] w-full max-w-[680px] flex-col overflow-hidden rounded-[var(--radius-modal)]"
         style={{
           backgroundColor: "var(--surface-solid)",
           border: "1px solid var(--border-strong)",
@@ -886,7 +887,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
         <span
           aria-hidden="true"
           className="pointer-events-none absolute top-0 left-[22px] h-[2px] w-[30px]"
-          style={{ backgroundColor: "var(--presence-cyan)" }}
+          style={{ backgroundColor: "var(--accent)" }}
         />
 
         {/* Header */}
@@ -950,7 +951,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
           </div>
 
           <div className="mt-[12px]">
-            <StepOrbit step={step} labels={["Connect", "Ready"]} />
+            <StepRail step={step} labels={["Connect", "Ready"]} />
           </div>
         </div>
 
@@ -969,7 +970,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                     onClick={() => setMoreOpen((v) => !v)}
                     aria-expanded={moreOpen}
                     data-testid="more-providers-toggle"
-                    className="kt-transition flex h-[36px] w-full items-center justify-center gap-[6px] rounded-[8px] text-[12.5px] leading-[18px] font-medium hover:bg-[var(--surface-hover)]"
+                    className="kt-transition flex h-[36px] w-full items-center justify-center gap-[6px] rounded-[var(--radius-control)] text-[12.5px] leading-[18px] font-medium hover:bg-[var(--surface-hover)]"
                     style={{ color: "var(--ink-secondary)", border: "1px solid var(--border)" }}
                   >
                     <span>More options</span>
@@ -1002,7 +1003,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                 data-testid="local-ai-panel"
               >
                 <div
-                  className="flex items-center gap-[9px] rounded-[8px] p-[10px]"
+                  className="flex items-center gap-[9px] rounded-[var(--radius-control)] p-[10px]"
                   style={{ backgroundColor: "var(--bg-elevated)", border: "1px solid var(--border)" }}
                 >
                   <span
@@ -1047,7 +1048,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                     <span
                       aria-hidden="true"
                       className="h-[12px] w-[12px] animate-spin rounded-full"
-                      style={{ border: "1.5px solid var(--border-strong)", borderTopColor: "var(--presence-cyan)" }}
+                      style={{ border: "1.5px solid var(--border-strong)", borderTopColor: "var(--accent)" }}
                     />
                     <span className="text-[12px] leading-[17px]" style={{ color: "var(--muted)" }}>
                       Checking this PC…
@@ -1058,10 +1059,10 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                     <div
                       role="status"
                       data-testid="local-ai-not-eligible"
-                      className="rounded-[8px] px-[12px] py-[11px]"
+                      className="rounded-[var(--radius-control)] px-[12px] py-[11px]"
                       style={{
-                        backgroundColor: "var(--surface-2)",
-                        borderLeft: "2px solid var(--warning)",
+                        backgroundColor: "color-mix(in srgb, var(--warning) 12%, var(--surface-2))",
+                        border: "1px solid color-mix(in srgb, var(--warning) 42%, transparent)",
                       }}
                     >
                       <p className="text-[12.5px] leading-[18px]" style={{ color: "var(--ink-secondary)" }}>
@@ -1127,7 +1128,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                         className="h-full rounded-full"
                         style={{
                           width: `${localAiPercent}%`,
-                          backgroundColor: "var(--presence-cyan)",
+                          backgroundColor: "var(--accent)",
                           transition: "width 180ms ease",
                         }}
                       />
@@ -1212,14 +1213,15 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                   <p
                     role="alert"
                     data-testid="local-ai-error"
-                    className="overflow-hidden rounded-[6px] px-[11px] py-[8px] text-[11.5px] leading-[17px]"
+                    className="flex items-start gap-[7px] overflow-hidden rounded-[var(--radius-control)] px-[11px] py-[8px] text-[11.5px] leading-[17px]"
                     style={{
                       backgroundColor: "var(--danger-bg)",
+                      border: "1px solid color-mix(in srgb, var(--danger) 42%, transparent)",
                       color: "var(--danger)",
-                      borderLeft: "2px solid var(--danger)",
                     }}
                   >
-                    {localAiError}
+                    <AlertTriangle className="mt-[2px] h-[12px] w-[12px] shrink-0" strokeWidth={2} aria-hidden="true" />
+                    <span className="min-w-0 flex-1">{localAiError}</span>
                   </p>
                 )}
               </div>
@@ -1227,7 +1229,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
 
             {step === "connect" && connectView === "configure" && selected && (
               <div className="mx-auto flex max-w-[440px] flex-col gap-[14px]">
-                <div className="flex items-center gap-[9px] rounded-[8px] p-[10px]" style={{ backgroundColor: "var(--bg-elevated)", border: "1px solid var(--border)" }}>
+                <div className="flex items-center gap-[9px] rounded-[var(--radius-control)] p-[10px]" style={{ backgroundColor: "var(--bg-elevated)", border: "1px solid var(--border)" }}>
                   <span
                     className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[5px]"
                     style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
@@ -1249,7 +1251,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                   <div
                     role="status"
                     data-testid="muse-auth-status"
-                    className="flex items-center gap-[8px] rounded-[8px] p-[10px]"
+                    className="flex items-center gap-[8px] rounded-[var(--radius-control)] p-[10px]"
                     style={{
                       backgroundColor: museStatus?.available ? "var(--preview-sheet)" : "var(--surface-2)",
                       border: `1px solid ${museStatus?.available ? "var(--presence-mint)" : "var(--border)"}`,
@@ -1271,7 +1273,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                 {selected.kind === "ollama" && localProbe?.ollama_detected && (
                   <div
                     role="status"
-                    className="flex items-center gap-[8px] rounded-[8px] p-[10px]"
+                    className="flex items-center gap-[8px] rounded-[var(--radius-control)] p-[10px]"
                     style={{ backgroundColor: "var(--preview-sheet)", border: "1px solid var(--presence-mint)" }}
                   >
                     <Check className="h-[14px] w-[14px] shrink-0" strokeWidth={2.2} style={{ color: "var(--presence-mint)" }} aria-hidden="true" />
@@ -1327,11 +1329,11 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                       )}
                     </button>
                     <p
-                      className="rounded-[6px] px-[12px] py-[10px] text-[11.5px] leading-[17px]"
+                      className="rounded-[var(--radius-control)] px-[12px] py-[10px] text-[11.5px] leading-[17px]"
                       style={{
                         backgroundColor: "var(--surface-2)",
                         color: "var(--ink-secondary)",
-                        borderLeft: "2px solid var(--presence-cyan)",
+                        border: "1px solid var(--border)",
                       }}
                     >
                       This opens your browser for a quick Mistral sign-in. Kotoba keeps your login on this computer.
@@ -1356,7 +1358,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                       Your key {selected.needsKey ? "" : "· optional"}
                     </label>
                     <div
-                      className="flex h-[36px] items-center rounded-[6px] pr-[4px] pl-[10px] focus-within:outline focus-within:outline-2 focus-within:outline-[var(--focus-ring)] focus-within:outline-offset-2"
+                      className="flex h-[36px] items-center rounded-[var(--radius-control)] pr-[4px] pl-[10px] focus-within:outline focus-within:outline-2 focus-within:outline-[var(--focus-ring)] focus-within:outline-offset-2"
                       style={{
                         backgroundColor: "var(--surface-solid)",
                         border: `1px solid ${err && selected.needsKey && !apiKey.trim() ? "var(--danger)" : "var(--border-strong)"}`,
@@ -1393,11 +1395,11 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
 
                 {selected.isOAuth && (
                   <p
-                    className="rounded-[6px] px-[12px] py-[10px] text-[11.5px] leading-[17px]"
+                    className="rounded-[var(--radius-control)] px-[12px] py-[10px] text-[11.5px] leading-[17px]"
                     style={{
                       backgroundColor: "var(--surface-2)",
                       color: "var(--ink-secondary)",
-                      borderLeft: "2px solid var(--presence-cyan)",
+                      border: "1px solid var(--border)",
                     }}
                   >
                     Tapping Sign in opens your browser for a ChatGPT sign-in. No key needed — Kotoba keeps your login on this computer.
@@ -1407,14 +1409,15 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                 {err && (
                   <p
                     role="alert"
-                    className="overflow-hidden rounded-[6px] px-[11px] py-[8px] text-[11.5px] leading-[17px]"
+                    className="flex items-start gap-[7px] overflow-hidden rounded-[var(--radius-control)] px-[11px] py-[8px] text-[11.5px] leading-[17px]"
                     style={{
                       backgroundColor: "var(--danger-bg)",
+                      border: "1px solid color-mix(in srgb, var(--danger) 42%, transparent)",
                       color: "var(--danger)",
-                      borderLeft: "2px solid var(--danger)",
                     }}
                   >
-                    {err}
+                    <AlertTriangle className="mt-[2px] h-[12px] w-[12px] shrink-0" strokeWidth={2} aria-hidden="true" />
+                    <span className="min-w-0 flex-1">{err}</span>
                   </p>
                 )}
 
@@ -1422,14 +1425,15 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                   <p
                     role="alert"
                     data-testid="connect-model-warning"
-                    className="overflow-hidden rounded-[6px] px-[11px] py-[8px] text-[11.5px] leading-[17px]"
+                    className="flex items-start gap-[7px] overflow-hidden rounded-[var(--radius-control)] px-[11px] py-[8px] text-[11.5px] leading-[17px]"
                     style={{
-                      backgroundColor: "var(--surface-2)",
+                      backgroundColor: "color-mix(in srgb, var(--warning) 10%, var(--surface-2))",
+                      border: "1px solid color-mix(in srgb, var(--warning) 40%, transparent)",
                       color: "var(--warning)",
-                      borderLeft: "2px solid var(--warning)",
                     }}
                   >
-                    {warn}
+                    <AlertTriangle className="mt-[2px] h-[12px] w-[12px] shrink-0" strokeWidth={2} aria-hidden="true" />
+                    <span className="min-w-0 flex-1">{warn}</span>
                   </p>
                 )}
 
@@ -1464,7 +1468,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
             {step === "done" && (
               <div className="flex flex-col gap-[12px]">
                 <div
-                  className="flex flex-wrap items-center justify-between gap-[10px] rounded-[10px] px-[12px] py-[10px]"
+                  className="flex flex-wrap items-center justify-between gap-[10px] rounded-[var(--radius-card)] px-[12px] py-[10px]"
                   style={{ backgroundColor: "var(--bg-elevated)", border: "1px solid var(--border)" }}
                 >
                   <div className="min-w-0">
@@ -1472,7 +1476,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                       Appearance
                     </div>
                     <div className="text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
-                      Warm ivory paper by day, nocturnal indigo at night. Change it any time in Settings.
+                      Daylight Milk-Acetate by day, Night Slate Binder at night. Change it any time in Settings → Themes.
                     </div>
                   </div>
                   <div
@@ -1510,7 +1514,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                       type="button"
                       onClick={() => handleStarter(starter)}
                       data-testid={`starter-card-${starter.id}`}
-                      className="kt-transition group flex min-h-[64px] w-full items-center gap-[12px] rounded-[10px] p-[14px] text-left hover:border-[var(--presence-cyan)] active:scale-[0.99] disabled:opacity-60"
+                      className="kt-transition group flex min-h-[64px] w-full items-center gap-[12px] rounded-[var(--radius-card)] p-[14px] text-left hover:border-[var(--accent)] active:scale-[0.99] disabled:opacity-60"
                       style={{ backgroundColor: "var(--bg-elevated)", border: "1px solid var(--border)" }}
                     >
                       <span
@@ -1528,7 +1532,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                           {starter.desc}
                         </span>
                       </span>
-                      <ArrowRight className="h-[14px] w-[14px] shrink-0 opacity-0 transition-opacity group-hover:opacity-100" strokeWidth={1.75} style={{ color: "var(--presence-cyan)" }} aria-hidden="true" />
+                      <ArrowRight className="h-[14px] w-[14px] shrink-0 opacity-0 transition-opacity group-hover:opacity-100" strokeWidth={1.75} style={{ color: "var(--accent)" }} aria-hidden="true" />
                     </button>
                   ))}
                 </div>
@@ -1561,21 +1565,40 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
             <span>Skip setup</span>
           </button>
 
-          {step === "connect" && connectView !== "pick" && (
-            <span className="font-mono-code tabular-nums shrink-0 text-[10px] leading-[14px] tracking-[0.16em] whitespace-nowrap uppercase" style={{ color: "var(--muted)" }}>
-              step 1 / 2
+          <span className="flex min-w-0 flex-1 items-center justify-end gap-[10px]">
+            <span
+              className="font-mono-code hidden shrink-0 items-center gap-[4px] text-[9.5px] leading-[13px] tracking-[0.1em] whitespace-nowrap uppercase sm:flex"
+              style={{ color: "var(--muted)" }}
+            >
+              <span
+                className="font-mono-code rounded-[3px] px-[4px] py-[1px] text-[9px] leading-[12px] normal-case"
+                style={{
+                  backgroundColor: "var(--surface-2)",
+                  border: "1px solid var(--border)",
+                  borderBottomWidth: 2,
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                esc
+              </span>
+              close
             </span>
-          )}
-          {step === "connect" && connectView === "pick" && (
-            <span className="font-mono-code tabular-nums shrink-0 text-[10px] leading-[14px] tracking-[0.16em] whitespace-nowrap uppercase" style={{ color: "var(--muted)" }}>
-              step 1 / 2<span className="hidden sm:inline"> · pick one to continue</span>
-            </span>
-          )}
-          {step === "done" && (
-            <span className="font-mono-code tabular-nums text-[10px] leading-[14px] tracking-[0.16em] uppercase" style={{ color: "var(--muted)" }}>
-              step 2 / 2
-            </span>
-          )}
+            {step === "connect" && connectView !== "pick" && (
+              <span className="font-mono-code tabular-nums shrink-0 text-[10px] leading-[14px] tracking-[0.16em] whitespace-nowrap uppercase" style={{ color: "var(--muted)" }}>
+                step 1 / 2
+              </span>
+            )}
+            {step === "connect" && connectView === "pick" && (
+              <span className="font-mono-code tabular-nums shrink-0 text-[10px] leading-[14px] tracking-[0.16em] whitespace-nowrap uppercase" style={{ color: "var(--muted)" }}>
+                step 1 / 2<span className="hidden md:inline"> · pick one to continue</span>
+              </span>
+            )}
+            {step === "done" && (
+              <span className="font-mono-code tabular-nums shrink-0 text-[10px] leading-[14px] tracking-[0.16em] uppercase" style={{ color: "var(--muted)" }}>
+                step 2 / 2
+              </span>
+            )}
+          </span>
         </div>
       </div>
     </div>

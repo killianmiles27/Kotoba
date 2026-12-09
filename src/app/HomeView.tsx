@@ -32,7 +32,12 @@ import {
   Ellipsis,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { selectOtherLocalAiChat, useKotobaStore } from "../lib/store";
+import {
+  selectOtherLocalAiChat,
+  useConversationStreamError,
+  useIsConversationStreaming,
+  useKotobaStore,
+} from "../lib/store";
 import { getDeploymentProfile } from "../lib/harnessIpc";
 import type { DeploymentProfile } from "../lib/harnessTypes";
 import { useActiveTheme } from "../theme/useActiveTheme";
@@ -227,20 +232,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
   );
 
   // ---------------------------------------------------------------------
-  // Streaming selectors — deliberately NARROW.
+  // Streaming selectors — deliberately NARROW *and primitive*.
   //
-  // Streaming text is committed to the store once per animation frame, so a
-  // selector that returns the whole `streamingByConversation` record re-renders
-  // Home (backdrop, folios, menus, model picker…) 60x/second for one chat.
-  // These two selectors only change when the *identity* of what is streaming
-  // changes: the active conversation's turn object (needed for the composer's
-  // Stop/thread state) and the id list of other chats holding Local AI.
+  // Streamed text committed to the store replaces the turn object ~30x per
+  // second. Subscribing to that object here (as this component used to) made
+  // the whole page — greeting, launcher strip, artifact folios, composer,
+  // menus — reconcile on every commit of every answer. Home only needs two
+  // cheap questions: "is this chat busy?" and "did the turn fail?". Both are
+  // primitives that change at most twice per turn; the live text itself is
+  // rendered by the chat thread's own leaf subscription.
   // ---------------------------------------------------------------------
-  const activeStreaming = useKotobaStore((s) =>
-    s.activeConversationId
-      ? s.streamingByConversation[s.activeConversationId]
-      : undefined,
-  );
+  const isStreaming = useIsConversationStreaming(activeConversationId);
+  const activeStreamError = useConversationStreamError(activeConversationId);
   const otherLocalAiStreamingIds = useKotobaStore(
     useShallow((s) =>
       Object.keys(s.streamingByConversation).filter(
@@ -292,6 +295,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [attachError, setAttachError] = useState<string | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [dictating, setDictating] = useState(false);
+  // True from the click until `startDictation` resolves or rejects. The mic
+  // button is disabled on it and the toggle is guarded by a ref, because
+  // `dictating` only flips after getUserMedia resolves.
+  const [dictationStarting, setDictationStarting] = useState(false);
   const [voiceLevel, setVoiceLevel] = useState(0);
   const [dictationError, setDictationError] = useState<string | null>(null);
   // Send is optimistic (chips + draft clear instantly) but never silent: a
@@ -299,8 +306,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [submitError, setSubmitError] = useState<string | null>(null);
   // Double-submit guard: a fast Enter/click pair must not open two turns.
   const submittingRef = useRef(false);
-  // Home greeting is only shown once we know the chat is really empty.
+  // Home greeting is only shown once we know the chat is really empty, and
+  // never when the transcript failed to load (that used to render as "new
+  // chat" and let the user send into a thread with an invisible history).
   const [messagesLoading, setMessagesLoading] = useState(false);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
+  const [attachmentsError, setAttachmentsError] = useState<string | null>(null);
+  // Bumped by the failure card's Retry button to re-run the load effect.
+  const [messagesReloadToken, setMessagesReloadToken] = useState(0);
   // Calm inline notice used when this deployment is air-gapped.
   const [airgapNotice, setAirgapNotice] = useState<string | null>(null);
 
@@ -410,6 +423,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
   );
   const dictationRef = useRef<DictationHandle | null>(null);
   const dictationBaseRef = useRef("");
+  // Synchronous in-flight sentinels: two mic clicks in the same tick must not
+  // both pass the `dictating` check, or the second handle overwrites the first
+  // and the mic stays live forever. `dictationAbortRef` carries a stop request
+  // that arrived while getUserMedia was still resolving.
+  const dictationStartingRef = useRef(false);
+  const dictationAbortRef = useRef(false);
   const lastLevelRef = useRef(0);
   const dictationErrorTimerRef = useRef<number | null>(null);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
@@ -495,7 +514,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
     onRequestClose: () => setMoreMenuOpen(false),
   });
 
-  const isStreaming = Boolean(activeStreaming?.isStreaming);
   const showComposerWren = useKotobaStore((s) => s.showComposerWren);
   const wrenWatchingAgent = useKotobaStore((s) => s.showComposerWren && s.agentActivity.active);
   const otherLocalChatId = activeOtherLocalChat?.id ?? null;
@@ -515,7 +533,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   // Home must not start a conversation when no enabled model can answer it.
   const hasUsableModel = models.some((m) => m.enabled);
   const showThread =
-    activeMessages.length > 0 || isStreaming || Boolean(activeStreaming?.error);
+    activeMessages.length > 0 || isStreaming || Boolean(activeStreamError);
   const recentArtifacts: Artifact[] = useMemo(() => artifacts.slice(0, 3), [artifacts]);
   const showArtifactsRow = !compact && recentArtifacts.length > 0;
 
@@ -623,6 +641,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
       }
       const handle = dictationRef.current;
       dictationRef.current = null;
+      // An in-flight `startDictation` must release the handle it is about to
+      // get: it would otherwise resolve after unmount with nobody to stop it.
+      dictationAbortRef.current = true;
       if (handle) void handle.stop().catch(() => {});
     };
   }, []);
@@ -649,8 +670,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
     };
   }, [showThread, activeSection]);
 
+  const hasCachedMessages = useKotobaStore((s) =>
+    activeConversationId ? s.messagesByConversation[activeConversationId] !== undefined : false,
+  );
   useEffect(() => {
-    if (!activeConversationId) return;
+    if (!activeConversationId) {
+      setMessagesError(null);
+      setAttachmentsError(null);
+      return;
+    }
     // Freshness cache: if messagesByConversation[activeConversationId]
     // already exists and was fetched <30s ago (and is not currently
     // streaming), skip redundant IPC round-trips entirely.
@@ -667,23 +695,60 @@ export const HomeView: React.FC<HomeViewProps> = ({
     );
     if (isFresh && !currentlyStreaming) {
       setMessagesLoading(false);
+      setMessagesError(null);
+      setAttachmentsError(null);
       return;
     }
-    lastFetchedAtRef.current[activeConversationId] = Date.now();
     // Opening a chat whose transcript has not arrived yet must show a calm
     // skeleton, not the Home greeting (which reads as "nothing here").
     let cancelled = false;
     setMessagesLoading(true);
+    setMessagesError(null);
+    setAttachmentsError(null);
     void loadMessages(activeConversationId)
-      .catch(() => {})
+      .then(() => {
+        if (cancelled) return;
+        // Freshness is stamped only after a successful read: a failed load
+        // must not look "fresh" for the next 30s.
+        lastFetchedAtRef.current[activeConversationId] = Date.now();
+        setMessagesError(null);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        delete lastFetchedAtRef.current[activeConversationId];
+        setMessagesError(
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : "Could not load this conversation.",
+        );
+      })
       .finally(() => {
         if (!cancelled) setMessagesLoading(false);
       });
-    void loadAttachments(activeConversationId).catch(() => {});
+    void loadAttachments(activeConversationId)
+      .then(() => {
+        if (!cancelled) setAttachmentsError(null);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setAttachmentsError(
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : "Could not load this conversation's attachments.",
+        );
+      });
     return () => {
       cancelled = true;
     };
-  }, [activeConversationId, loadMessages, loadAttachments]);
+  }, [activeConversationId, hasCachedMessages, loadMessages, loadAttachments, messagesReloadToken]);
+
+  const retryLoadMessages = useCallback(() => {
+    if (!activeConversationId) return;
+    delete lastFetchedAtRef.current[activeConversationId];
+    setMessagesError(null);
+    setAttachmentsError(null);
+    setMessagesReloadToken((t) => t + 1);
+  }, [activeConversationId]);
 
   // Composer chips are only unsent attachments: rows already pinned to a
   // sent message (`message_id` set) belong to the transcript, never here.
@@ -822,6 +887,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
   };
 
   const handleToggleDictation = async () => {
+    // Synchronous in-flight guard. `dictating` only flips after getUserMedia
+    // resolves, so two mic clicks in the same tick both passed the old check:
+    // both capture started and the second handle overwrote the first, leaving
+    // the microphone live with no way to stop it. A click during startup is
+    // read as "stop": the startup path releases the handle it receives.
+    if (dictationStartingRef.current) {
+      dictationAbortRef.current = true;
+      return;
+    }
     if (dictating) {
       const handle = dictationRef.current;
       dictationRef.current = null;
@@ -861,6 +935,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
     }
 
     dictationBaseRef.current = draft;
+    dictationAbortRef.current = false;
+    dictationStartingRef.current = true;
+    setDictationStarting(true);
+    setDictationError(null);
     try {
       const handle = await startDictation({
         onTranscript: (finalText, interimText) => {
@@ -886,6 +964,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
           showDictationError(message);
         },
       });
+      if (dictationAbortRef.current) {
+        // Stop requested while the mic was starting: release it and keep the
+        // composer idle instead of leaking a live capture handle.
+        dictationAbortRef.current = false;
+        await handle.stop().catch(() => {});
+        setDictating(false);
+        setVoiceLevel(0);
+        return;
+      }
       dictationRef.current = handle;
       setDictating(true);
       setDictationError(null);
@@ -894,6 +981,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
       setDictating(false);
       setVoiceLevel(0);
       showDictationError(err instanceof Error ? err.message : "Could not start voice dictation.");
+    } finally {
+      dictationStartingRef.current = false;
+      setDictationStarting(false);
     }
   };
 
@@ -1074,8 +1164,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
       }
       setSubmitError(
         err instanceof Error && err.message.trim()
-          ? err.message
-          : "Could not send your message. Your draft is still here — try again.",
+          ? err.message.trim()
+          : "Could not send your message — try again.",
       );
     } finally {
       submittingRef.current = false;
@@ -1384,7 +1474,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           typing={draft.trim().length > 0}
           streaming={isStreaming}
           working={wrenWatchingAgent}
-          hasError={Boolean(error || activeStreaming?.error)}
+          hasError={Boolean(error || activeStreamError)}
         />
       )}
 
@@ -1536,6 +1626,40 @@ export const HomeView: React.FC<HomeViewProps> = ({
           >
             Dismiss
           </button>
+        </div>
+      )}
+
+      {attachmentsError && (
+        <div
+          role="status"
+          data-testid="attachments-load-error"
+          className="mx-[10px] mt-[8px] flex items-center justify-between gap-[8px] rounded-[6px] px-[10px] py-[6px] text-[12px] leading-[17px]"
+          style={{
+            backgroundColor: "var(--bg-elevated)",
+            color: "var(--ink-secondary)",
+            border: "1px solid var(--border-strong)",
+          }}
+        >
+          <span className="min-w-0">
+            Could not load this chat's files: {attachmentsError}
+          </span>
+          <span className="flex shrink-0 items-center gap-[4px]">
+            <button
+              type="button"
+              onClick={retryLoadMessages}
+              className="kt-btn-secondary flex h-[22px] items-center px-[6px] text-[11px] leading-[16px] font-medium"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => setAttachmentsError(null)}
+              aria-label="Dismiss file load error"
+              className="kt-btn-secondary flex h-[22px] items-center px-[6px] text-[11px] leading-[16px] font-medium"
+            >
+              Dismiss
+            </button>
+          </span>
         </div>
       )}
 
@@ -2126,9 +2250,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <button
             type="button"
             onClick={() => void handleToggleDictation()}
-            aria-label={dictating ? "Stop voice dictation" : "Voice input"}
+            disabled={dictationStarting}
+            aria-label={
+              dictating
+                ? "Stop voice dictation"
+                : dictationStarting
+                  ? "Starting voice dictation"
+                  : "Voice input"
+            }
             title={dictating ? "Stop dictation" : "Voice input"}
             aria-pressed={dictating}
+            aria-busy={dictationStarting}
             data-testid="voice-input-btn"
             className="kt-btn-icon flex h-[32px] w-[32px] items-center justify-center"
             style={
@@ -2224,7 +2356,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <Suspense fallback={<div className="min-h-0 flex-1" aria-hidden="true" />}>
               <ChatThread
                 messages={activeMessages}
-                streaming={activeStreaming}
                 compact={compact}
                 onConnectProvider={onOpenProviders}
               />
@@ -2273,6 +2404,43 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
             <div className={`shrink-0 ${showComposerWren ? "mt-[38px]" : "mt-[16px]"}`}>{composerBlock}</div>
           </div>
+        ) : activeConversationId && messagesError ? (
+          /* The transcript failed to load. Saying so (with a retry) is the
+             difference between "this chat is broken" and the old behaviour:
+             dropping into the Home greeting, which reads as an empty chat and
+             invites sending into an invisible history. */
+          <div
+            data-testid="home-thread-load-error"
+            role="alert"
+            className={`mx-auto flex min-h-0 w-full max-w-[740px] flex-1 flex-col justify-center gap-[12px] ${
+              compact ? "px-[16px]" : "px-[28px]"
+            }`}
+          >
+            <div
+              className="ap-glass rounded-[8px] p-[14px] text-[13px] leading-[19px]"
+              style={{
+                backgroundColor: "var(--danger-bg)",
+                color: "var(--danger)",
+                border: "1px solid var(--danger)",
+              }}
+            >
+              <p className="font-medium">Could not load this conversation.</p>
+              <p className="mt-[4px] break-words opacity-90">{messagesError}</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-[8px]">
+              <button
+                type="button"
+                onClick={retryLoadMessages}
+                data-testid="home-thread-retry"
+                className="kt-btn-primary flex h-[28px] items-center px-[10px] text-[12px] leading-[16px] font-semibold"
+              >
+                Try again
+              </button>
+              <span className="text-[12px] leading-[17px]" style={{ color: "var(--muted)" }}>
+                Your messages are still stored locally.
+              </span>
+            </div>
+          </div>
         ) : activeConversationId && messagesLoading ? (
           /* A chat is open but its transcript has not landed yet: a calm
              paper skeleton, never the Home greeting (which reads as empty). */
@@ -2305,7 +2473,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <div className="min-h-0 flex-1 overflow-y-auto">
             <div className="mx-auto flex w-full max-w-[740px] flex-col px-[28px] pb-[44px] pt-[64px]">
               <h1
-                className="font-editorial inline-flex items-baseline gap-[5px] text-[34px] leading-[40px] font-medium tracking-[-0.02em]"
+                className="inline-flex items-baseline gap-[5px] text-[34px] leading-[40px] font-bold tracking-[-0.03em]"
                 style={{ color: "var(--ink)" }}
               >
                 <span>{activeTheme.identity?.homeGreeting ?? "What can I help with?"}</span>

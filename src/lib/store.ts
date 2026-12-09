@@ -980,9 +980,9 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
         [conversationId]: toStreamingState(started),
       },
     }));
-    ensureStreamListener();
-    ensureAgentUiListener();
     try {
+      await ensureStreamListener();
+      ensureAgentUiListener();
       const result = await sendChatMessage({
         conversation_id: conversationId,
         content,
@@ -997,22 +997,29 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
         conversationId,
         result.assistant_message,
       );
-      set((s) => ({
-        agentStatus: null,
-        messagesByConversation: {
-          ...s.messagesByConversation,
-          [conversationId]: [
-            ...(s.messagesByConversation[conversationId] ?? []),
-            result.user_message,
-            assistantMessage,
-          ],
-        },
-      }));
+      set((s) => {
+        // Upsert by id: a reload that raced the send (edit/regenerate) may have
+        // already inserted these rows, and a blind append would duplicate them.
+        const next = [...(s.messagesByConversation[conversationId] ?? [])];
+        for (const row of [result.user_message, assistantMessage]) {
+          const at = next.findIndex((m) => m.id === row.id);
+          if (at === -1) next.push(row);
+          else next[at] = row;
+        }
+        return {
+          agentStatus: null,
+          messagesByConversation: {
+            ...s.messagesByConversation,
+            [conversationId]: next,
+          },
+        };
+      });
     } catch (e) {
       const raw = friendlyChatError(e instanceof Error ? e.message : String(e));
       // A stop request rejects the invoke: that is the neutral `stopped` phase,
       // not a red error banner over the user's own decision.
-      const failed = isCancellationError(raw)
+      const cancelled = isCancellationError(raw);
+      const failed = cancelled
         ? reduceStreamEvent(
             getStreamTurn(conversationId) ?? createStreamTurn(null),
             { type: "cancel" },
@@ -1028,6 +1035,10 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
           [conversationId]: toStreamingState(failed),
         },
       }));
+      // A real send failure must reach the caller: the composer only restores
+      // the user's draft (and attachments) from its own catch block. A stop is
+      // the user's own decision on a turn that *was* sent, so it resolves.
+      if (!cancelled) throw new Error(raw);
     } finally {
       // Sending can claim pending attachments even when the turn fails.
       void get().loadAttachments(conversationId).catch((err) =>
@@ -1041,7 +1052,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
     if (!trimmed) return;
     if (get().streamingByConversation[conversationId]?.isStreaming) return;
     await ipcTruncateMessagesFrom(conversationId, messageId);
-    await get().loadMessages(conversationId).catch(() => {});
+    await reloadAfterTruncate(conversationId);
     await get().sendMessage(conversationId, trimmed);
   },
 
@@ -1061,7 +1072,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
     }
     if (!prompt?.trim() || !promptId) return;
     await ipcTruncateMessagesFrom(conversationId, promptId);
-    await get().loadMessages(conversationId).catch(() => {});
+    await reloadAfterTruncate(conversationId);
     await get().sendMessage(conversationId, prompt.trim());
   },
 
@@ -1076,7 +1087,14 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
         : [forked, ...s.conversations],
       activeConversationId: forked.id,
     }));
-    await get().loadMessages(forked.id).catch(() => {});
+    // The fork itself succeeded, so a failed transcript load is reported as a
+    // retryable cache miss (Home reloads it) rather than a fork failure — but
+    // the stale entry must not linger, or the new chat would render the parent
+    // conversation's rows.
+    await get().loadMessages(forked.id).catch((err) => {
+      forgetConversationMessages(forked.id);
+      console.warn("[fork] could not load the forked transcript", err);
+    });
     return forked;
   },
 
@@ -1694,10 +1712,17 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
   resolvePendingHumanHelp: async (resumed, note) => {
     const pending = get().pendingHumanHelp;
     if (!pending) return;
-    // Clear optimistically so the banner disappears immediately, then
-    // resolve the agent-side oneshot in the background.
+    // Clear optimistically so the banner disappears immediately, but put it
+    // back if the agent-side oneshot cannot be resolved: the agent is still
+    // waiting, and the user must be able to try again instead of being left
+    // with a vanished gate and no way to reopen it.
     set({ pendingHumanHelp: null });
-    await ipcResolveHumanHelp(pending.id, resumed, note);
+    try {
+      await ipcResolveHumanHelp(pending.id, resumed, note);
+    } catch (err) {
+      set({ pendingHumanHelp: pending });
+      throw err;
+    }
   },
 
   // --- Stable updater ---
@@ -1760,10 +1785,96 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
 }));
 
 // ---------------------------------------------------------------------------
-// Global `chat://stream` listener (singleton)
+// Transcript cache helpers (truncate / fork recovery)
 // ---------------------------------------------------------------------------
 
-let streamUnsub: (() => void) | null = null;
+/**
+ * Drop one conversation's cached transcript. Used when a reload fails right
+ * after a backend truncate/fork: keeping the stale rows would let a later
+ * `sendMessage` append on top of the pre-truncate list and resurrect the
+ * messages the user just edited, deleted, or forked away from.
+ */
+function forgetConversationMessages(conversationId: string): void {
+  useKotobaStore.setState((s) => {
+    if (!(conversationId in s.messagesByConversation)) return {};
+    const next = { ...s.messagesByConversation };
+    delete next[conversationId];
+    return { messagesByConversation: next };
+  });
+}
+
+/**
+ * Re-read the transcript after a truncate. On failure the cached entry is
+ * dropped and the error is propagated so the caller can keep the user's text
+ * and say what happened instead of resending blind onto a stale list.
+ */
+async function reloadAfterTruncate(conversationId: string): Promise<void> {
+  try {
+    await useKotobaStore.getState().loadMessages(conversationId);
+  } catch (err) {
+    forgetConversationMessages(conversationId);
+    throw err;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Singleton native-listener slots
+// ---------------------------------------------------------------------------
+//
+// Every `ensureXListener()` below must be idempotent, and the guard has to be
+// set *synchronously*: the old `if (unsub) return; onX(...).then(u => unsub = u)`
+// shape only became true after the listen IPC resolved, so two calls in the same
+// tick (a send followed by a doc draft, a remounted caller, StrictMode) could
+// register two native handlers. Both then appended to the shared delta buffer
+// (doubled text), double-fired agent UI events, and the first unlisten was
+// overwritten and leaked. The slot keeps the in-flight promise as its own
+// sentinel and resets it on rejection so a retry is still possible.
+
+interface ListenerSlot {
+  /** Resolved unlisten for the live subscription, once the IPC resolved. */
+  unsub: (() => void) | null;
+  /** In-flight registration; non-null means "already subscribing". */
+  pending: Promise<void> | null;
+}
+
+function createListenerSlot(): ListenerSlot {
+  return { unsub: null, pending: null };
+}
+
+function subscribeOnce(
+  slot: ListenerSlot,
+  name: string,
+  subscribe: () => Promise<() => void>,
+  options?: { silent?: boolean },
+): Promise<void> {
+  if (slot.unsub !== null) return Promise.resolve();
+  if (slot.pending !== null) return slot.pending;
+  slot.pending = Promise.resolve()
+    .then(subscribe)
+    .then((unsub) => {
+      slot.unsub = unsub;
+    })
+    .catch((err: unknown) => {
+      // A failed listen must not leave an unhandled rejection, and must not
+      // latch the guard: clear it so the next use retries.
+      if (!options?.silent) {
+        console.error(
+          `[${name}] failed to subscribe to the native event; the next call will retry`,
+          err,
+        );
+      }
+    })
+    .finally(() => {
+      slot.pending = null;
+    });
+  return slot.pending;
+}
+
+const streamListener = createListenerSlot();
+
+// ---------------------------------------------------------------------------
+// Global `chat://stream` listener (singleton)
+// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // rAF coalescing queue for high-frequency `chat://stream` deltas.
@@ -1847,18 +1958,48 @@ function scheduleFrame(callback: () => void): () => void {
   return () => clearTimeout(timer);
 }
 
+/**
+ * Minimum gap between two commits of streamed text.
+ *
+ * A commit replaces `streamingByConversation`, which invalidates every
+ * subscriber that reads a turn object (the composer's live thread, the
+ * active ChatThread tail, the doc studio). At 60fps that is 60 full render
+ * passes per second for text a human reads at maybe 20 words/second; at
+ * 30fps the stream still reads as continuous typing while halving the
+ * render work. Deltas keep buffering between commits, so nothing is lost —
+ * an ordering barrier (tool call, done, error, cancel) always flushes the
+ * buffer synchronously before it is applied.
+ */
+const STREAM_FLUSH_MIN_INTERVAL_MS = 33;
+let lastStreamFlushAt = 0;
+
 function scheduleDeltaFlush(): void {
   if (cancelChatFrame) return;
   cancelChatFrame = scheduleFrame(() => {
     cancelChatFrame = null;
+    const now = Date.now();
+    if (now - lastStreamFlushAt < STREAM_FLUSH_MIN_INTERVAL_MS) {
+      // Too soon since the last commit: keep coalescing and come back on a
+      // following frame (no timer, so a hidden window still stops cleanly).
+      scheduleDeltaFlush();
+      return;
+    }
     flushPendingStreamDeltas();
   });
 }
+
+/** Stable identity for the idle activity record (see `agentActivity`). */
+const IDLE_AGENT_ACTIVITY: {
+  active: boolean;
+  label: string;
+  targetKind: "doc" | "slides" | "sheet" | "design" | "whiteboard" | "browser" | null;
+} = { active: false, label: "", targetKind: null };
 
 function flushPendingStreamDeltas(): void {
   cancelChatFrame?.();
   cancelChatFrame = null;
   if (pendingStreamDeltas.size === 0) return;
+  lastStreamFlushAt = Date.now();
   const pending = new Map(pendingStreamDeltas);
   pendingStreamDeltas.clear();
   useKotobaStore.setState((state) => {
@@ -1954,6 +2095,9 @@ function trackTextDelta(convId: string, delta: string): void {
     tpsTrackers.set(convId, tracker);
   }
   tracker.chars += delta.length;
+  // The live readout is optional: when the user has it switched off, do not
+  // publish (and therefore do not re-render its pill) once per 150ms.
+  if (!useKotobaStore.getState().showTps) return;
   const tps = estimateTps(tracker.chars, now - tracker.startedAt);
   if (tps !== null && now - tracker.lastPublishedAt >= 150) {
     tracker.lastPublishedAt = now;
@@ -1972,9 +2116,9 @@ function dropTpsTracker(convId: string): void {
   tpsTrackers.delete(convId);
 }
 
-function ensureStreamListener(): void {
-  if (streamUnsub) return;
-  void onChatStream((event: StreamEvent) => {
+function ensureStreamListener(): Promise<void> {
+  return subscribeOnce(streamListener, "chat://stream", () =>
+    onChatStream((event: StreamEvent) => {
     const convId = event.conversation_id;
     if (event.type === "text_delta" || event.type === "thinking_delta") {
       let buf = pendingStreamDeltas.get(convId);
@@ -2057,7 +2201,7 @@ function ensureStreamListener(): void {
             )
           : msgs;
         useKotobaStore.setState({
-          agentActivity: { active: false, label: "", targetKind: null },
+          agentActivity: IDLE_AGENT_ACTIVITY,
           browserAiStatus: null,
           liveTps: null,
           lastTps: finalTps,
@@ -2079,7 +2223,7 @@ function ensureStreamListener(): void {
       case "error": {
         dropTpsTracker(convId);
         useKotobaStore.setState({
-          agentActivity: { active: false, label: "", targetKind: null },
+          agentActivity: IDLE_AGENT_ACTIVITY,
           browserAiStatus: null,
           liveTps: null,
         });
@@ -2094,9 +2238,8 @@ function ensureStreamListener(): void {
         return;
       }
     }
-  }).then((unsub) => {
-    streamUnsub = unsub;
-  });
+    }),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -2166,11 +2309,11 @@ function discardPendingDocDeltas(): void {
   pendingDocDeltas = null;
 }
 
-let docStreamUnsub: (() => void) | null = null;
+const docStreamListener = createListenerSlot();
 
 function ensureDocStreamListener(): void {
-  if (docStreamUnsub) return;
-  void onDocStream((event: DocStreamEvent) => {
+  subscribeOnce(docStreamListener, "doc://stream", () =>
+    onDocStream((event: DocStreamEvent) => {
     if (event.type === "section_delta") {
       const { docStream } = useKotobaStore.getState();
       if (docStream && docStream.artifactId !== event.artifact_id) return;
@@ -2237,22 +2380,23 @@ function ensureDocStreamListener(): void {
         useKotobaStore.setState({ docStream: { ...prev, isStreaming: false, error: event.error } });
         break;
     }
-  }).then((unsub) => {
-    docStreamUnsub = unsub;
-  });
+    }),
+  );
 }
 
 // ---------------------------------------------------------------------------
 // Global `scheduler://task_due` listener (singleton, Tauri only)
 // ---------------------------------------------------------------------------
 
-let schedulerUnsub: (() => void) | null = null;
+const schedulerListener = createListenerSlot();
 
 function ensureSchedulerListener(): void {
-  if (schedulerUnsub) return;
   if (typeof onSchedulerTaskDue !== "function") return;
-  try {
-    void onSchedulerTaskDue((event: SchedulerTaskDueEvent) => {
+  subscribeOnce(
+    schedulerListener,
+    "scheduler://task_due",
+    () =>
+      onSchedulerTaskDue((event: SchedulerTaskDueEvent) => {
     // A scheduled task just fired (the ticker already materialized its
     // conversation in the DB): refresh lists so it appears cleanly, and
     // notify best-effort without ever throwing into the event loop.
@@ -2272,25 +2416,21 @@ function ensureSchedulerListener(): void {
     } catch {
       // Notifications are best-effort only.
     }
-    })
-      .then((unsub) => {
-        schedulerUnsub = unsub;
-      })
-      .catch(() => {});
-  } catch {
-    // Older/back-compat ipc surface without scheduler events: stay silent.
-  }
+      }),
+    // Older/back-compat ipc surfaces without scheduler events stay silent.
+    { silent: true },
+  );
 }
 
 // ---------------------------------------------------------------------------
 // Global `agent://ui` listener (live split-pane artifact & browser updates)
 // ---------------------------------------------------------------------------
 
-let agentUiUnsub: (() => void) | null = null;
+const agentUiListener = createListenerSlot();
 
 function ensureAgentUiListener(): void {
-  if (agentUiUnsub) return;
-  void onAgentUi((event: AgentUiEvent) => {
+  subscribeOnce(agentUiListener, "agent://ui", () =>
+    onAgentUi((event: AgentUiEvent) => {
     switch (event.type) {
       case "open_artifact":
         void listArtifacts()
@@ -2372,21 +2512,23 @@ function ensureAgentUiListener(): void {
         break;
       }
     }
-  }).then((unsub) => {
-    agentUiUnsub = unsub;
-  });
+    }),
+  );
 }
 
 // ---------------------------------------------------------------------------
 // Global `agent://human_help_needed` listener (singleton, Tauri only)
 // ---------------------------------------------------------------------------
 
-let humanHelpUnsub: (() => void) | null = null;
+const humanHelpListener = createListenerSlot();
 
 function ensureHumanHelpListener(): void {
-  if (humanHelpUnsub) return;
-  try {
-    void onHumanHelpNeeded((event) => {
+  if (typeof onHumanHelpNeeded !== "function") return;
+  subscribeOnce(
+    humanHelpListener,
+    "agent://human_help_needed",
+    () =>
+      onHumanHelpNeeded((event) => {
       const state = useKotobaStore.getState();
       const targetUrl = event?.url?.trim() ? event.url.trim() : null;
       if (targetUrl) {
@@ -2407,12 +2549,53 @@ function ensureHumanHelpListener(): void {
         pdfOpen: false,
         lastRightPane: { type: "browser" },
       });
-    })
-      .then((unsub) => {
-        humanHelpUnsub = unsub;
-      })
-      .catch(() => {});
-  } catch {
-    // Older/back-compat ipc surface without human-help events: stay silent.
-  }
+      }),
+    // Older/back-compat ipc surfaces without human-help events stay silent.
+    { silent: true },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Granular streaming selectors
+//
+// A streamed turn is replaced once per commit (~30fps). Any component that
+// subscribes to the whole `streamingByConversation` record — or to the whole
+// turn object — re-renders on every commit forever, even when it only needs
+// to know "is this chat busy?". These hooks make the cheap questions cheap:
+//
+//   useIsConversationStreaming(id)  -> boolean (changes twice per turn)
+//   useConversationStreamError(id)  -> string | null (changes on failure)
+//   useConversationStreaming(id)    -> the turn, for the surface that renders
+//                                      the live text and *should* repaint
+//
+// Home uses the first two so a streaming answer never re-renders the whole
+// page (greeting, launcher strip, artifact folios, menus); only the live
+// thread tail opts into the per-commit subscription.
+// ---------------------------------------------------------------------------
+
+/** `isStreaming` for one conversation, as a primitive (stable between turns). */
+export function useIsConversationStreaming(conversationId: string | null): boolean {
+  return useKotobaStore((s) =>
+    conversationId ? Boolean(s.streamingByConversation[conversationId]?.isStreaming) : false,
+  );
+}
+
+/** Human-facing error line for one conversation, or null. */
+export function useConversationStreamError(conversationId: string | null): string | null {
+  return useKotobaStore((s) =>
+    conversationId ? (s.streamingByConversation[conversationId]?.error ?? null) : null,
+  );
+}
+
+/**
+ * The active conversation's turn object. This is the ONLY subscription that
+ * changes per stream commit, so keep it in the smallest component that needs
+ * the live text (the chat tail), never in a page-level component.
+ */
+export function useConversationStreaming(
+  conversationId: string | null,
+): StreamingState | undefined {
+  return useKotobaStore((s) =>
+    conversationId ? s.streamingByConversation[conversationId] : undefined,
+  );
 }

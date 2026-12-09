@@ -3,6 +3,17 @@ use std::path::Path;
 
 pub const GITHUB_REPO: &str = "killianmiles27/Kotoba";
 
+/// Hard ceiling for a downloaded update asset (512 MiB). Real installers are
+/// one to two orders of magnitude smaller, so anything past this is either a
+/// mis-served response or a compromised/oversized release asset filling the
+/// temp disk. Enforced against the advertised `Content-Length` *and* against
+/// the running byte total, since the header can lie or be absent.
+pub const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Bytes per MiB, so ceiling checks and their error strings agree on one
+/// human-readable unit.
+const MIB: u64 = 1024 * 1024;
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct UpdateInfo {
     pub current_version: String,
@@ -284,10 +295,7 @@ fn select_asset<'a>(assets: &'a [Asset], os: &str) -> Option<&'a Asset> {
 
 /// Uniform, explicit error for an updater request rejected by the transport
 /// egress policy. The message makes it clear that nothing hit the network.
-fn update_egress_error(
-    stage: &str,
-    error: crate::providers::airgap::AirGapError,
-) -> String {
+fn update_egress_error(stage: &str, error: crate::providers::airgap::AirGapError) -> String {
     format!(
         "{stage} blocked by air-gap deployment policy: {error}. No network request was sent (fail-closed)."
     )
@@ -561,46 +569,71 @@ pub async fn download_and_launch_update(
         .map_err(|e| e.to_string())?
         .error_for_status()
         .map_err(|e| e.to_string())?;
-    let total_bytes = response.content_length().unwrap_or(0);
-    let dir = std::env::temp_dir().join("kotoba-updates");
+    let total_bytes = check_declared_download_size(response.content_length())?;
+    // One fresh directory per run: a predictable `%TEMP%\kotoba-updates\<asset>`
+    // path lets another local process pre-plant a symlink and have the
+    // installer downloaded (and then executed) through it.
+    let dir = std::env::temp_dir()
+        .join("kotoba-updates")
+        .join(uuid::Uuid::new_v4().to_string());
     tokio::fs::create_dir_all(&dir)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("could not create the update download directory: {e}"))?;
     let path = dir.join(Path::new(asset_name));
     let mut file = tokio::fs::File::create(&path)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("could not create the update download file: {e}"))?;
     let mut stream = response.bytes_stream();
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
     let mut downloaded_bytes: u64 = 0;
     let mut last_emit = std::time::Instant::now();
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| e.to_string())?;
-        file.write_all(&bytes)
-            .await
-            .map_err(|e| e.to_string())?;
-        downloaded_bytes += bytes.len() as u64;
-        if last_emit.elapsed() >= std::time::Duration::from_millis(150) {
-            last_emit = std::time::Instant::now();
-            let percent = if total_bytes > 0 {
-                ((downloaded_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 99.0)
-            } else {
-                50.0
-            };
-            let _ = app.emit(
-                "update://progress",
-                UpdateProgressEvent {
-                    percent,
-                    downloaded_bytes,
-                    total_bytes,
-                    status: format!("Downloading update… {}%", percent.round() as u32),
-                },
-            );
+    let download: Result<(), String> = async {
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| format!("update download failed: {e}"))?;
+            downloaded_bytes = downloaded_bytes.saturating_add(bytes.len() as u64);
+            if downloaded_bytes > MAX_UPDATE_DOWNLOAD_BYTES {
+                return Err(oversized_download_error(downloaded_bytes));
+            }
+            file.write_all(&bytes)
+                .await
+                .map_err(|e| format!("could not write the update file: {e}"))?;
+            if last_emit.elapsed() >= std::time::Duration::from_millis(150) {
+                last_emit = std::time::Instant::now();
+                let percent = if total_bytes > 0 {
+                    ((downloaded_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 99.0)
+                } else {
+                    50.0
+                };
+                let _ = app.emit(
+                    "update://progress",
+                    UpdateProgressEvent {
+                        percent,
+                        downloaded_bytes,
+                        total_bytes,
+                        status: format!("Downloading update… {}%", percent.round() as u32),
+                    },
+                );
+            }
         }
+        file.flush()
+            .await
+            .map_err(|e| format!("could not flush the update file: {e}"))?;
+        if total_bytes > 0 && downloaded_bytes < total_bytes {
+            return Err(format!(
+                "update download was truncated: received {downloaded_bytes} of {total_bytes} bytes"
+            ));
+        }
+        Ok(())
     }
-    file.flush().await.map_err(|e| e.to_string())?;
+    .await;
     drop(file);
+    if let Err(error) = download {
+        // Never leave a partial installer behind: it wastes temp space and a
+        // later run must not be able to mistake it for a fresh download.
+        remove_partial_download(&dir).await;
+        return Err(error);
+    }
     let _ = app.emit(
         "update://progress",
         UpdateProgressEvent {
@@ -687,9 +720,56 @@ fn resolve_windows_relaunch_path(
     current_exe.map(Path::to_path_buf)
 }
 
+/// Reject a download whose advertised size is already past the ceiling and
+/// return the expected length (`0` when the server did not advertise one).
+fn check_declared_download_size(content_length: Option<u64>) -> Result<u64, String> {
+    match content_length {
+        Some(total) if total > MAX_UPDATE_DOWNLOAD_BYTES => Err(oversized_download_error(total)),
+        Some(total) => Ok(total),
+        None => Ok(0),
+    }
+}
+
+fn oversized_download_error(bytes: u64) -> String {
+    format!(
+        "Update download refused: {} MiB exceeds the {} MiB ceiling",
+        bytes / MIB,
+        MAX_UPDATE_DOWNLOAD_BYTES / MIB
+    )
+}
+
+/// Best-effort removal of a failed run's download directory. The whole
+/// per-run directory is removed so no stale installer can survive a failure.
+async fn remove_partial_download(dir: &Path) {
+    if let Err(error) = tokio::fs::remove_dir_all(dir).await {
+        tracing::warn!(
+            dir = %dir.display(),
+            error = %error,
+            "could not remove the partial update download"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_download_size_ceiling_is_enforced() {
+        assert_eq!(check_declared_download_size(None).unwrap(), 0);
+        assert_eq!(check_declared_download_size(Some(0)).unwrap(), 0);
+        assert_eq!(
+            check_declared_download_size(Some(120 * MIB)).unwrap(),
+            120 * MIB
+        );
+        assert!(check_declared_download_size(Some(MAX_UPDATE_DOWNLOAD_BYTES)).is_ok());
+        let refused = check_declared_download_size(Some(MAX_UPDATE_DOWNLOAD_BYTES + 1))
+            .expect_err("an over-ceiling Content-Length must be refused");
+        assert!(refused.contains("512 MiB"), "{refused}");
+        assert!(refused.contains("refused"), "{refused}");
+        assert!(oversized_download_error(MAX_UPDATE_DOWNLOAD_BYTES + MIB).contains("513 MiB"));
+    }
+
     #[test]
     fn versions() {
         assert_eq!(parse_semver("v1.2.0"), Some((1, 2, 0)));
@@ -853,10 +933,9 @@ mod tests {
             InstallerKind::Msi => "Kotoba_0.1.7_x64_en-US.msi",
             InstallerKind::Nsis => "Kotoba_0.1.7_x64-setup.exe",
         };
-        let installer = std::path::PathBuf::from(
-            r"C:\Users\Thepr\AppData\Local\Temp\kotoba-updates",
-        )
-        .join(asset_name);
+        let installer =
+            std::path::PathBuf::from(r"C:\Users\Thepr\AppData\Local\Temp\kotoba-updates")
+                .join(asset_name);
         let relaunch = Path::new(r"C:\Program Files\Kotoba\kotoba.exe");
         build_windows_installer_script(
             installer.as_path(),
@@ -864,9 +943,7 @@ mod tests {
             kind,
             if with_relaunch { Some(relaunch) } else { None },
             4242,
-            Path::new(
-                r"C:\Users\Thepr\AppData\Local\Temp\kotoba-updates\install-result.json",
-            ),
+            Path::new(r"C:\Users\Thepr\AppData\Local\Temp\kotoba-updates\install-result.json"),
             Some("0.1.7"),
         )
     }
@@ -902,7 +979,10 @@ mod tests {
     fn installer_script_relaunches_only_on_success() {
         let script = sample_installer_script(InstallerKind::Nsis, true);
         let guard = "if ($outcome -eq 'succeeded' -and (Test-Path -LiteralPath 'C:\\Program Files\\Kotoba\\kotoba.exe'))";
-        assert!(script.contains(guard), "relaunch must be guarded by a clean exit");
+        assert!(
+            script.contains(guard),
+            "relaunch must be guarded by a clean exit"
+        );
         assert!(!script.contains("; if (Test-Path"));
         let guard_pos = script.find(guard).unwrap();
         let relaunch_pos = script
@@ -915,7 +995,8 @@ mod tests {
         assert!(script.contains("System.Windows.Forms.MessageBox"));
         // No relaunch path means no Start-Process of the app at all.
         let no_relaunch = sample_installer_script(InstallerKind::Nsis, false);
-        assert!(!no_relaunch.contains("Start-Process -FilePath 'C:\\Program Files\\Kotoba\\kotoba.exe'"));
+        assert!(!no_relaunch
+            .contains("Start-Process -FilePath 'C:\\Program Files\\Kotoba\\kotoba.exe'"));
     }
 
     #[test]

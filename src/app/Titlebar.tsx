@@ -89,11 +89,18 @@ export const Titlebar: React.FC<TitlebarProps> = ({
     if (!isTauri()) return;
     const win = getCurrentWindow();
     let unlisten: (() => void) | undefined;
+    // The listen IPC is async: an unmount before it resolves used to leave the
+    // window listener registered forever (unlisten was still undefined at
+    // cleanup time). The disposed flag makes the late resolution self-cancel.
+    let disposed = false;
 
     const syncMaximized = () => {
+      if (disposed) return;
       void win
         .isMaximized()
-        .then((val) => setMaximized(val))
+        .then((val) => {
+          if (!disposed) setMaximized(val);
+        })
         .catch(() => undefined);
     };
 
@@ -103,11 +110,17 @@ export const Titlebar: React.FC<TitlebarProps> = ({
         syncMaximized();
       })
       .then((fn) => {
+        if (disposed) {
+          // Already unmounted: unsubscribe now, or the listener leaks.
+          fn();
+          return;
+        }
         unlisten = fn;
       })
       .catch(() => undefined);
 
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, []);

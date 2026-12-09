@@ -31,6 +31,12 @@ pub const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_SCAN_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Cap for text/office/PDF extraction reads (16 MiB) to avoid OOM on huge files.
 const MAX_TEXT_READ_BYTES: u64 = 16 * 1024 * 1024;
+/// Cap for a single decompressed ZIP entry (64 MiB), mirroring
+/// `evidence::ingest::MAX_ZIP_ENTRY_BYTES`. A tiny compressed entry can
+/// otherwise inflate to gigabytes and OOM the process (zip bomb).
+const MAX_ZIP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+/// Cap for one inflated PDF stream (32 MiB).
+const MAX_PDF_STREAM_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Extraction result for a single file. `byte_size` is the on-disk size.
 /// `image_base64` is only populated for bounded images (see [`MAX_IMAGE_BYTES`]).
@@ -68,8 +74,18 @@ fn mime_for_extension(ext: &str) -> Option<&'static str> {
 pub fn is_supported_doc_extension(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "txt" | "md" | "csv" | "tsv" | "json" | "xml" | "html" | "htm" | "docx" | "xlsx"
-            | "pptx" | "pdf"
+        "txt"
+            | "md"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "xml"
+            | "html"
+            | "htm"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "pdf"
     )
 }
 
@@ -91,9 +107,7 @@ pub fn extract_file_from_path(path: &Path) -> Result<ExtractedFile, String> {
         if ext.is_empty() {
             format!("no extension: cannot determine file type for {filename}")
         } else {
-            format!(
-                "unsupported file type: .{ext} (supported: {SUPPORTED_EXTENSIONS})"
-            )
+            format!("unsupported file type: .{ext} (supported: {SUPPORTED_EXTENSIONS})")
         }
     })?;
     let byte_size = std::fs::metadata(path)
@@ -150,8 +164,8 @@ pub fn extract_file_from_path(path: &Path) -> Result<ExtractedFile, String> {
 }
 
 fn read_file_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let mut bytes = Vec::new();
     let limit = max_bytes.saturating_add(1).min(usize::MAX as u64) as usize;
     file.take(limit as u64)
@@ -179,13 +193,31 @@ fn strip_html(html: &str) -> String {
 
     // Block boundaries become newlines so paragraphs survive stripping.
     for tag in [
-        "<br>", "<br/>", "<br />", "</p>", "</div>", "</li>", "</tr>", "</h1>", "</h2>",
-        "</h3>", "</h4>", "</h5>", "</h6>", "</blockquote>", "</pre>", "</section>",
-        "</article>", "</header>", "</footer>",
+        "<br>",
+        "<br/>",
+        "<br />",
+        "</p>",
+        "</div>",
+        "</li>",
+        "</tr>",
+        "</h1>",
+        "</h2>",
+        "</h3>",
+        "</h4>",
+        "</h5>",
+        "</h6>",
+        "</blockquote>",
+        "</pre>",
+        "</section>",
+        "</article>",
+        "</header>",
+        "</footer>",
     ] {
         s = replace_case_insensitive(&s, tag, "\n");
     }
-    for tag in ["<p>", "<p >", "<div>", "<li>", "<h1>", "<h2>", "<h3>", "<h4>", "<h5>"] {
+    for tag in [
+        "<p>", "<p >", "<div>", "<li>", "<h1>", "<h2>", "<h3>", "<h4>", "<h5>",
+    ] {
         s = replace_case_insensitive(&s, tag, "\n");
     }
 
@@ -350,16 +382,28 @@ fn collapse_whitespace(text: &str) -> String {
 // ---------------------------------------------------------------------------
 
 fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::fs::File>, String> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     zip::ZipArchive::new(file).map_err(|e| format!("invalid zip archive {}: {e}", path.display()))
 }
 
 fn read_zip_entry(archive: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<String> {
-    let mut entry = archive.by_name(name).ok()?;
-    let mut s = String::new();
-    entry.read_to_string(&mut s).ok()?;
-    Some(s)
+    // `Read::take` consumes the entry, so it needs no mutable binding.
+    let entry = archive.by_name(name).ok()?;
+    // Reject oversized entries before inflating them, then read through a
+    // hard cap as a second line of defence (entry.size() can lie).
+    if entry.size() > MAX_ZIP_ENTRY_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    entry
+        .take(MAX_ZIP_ENTRY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_ZIP_ENTRY_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 fn zip_entry_exists(archive: &mut zip::ZipArchive<std::fs::File>, name: &str) -> bool {
@@ -538,7 +582,9 @@ fn parse_xlsx_row_cells(row_xml: &str, shared: &[String]) -> Vec<String> {
                 .and_then(|idx| shared.get(idx).cloned())
                 .unwrap_or_default()
         } else if cell_type == "inlineStr" {
-            extract_tag_inner(&cell_body, "t").map(|s| unescape_html(&s)).unwrap_or_default()
+            extract_tag_inner(&cell_body, "t")
+                .map(|s| unescape_html(&s))
+                .unwrap_or_default()
         } else {
             let raw = extract_tag_inner(&cell_body, "v").unwrap_or_default();
             let trimmed = raw.trim();
@@ -586,7 +632,9 @@ fn attr_value<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
         }
         let mut pos = idx + attr.len();
         // Skip whitespace and `=`.
-        while pos < tag.len() && (tag.as_bytes()[pos].is_ascii_whitespace() || tag.as_bytes()[pos] == b'=') {
+        while pos < tag.len()
+            && (tag.as_bytes()[pos].is_ascii_whitespace() || tag.as_bytes()[pos] == b'=')
+        {
             pos += 1;
         }
         if pos >= tag.len() {
@@ -715,10 +763,7 @@ fn extract_pdf_text_from_bytes(bytes: &[u8]) -> Result<String, String> {
     }
     // Fallback: scan the whole file (uncompressed / stream-less PDFs and
     // simple hand-written fixtures whose text is not wrapped in streams).
-    if fragments
-        .iter()
-        .all(|f| f.trim().is_empty())
-    {
+    if fragments.iter().all(|f| f.trim().is_empty()) {
         fragments.extend(pdf_fragments_from_content(bytes));
     }
     let cleaned: Vec<String> = fragments
@@ -750,12 +795,27 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 /// or empty output.
 fn try_inflate(data: &[u8]) -> Option<Vec<u8>> {
     use flate2::read::{DeflateDecoder, ZlibDecoder};
+    // Bounded inflation: a small compressed stream can otherwise expand to
+    // gigabytes in RAM (zip-bomb style). Reading stops at cap+1 and an
+    // over-cap result is discarded.
     let mut out = Vec::new();
-    if ZlibDecoder::new(data).read_to_end(&mut out).is_ok() && !out.is_empty() {
+    if ZlibDecoder::new(data)
+        .take(MAX_PDF_STREAM_BYTES + 1)
+        .read_to_end(&mut out)
+        .is_ok()
+        && !out.is_empty()
+        && (out.len() as u64) <= MAX_PDF_STREAM_BYTES
+    {
         return Some(out);
     }
     let mut out = Vec::new();
-    if DeflateDecoder::new(data).read_to_end(&mut out).is_ok() && !out.is_empty() {
+    if DeflateDecoder::new(data)
+        .take(MAX_PDF_STREAM_BYTES + 1)
+        .read_to_end(&mut out)
+        .is_ok()
+        && !out.is_empty()
+        && (out.len() as u64) <= MAX_PDF_STREAM_BYTES
+    {
         return Some(out);
     }
     None
@@ -807,15 +867,12 @@ fn pdf_stream_contents(bytes: &[u8]) -> Vec<Vec<u8>> {
             break;
         };
         let mut data_end = end_pos;
-        while data_end > data_start
-            && matches!(bytes[data_end - 1], b'\n' | b'\r')
-        {
+        while data_end > data_start && matches!(bytes[data_end - 1], b'\n' | b'\r') {
             data_end -= 1;
         }
         let raw = &bytes[data_start..data_end];
         let dict_window_start = pos.saturating_sub(1024);
-        let declares_flate =
-            contains_subslice(&bytes[dict_window_start..pos], b"FlateDecode");
+        let declares_flate = contains_subslice(&bytes[dict_window_start..pos], b"FlateDecode");
         if declares_flate {
             match try_inflate(raw) {
                 Some(decompressed) => out.push(decompressed),
@@ -838,12 +895,20 @@ fn pdf_stream_contents(bytes: &[u8]) -> Vec<Vec<u8>> {
 fn is_pdf_token_boundary(bytes: &[u8], pos: usize, len: usize) -> bool {
     let before_ok = pos == 0 || {
         let b = bytes[pos - 1];
-        b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+        b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+            )
     };
     let after = pos + len;
     let after_ok = after >= bytes.len() || {
         let b = bytes[after];
-        b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+        b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+            )
     };
     before_ok && after_ok
 }
@@ -925,9 +990,7 @@ fn collect_pdf_fragments_in_slice(slice: &[u8], in_text_block: bool, out: &mut V
                             || contains_subslice(&slice[window_end..look_end], b"TJ")
                     };
                     if accept {
-                        if let Some(s) =
-                            decode_pdf_hex(&String::from_utf8_lossy(inner_bytes))
-                        {
+                        if let Some(s) = decode_pdf_hex(&String::from_utf8_lossy(inner_bytes)) {
                             if !s.trim().is_empty() {
                                 out.push(s);
                             }
@@ -1103,8 +1166,6 @@ fn decode_pdf_literal(raw: &[u8]) -> String {
     }
     out
 }
-
-
 
 fn decode_pdf_hex(hex: &str) -> Option<String> {
     let mut clean: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
@@ -1295,12 +1356,24 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 fn base64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
         out.push(B64[(n >> 18) as usize & 63] as char);
         out.push(B64[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -1382,7 +1455,8 @@ pub fn chunk_text(text: &str, max_chars: usize, overlap: usize) -> Vec<String> {
             chunks.push(current.clone());
             let tail = overlap_tail(&current, overlap);
             // Ensure progress: if tail + piece still overflows, drop tail.
-            let cand_len = tail.chars().count() + (if tail.is_empty() { 0 } else { sep_len }) + piece_len;
+            let cand_len =
+                tail.chars().count() + (if tail.is_empty() { 0 } else { sep_len }) + piece_len;
             if !tail.is_empty() && cand_len <= max_chars {
                 current = format!("{tail} {piece}");
             } else {
@@ -1409,8 +1483,7 @@ fn split_into_sentences(paragraph: &str) -> Vec<String> {
                 true
             } else {
                 let nxt = chars[i + 1];
-                nxt.is_whitespace()
-                    || matches!(nxt, '"' | '\'' | ')' | ']' | '}' | '”' | '’')
+                nxt.is_whitespace() || matches!(nxt, '"' | '\'' | ')' | ']' | '}' | '”' | '’')
             };
             if next_is_boundary {
                 let piece: String = chars[start..=i].iter().collect();
@@ -1439,7 +1512,10 @@ fn hard_split_chars(s: &str, max_chars: usize) -> Vec<String> {
         return Vec::new();
     }
     let chars: Vec<char> = s.chars().collect();
-    chars.chunks(max_chars).map(|c| c.iter().collect()).collect()
+    chars
+        .chunks(max_chars)
+        .map(|c| c.iter().collect())
+        .collect()
 }
 
 /// Last `overlap` characters of `chunk`, trimmed forward to the next
@@ -1466,7 +1542,11 @@ fn overlap_tail(chunk: &str, overlap: usize) -> String {
             return trimmed;
         }
     }
-    tail_chars.iter().collect::<String>().trim_start().to_string()
+    tail_chars
+        .iter()
+        .collect::<String>()
+        .trim_start()
+        .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -1500,9 +1580,7 @@ pub fn scan_folder_files(folder: &Path, max_files: usize) -> Result<Vec<PathBuf>
             Ok(e) => e,
             Err(_) => continue, // Skip unreadable dirs silently (permission).
         };
-        let mut entries: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .collect();
+        let mut entries: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
         entries.sort();
         // Process in reverse so `pop()` yields alphabetical order (DFS).
         for path in entries.into_iter().rev() {
@@ -1574,7 +1652,11 @@ mod tests {
         let chunks = chunk_text(&long, 1200, 150);
         assert!(chunks.len() >= 3);
         for c in &chunks {
-            assert!(c.chars().count() <= 1200, "chunk too long: {}", c.chars().count());
+            assert!(
+                c.chars().count() <= 1200,
+                "chunk too long: {}",
+                c.chars().count()
+            );
         }
         // Every sentence survives somewhere (no loss).
         let joined = chunks.join(" ");
@@ -1636,7 +1718,8 @@ mod tests {
 
     #[test]
     fn csv_text_via_extract_file() {
-        let dir = std::env::temp_dir().join(format!("kotoba-knowledge-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("kotoba-knowledge-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("data.csv");
         std::fs::write(&path, "a,b,c\n1,2,3\n").unwrap();
@@ -1657,8 +1740,11 @@ mod tests {
             let file = std::fs::File::create(&path).unwrap();
             let mut zip = zip::ZipWriter::new(file);
             use std::io::Write;
-            zip.start_file("word/document.xml", zip::write::FileOptions::<()>::default())
-                .unwrap();
+            zip.start_file(
+                "word/document.xml",
+                zip::write::FileOptions::<()>::default(),
+            )
+            .unwrap();
             zip.write_all(b"<?xml version=\"1.0\"?><w:document><w:body><w:p><w:r><w:t>Alpha beta</w:t></w:r></w:p></w:body></w:document>")
                 .unwrap();
             zip.finish().unwrap();
@@ -1683,7 +1769,10 @@ mod tests {
         // UTF-16BE hex with BOM (FEFF + 'Hi') and without BOM.
         assert_eq!(decode_pdf_hex("FEFF00480069"), Some("Hi".to_string()));
         assert_eq!(decode_pdf_hex("00480069"), Some("Hi".to_string()));
-        assert_eq!(decode_pdf_hex("FEFF00480065006C006C006F"), Some("Hello".to_string()));
+        assert_eq!(
+            decode_pdf_hex("FEFF00480065006C006C006F"),
+            Some("Hello".to_string())
+        );
         let bytes = b"%PDF-1.4\nstream\n(Hello PDF) Tj\nendstream\n%%EOF";
         let text = extract_pdf_text_from_bytes(bytes).unwrap();
         assert!(text.contains("Hello PDF"), "got: {text}");
@@ -1867,16 +1956,26 @@ mod tests {
         assert!((fused[0].1 - (1.0 / 61.0 + 1.0 / 62.0)).abs() < 1e-6);
         // Single-list ordering is preserved.
         let only = rrf_fuse_ids(&fts, &[], 60.0);
-        assert_eq!(only.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["a", "b", "c"]);
+        assert_eq!(
+            only.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
         assert!((only[0].1 - 1.0 / 61.0).abs() < 1e-6);
         // Empty inputs fuse to nothing; k=0 gives a top score of 1.0.
         assert!(rrf_fuse_ids(&[], &[], 60.0).is_empty());
         let zero_k = rrf_fuse_ids(&["x".to_string()], &[], 0.0);
         assert!((zero_k[0].1 - 1.0).abs() < 1e-6);
         // Duplicates within one list count once (first rank only).
-        let dup = rrf_fuse_ids(&["a".to_string(), "a".to_string(), "b".to_string()], &[], 60.0);
+        let dup = rrf_fuse_ids(
+            &["a".to_string(), "a".to_string(), "b".to_string()],
+            &[],
+            60.0,
+        );
         let a_score = dup.iter().find(|(id, _)| id == "a").unwrap().1;
-        assert!((a_score - 1.0 / 61.0).abs() < 1e-6, "dup double-counted: {a_score}");
+        assert!(
+            (a_score - 1.0 / 61.0).abs() < 1e-6,
+            "dup double-counted: {a_score}"
+        );
     }
 
     #[test]
@@ -1903,5 +2002,54 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert!(found[0].to_string_lossy().contains("a.txt"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zip_entry_cap_rejects_oversized_entries() {
+        // A small compressed entry that inflates past the cap must be
+        // refused by read_zip_entry rather than materialized in RAM.
+        let dir = std::env::temp_dir().join(format!("kotoba-zip-cap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bomb.docx");
+        {
+            use std::io::Write;
+            let file = std::fs::File::create(&path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file(
+                "word/document.xml",
+                zip::write::FileOptions::<()>::default(),
+            )
+            .unwrap();
+            // > MAX_ZIP_ENTRY_BYTES of highly compressible zeros.
+            let chunk = [0u8; 1024 * 1024];
+            for _ in 0..(MAX_ZIP_ENTRY_BYTES as usize / chunk.len() + 1) {
+                zip.write_all(&chunk).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let mut archive = open_zip(&path).unwrap();
+        assert!(read_zip_entry(&mut archive, "word/document.xml").is_none());
+        let err = extract_file_from_path(&path).unwrap_err();
+        assert!(err.contains("missing word/document.xml"), "got: {err}");
+        let compressed = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            compressed < MAX_ZIP_ENTRY_BYTES / 10,
+            "fixture should stay tiny on disk, got {compressed}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_inflate_caps_oversized_streams() {
+        // A stream that inflates past the PDF cap is discarded (None), and
+        // pdf_stream_contents then falls back to the raw compressed bytes.
+        let payload = vec![b'A'; (MAX_PDF_STREAM_BYTES as usize) + 1024 * 1024];
+        let compressed = zlib_compress(&payload);
+        assert!(compressed.len() < payload.len() / 10);
+        assert!(try_inflate(&compressed).is_none());
+        // Under the cap the same helper still inflates correctly.
+        let small = zlib_compress(b"BT (ok) Tj ET");
+        assert_eq!(try_inflate(&small).unwrap(), b"BT (ok) Tj ET");
     }
 }

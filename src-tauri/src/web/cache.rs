@@ -124,7 +124,7 @@ impl WebCache {
     }
 
     fn migrate(&self) -> Result<(), WebError> {
-        let conn = self.conn.lock().expect("web cache mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS web_page (
@@ -161,12 +161,16 @@ impl WebCache {
     /// Return the cached page for `url_key` when it is fresher than
     /// `ttl_secs`, otherwise `None`. A negative TTL always yields `None`;
     /// an enormous TTL behaves like "any age is fresh" (no overflow).
-    pub fn get_cached_page(&self, url_key: &str, ttl_secs: i64) -> Result<Option<CachedPage>, WebError> {
+    pub fn get_cached_page(
+        &self,
+        url_key: &str,
+        ttl_secs: i64,
+    ) -> Result<Option<CachedPage>, WebError> {
         if ttl_secs < 0 {
             return Ok(None);
         }
         let cutoff = Utc::now().timestamp().saturating_sub(ttl_secs);
-        let conn = self.conn.lock().expect("web cache mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT url_key, url, title, byline, published, md, status, etag, last_modified, fetched_at \
              FROM web_page WHERE url_key = ?1 AND fetched_at >= ?2",
@@ -183,7 +187,7 @@ impl WebCache {
     /// conditional revalidation (ETag / Last-Modified) when the entry is
     /// stale but the server may answer `304 Not Modified`.
     pub fn get_cached_page_any(&self, url_key: &str) -> Result<Option<CachedPage>, WebError> {
-        let conn = self.conn.lock().expect("web cache mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT url_key, url, title, byline, published, md, status, etag, last_modified, fetched_at \
              FROM web_page WHERE url_key = ?1",
@@ -209,7 +213,7 @@ impl WebCache {
         } else {
             page.fetched_at
         };
-        let mut conn = self.conn.lock().expect("web cache mutex poisoned");
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO web_page (url_key, url, title, byline, published, md, status, etag, last_modified, fetched_at) \
@@ -231,7 +235,10 @@ impl WebCache {
                 fetched_at
             ],
         )?;
-        tx.execute("DELETE FROM web_chunk WHERE url_key = ?1", params![page.url_key])?;
+        tx.execute(
+            "DELETE FROM web_chunk WHERE url_key = ?1",
+            params![page.url_key],
+        )?;
         for (i, (heading, body)) in chunks.iter().enumerate() {
             tx.execute(
                 "INSERT INTO web_chunk (url_key, ord, heading, body) VALUES (?1, ?2, ?3, ?4)",
@@ -264,7 +271,7 @@ impl WebCache {
             return Ok(Vec::new());
         }
         let limit = (top_k.max(1).min(20)) as i64;
-        let conn = self.conn.lock().expect("web cache mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT ord, heading, body, bm25(web_chunk) FROM web_chunk \
              WHERE web_chunk MATCH ?1 AND url_key = ?2 \
@@ -290,10 +297,18 @@ impl WebCache {
     /// Return the cached search payload for `q_key`, honouring the TTL:
     /// 6 hours in the default mode, 15 minutes when `fresh` is `true`
     /// (the search router passes `options.fresh.is_some()`).
-    pub fn get_search_cache(&self, q_key: &str, fresh: bool) -> Result<Option<CachedSearch>, WebError> {
-        let ttl = if fresh { SEARCH_TTL_FRESH } else { SEARCH_TTL_DEFAULT };
+    pub fn get_search_cache(
+        &self,
+        q_key: &str,
+        fresh: bool,
+    ) -> Result<Option<CachedSearch>, WebError> {
+        let ttl = if fresh {
+            SEARCH_TTL_FRESH
+        } else {
+            SEARCH_TTL_DEFAULT
+        };
         let cutoff = Utc::now().timestamp().saturating_sub(ttl);
-        let conn = self.conn.lock().expect("web cache mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT provider, results_json FROM web_search_cache WHERE q_key = ?1 AND at >= ?2",
         )?;
@@ -312,9 +327,14 @@ impl WebCache {
 
     /// Store `results_json` for `q_key` under provider `provider`, replacing
     /// any previous entry. The timestamp is recorded now.
-    pub fn put_search_cache(&self, q_key: &str, provider: &str, results_json: &str) -> Result<(), WebError> {
+    pub fn put_search_cache(
+        &self,
+        q_key: &str,
+        provider: &str,
+        results_json: &str,
+    ) -> Result<(), WebError> {
         let now = Utc::now().timestamp();
-        let conn = self.conn.lock().expect("web cache mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO web_search_cache (q_key, provider, results_json, at) VALUES (?1, ?2, ?3, ?4) \
              ON CONFLICT(q_key) DO UPDATE SET provider = excluded.provider, \
@@ -334,7 +354,7 @@ impl WebCache {
             return Ok(None);
         }
         let now = Utc::now().timestamp();
-        let conn = self.conn.lock().expect("web cache mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT mode, until FROM host_route WHERE host = ?1")?;
         let row = stmt.query_row(params![host], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
@@ -362,7 +382,7 @@ impl WebCache {
             return Ok(());
         }
         let until = Utc::now().timestamp() + HOST_ROUTE_TTL_SECS;
-        let conn = self.conn.lock().expect("web cache mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO host_route (host, mode, until) VALUES (?1, ?2, ?3) \
              ON CONFLICT(host) DO UPDATE SET mode = excluded.mode, until = excluded.until",
@@ -394,9 +414,27 @@ fn row_to_page(row: &rusqlite::Row<'_>) -> Result<CachedPage, rusqlite::Error> {
 /// Tracking parameters stripped from the canonical URL key so that campaign
 /// variants of one page share a single cache entry.
 const TRACKING_PARAMS: &[&str] = &[
-    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
-    "gclid", "dclid", "fbclid", "msclkid", "mc_cid", "mc_eid", "igshid", "yclid", "_ga",
-    "_gl", "_hsenc", "_hsmi", "mc_campaign", "mc_aid", "ref_src",
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "utm_id",
+    "gclid",
+    "dclid",
+    "fbclid",
+    "msclkid",
+    "mc_cid",
+    "mc_eid",
+    "igshid",
+    "yclid",
+    "_ga",
+    "_gl",
+    "_hsenc",
+    "_hsmi",
+    "mc_campaign",
+    "mc_aid",
+    "ref_src",
 ];
 
 fn is_tracking_param(key: &str) -> bool {
@@ -491,4 +529,50 @@ pub fn sanitize_fts_query(focus: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" OR ")
+}
+
+#[cfg(test)]
+mod poison_recovery_tests {
+    use super::*;
+
+    /// Poison the cache's connection mutex the way a panic inside a query
+    /// would, then assert every later caller still gets served instead of
+    /// panicking (a poisoned cache used to kill all web research for the
+    /// lifetime of the process).
+    #[test]
+    fn poisoned_cache_mutex_keeps_serving_reads_and_writes() {
+        let cache = WebCache::open_in_memory().expect("in-memory cache");
+        let conn = Arc::clone(&cache.conn);
+        let poison = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = conn.lock().expect("fresh mutex");
+            panic!("simulated panic while holding the web cache mutex");
+        }));
+        assert!(poison.is_err(), "the simulated panic must unwind");
+        assert!(conn.lock().is_err(), "the mutex must actually be poisoned");
+
+        assert!(cache
+            .get_cached_page("https://example.com/", 3_600)
+            .unwrap()
+            .is_none());
+        assert!(cache
+            .get_cached_page_any("https://example.com/")
+            .unwrap()
+            .is_none());
+        cache
+            .put_search_cache("q-key", "exa", "[]")
+            .expect("writes must survive a poisoned mutex");
+        let cached = cache
+            .get_search_cache("q-key", false)
+            .expect("reads must survive a poisoned mutex")
+            .expect("the entry written above must be readable");
+        assert_eq!(cached.provider, "exa");
+        cache
+            .set_host_route("example.com", "live")
+            .expect("host routes must survive a poisoned mutex");
+        let route = cache
+            .get_host_route("example.com")
+            .expect("reads must survive a poisoned mutex")
+            .expect("the host route written above must be readable");
+        assert_eq!(route.mode, "live");
+    }
 }

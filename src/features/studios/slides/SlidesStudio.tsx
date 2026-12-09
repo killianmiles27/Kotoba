@@ -278,6 +278,11 @@ const Filmstrip = memo(
     prev.onSelect === next.onSelect,
 );
 
+type SlidesSaveState = "idle" | "saving" | "saved" | "error";
+
+/** Per-artifact serialized save queue surviving component unmount/remount. */
+const slideSaveChains = new Map<string, Promise<void>>();
+
 export const SlidesStudio: React.FC<SlidesStudioProps> = ({
   artifact,
   fullscreen,
@@ -309,6 +314,12 @@ export const SlidesStudio: React.FC<SlidesStudioProps> = ({
   const [toast, setToast] = useState<SlidesToast | null>(null);
   const navDirRef = useRef(1);
   const activeIdxRef = useRef(activeIdx);
+  // One deck write at a time. Rapid add/duplicate/delete clicks used to fire
+  // concurrent `saveArtifact` IPCs with no order guarantee, so an older deck
+  // could land after a newer one; a failed write was silent and the echo effect
+  // then re-parsed the *old* backend deck over the user's edit.
+  const [saveState, setSaveState] = useState<SlidesSaveState>("idle");
+  const saveStateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Latest-index mirror for the stable filmstrip handler below.
   activeIdxRef.current = activeIdx;
 
@@ -323,8 +334,17 @@ export const SlidesStudio: React.FC<SlidesStudioProps> = ({
     syncedDeckRef.current = artifact.content_json;
     setSlides(deck.slides);
     setActiveIdx(0);
+    // A different deck must not inherit the previous one's save indicator.
+    setSaveState("idle");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [artifact.id]);
+
+  useEffect(
+    () => () => {
+      if (saveStateTimerRef.current) clearTimeout(saveStateTimerRef.current);
+    },
+    [],
+  );
 
   const activeSlide = slides[Math.min(activeIdx, slides.length - 1)] ?? slides[0];
 
@@ -360,7 +380,9 @@ export const SlidesStudio: React.FC<SlidesStudioProps> = ({
   // The agent rewrites this deck on its own stream; the live stage has to follow
   // the artifact instead of freezing on the deck it mounted with.
   const syncedDeckRef = useRef(artifact.content_json);
+  const pendingWritesRef = useRef(0);
   useEffect(() => {
+    if (pendingWritesRef.current > 0) return;
     if (artifact.content_json === syncedDeckRef.current) return;
     syncedDeckRef.current = artifact.content_json;
     const deck = parseDeck(artifact.content_json, artifact.title);
@@ -449,12 +471,49 @@ export const SlidesStudio: React.FC<SlidesStudioProps> = ({
     }
   };
 
-  const persistSlides = async (next: SlideItem[]) => {
+  const persistSlides = async (next: SlideItem[]): Promise<void> => {
     setSlides(next);
-    await saveArtifact(artifact.id, {
-      content_json: JSON.stringify({ theme: initialDeck.theme ?? "saturn", slides: next }),
-      save_version: false,
+    const contentJson = JSON.stringify({ theme: initialDeck.theme ?? "saturn", slides: next });
+    const previousSynced = syncedDeckRef.current;
+    // Guard set optimistically: a store echo carrying an older deck must not
+    // clobber an edit that is still queued or being written.
+    syncedDeckRef.current = contentJson;
+    pendingWritesRef.current += 1;
+    if (saveStateTimerRef.current) {
+      clearTimeout(saveStateTimerRef.current);
+      saveStateTimerRef.current = null;
+    }
+    setSaveState("saving");
+    const prevChain = slideSaveChains.get(artifact.id) ?? Promise.resolve();
+    const write: Promise<void> = prevChain.then(async () => {
+      await saveArtifact(artifact.id, { content_json: contentJson, save_version: false });
     });
+    // The chain keeps accepting writes after a failure (Sheets pattern) and survives remounts.
+    slideSaveChains.set(artifact.id, write.catch(() => undefined));
+    try {
+      await write;
+      pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+      if (pendingWritesRef.current === 0) {
+        setSaveState("saved");
+        saveStateTimerRef.current = setTimeout(() => {
+          saveStateTimerRef.current = null;
+          setSaveState("idle");
+        }, 2200);
+      }
+    } catch (e) {
+      pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+      // Only roll the guard back if no newer write already replaced it.
+      if (syncedDeckRef.current === contentJson) syncedDeckRef.current = previousSynced;
+      if (saveStateTimerRef.current) {
+        clearTimeout(saveStateTimerRef.current);
+        saveStateTimerRef.current = null;
+      }
+      setSaveState("error");
+      // Never fail silently: the local deck is showing an unsaved edit.
+      showToast(
+        `Could not save your slides: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
   };
 
   const handleAddSlide = () => {
@@ -615,6 +674,39 @@ export const SlidesStudio: React.FC<SlidesStudioProps> = ({
               />
               16:9{overflowOk ? "" : " · Overflow"}
             </span>
+            {saveState !== "idle" && (
+              <span
+                data-testid="slides-save-state"
+                role="status"
+                title={
+                  saveState === "saving"
+                    ? "Saving your deck…"
+                    : saveState === "saved"
+                      ? "Deck saved"
+                      : "The last change could not be saved"
+                }
+                className="font-mono-code hidden shrink-0 items-center gap-[6px] rounded-full px-[8px] py-[3px] text-[10px] leading-[14px] font-semibold tracking-[0.08em] whitespace-nowrap sm:inline-flex"
+                style={{
+                  color: saveState === "error" ? "var(--danger)" : "var(--ink-secondary)",
+                  backgroundColor: "color-mix(in srgb, var(--surface-2) 72%, transparent)",
+                  border: `1px solid ${saveState === "error" ? "var(--danger)" : "var(--border)"}`,
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  className="inline-block h-[5px] w-[5px] rounded-full"
+                  style={{
+                    backgroundColor:
+                      saveState === "error"
+                        ? "var(--danger)"
+                        : saveState === "saved"
+                          ? "var(--success)"
+                          : "var(--muted)",
+                  }}
+                />
+                {saveState === "saving" ? "Saving" : saveState === "saved" ? "Saved" : "Save failed"}
+              </span>
+            )}
           </div>
 
           <div className="flex shrink-0 items-center gap-[6px]">

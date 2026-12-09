@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from "react";
 import {
+  AlertTriangle,
   Plus,
   Trash2,
   FileText,
@@ -20,19 +21,46 @@ import type { Project, MountMode, Skill } from "../../lib/types";
 import type { SidebarSection } from "../../app/Sidebar";
 import { ArtifactPreviewCard } from "../home/ArtifactPreviewCard";
 
+/**
+ * Project accents pull straight from the 7-hue Studio Section Wheel, so a
+ * project dot matches the binder edge in both Daylight Milk-Acetate and Night
+ * Slate Binder instead of shipping stale warm-cream pastels.
+ */
 const PROJECT_ORBS = [
-  { value: "#8FB3FF", label: "Cobalt" },
-  { value: "#F2A37A", label: "Ember" },
-  { value: "#7FD1B9", label: "Sea-glass" },
-  { value: "#E58FD0", label: "Nebula" },
-  { value: "#E8D48A", label: "Gold" },
+  { value: "var(--studio-chat)", label: "Ultramarine" },
+  { value: "var(--studio-doc)", label: "Teal" },
+  { value: "var(--studio-slides)", label: "Amber" },
+  { value: "var(--studio-sheet)", label: "Grass" },
+  { value: "var(--studio-design)", label: "Violet" },
+  { value: "var(--studio-browser)", label: "Oxide" },
 ];
 
 const STARTER_PROJECTS = [
-  { name: "Research brief", color: "#8FB3FF" },
-  { name: "Launch deck", color: "#F2A37A" },
-  { name: "Weekly planning", color: "#7FD1B9" },
+  { name: "Research brief", color: "var(--studio-doc)" },
+  { name: "Launch deck", color: "var(--studio-slides)" },
+  { name: "Weekly planning", color: "var(--studio-sheet)" },
 ];
+
+/** Crisp inline error chip shared by every panel on this page. */
+const ErrorChip: React.FC<{ children: React.ReactNode; className?: string; testId?: string }> = ({
+  children,
+  className = "",
+  testId,
+}) => (
+  <p
+    role="alert"
+    data-testid={testId}
+    className={`flex items-start gap-[7px] rounded-[var(--radius-control)] px-[10px] py-[8px] text-[11.5px] leading-[16px] ${className}`}
+    style={{
+      backgroundColor: "var(--danger-bg)",
+      border: "1px solid color-mix(in srgb, var(--danger) 42%, transparent)",
+      color: "var(--danger)",
+    }}
+  >
+    <AlertTriangle className="mt-[1px] h-[12px] w-[12px] shrink-0" strokeWidth={2} aria-hidden="true" />
+    <span className="min-w-0 flex-1">{children}</span>
+  </p>
+);
 
 interface WorkspaceViewsProps {
   section: Exclude<SidebarSection, "home">;
@@ -141,7 +169,7 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
   );
   const [folderPath, setFolderPath] = useState(project.path ?? "");
   const [mountedPath, setMountedPath] = useState(project.path ?? "");
-  const [folderStatus, setFolderStatus] = useState<string | null>(null);
+  const [folderStatus, setFolderStatus] = useState<KnowledgeStatus | null>(null);
   const [busy, setBusy] = useState<"connect" | "reindex" | null>(null);
   const [browseBusy, setBrowseBusy] = useState(false);
   const [mountMode, setMountMode] = useState<MountMode>(project.mount_mode ?? "read_only");
@@ -149,6 +177,8 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
   const [knowledgeFiles, setKnowledgeFiles] = useState<KnowledgeFileEntry[]>([]);
   const [knowledgeStatus, setKnowledgeStatus] = useState<KnowledgeStatus | null>(null);
   const [knowledgeLoading, setKnowledgeLoading] = useState(true);
+  const [knowledgeLoadError, setKnowledgeLoadError] = useState<string | null>(null);
+  const [knowledgeReloadKey, setKnowledgeReloadKey] = useState(0);
   const [knowledgeBusy, setKnowledgeBusy] = useState(false);
   const [deletingKnowledgeId, setDeletingKnowledgeId] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -175,12 +205,15 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
       const picked = await pickLocalFolder();
       if (picked) {
         setFolderPath(picked);
-        setFolderStatus(`Picked: ${picked}`);
+        setFolderStatus({ kind: "info", message: `Picked: ${picked}` });
       } else {
-        setFolderStatus("Folder pick cancelled.");
+        setFolderStatus({ kind: "info", message: "Folder pick cancelled." });
       }
     } catch (err) {
-      setFolderStatus(err instanceof Error ? err.message : "Could not open folder picker.");
+      setFolderStatus({
+        kind: "error",
+        message: err instanceof Error ? err.message : "Could not open folder picker.",
+      });
     } finally {
       setBrowseBusy(false);
     }
@@ -197,10 +230,13 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
       useKotobaStore.setState((s) => ({
         projects: s.projects.map((p) => (p.id === updated.id ? updated : p)),
       }));
-      setFolderStatus(`Folder access: ${MOUNT_MODE_LABELS[next]}`);
+      setFolderStatus({ kind: "info", message: `Folder access: ${MOUNT_MODE_LABELS[next]}` });
     } catch (err) {
       setMountMode(mountMode);
-      setFolderStatus(err instanceof Error ? err.message : "Could not update mount mode.");
+      setFolderStatus({
+        kind: "error",
+        message: err instanceof Error ? err.message : "Could not update mount mode.",
+      });
     } finally {
       setMountBusy(false);
     }
@@ -216,11 +252,14 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
       if (!ok) {
         // Never report success — or mark the folder mounted — when the backend
         // refused (missing folder, permission error, or no desktop backend).
-        setFolderStatus(`Could not connect folder: ${error ?? "unknown error"}`);
+        setFolderStatus({
+          kind: "error",
+          message: `Could not connect folder: ${error ?? "unknown error"}`,
+        });
         return;
       }
       setMountedPath(path);
-      setFolderStatus("Folder connected and indexed.");
+      setFolderStatus({ kind: "info", message: "Folder connected and indexed." });
     } finally {
       setBusy(null);
     }
@@ -230,7 +269,7 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
     const path = folderPath.trim() || mountedPath;
     if (busy) return;
     if (!path) {
-      setFolderStatus("Enter a local folder path to re-index.");
+      setFolderStatus({ kind: "error", message: "Enter a local folder path to re-index." });
       return;
     }
     setBusy("reindex");
@@ -238,29 +277,40 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
     try {
       const { ok, error } = await invokeProjectCommand('mount_project_folder', { projectId: project.id, path });
       if (!ok) {
-        setFolderStatus(`Could not re-index folder: ${error ?? "unknown error"}`);
+        setFolderStatus({
+          kind: "error",
+          message: `Could not re-index folder: ${error ?? "unknown error"}`,
+        });
         return;
       }
       setMountedPath(path);
-      setFolderStatus("Folder re-indexed.");
+      setFolderStatus({ kind: "info", message: "Folder re-indexed." });
     } finally {
       setBusy(null);
     }
   };
 
   // Load the project's already-indexed knowledge files from the backend.
+  // A failed load is an error with a retry, never a false “no files” empty
+  // state that would hide a broken index behind a calm message.
   useEffect(() => {
     let cancelled = false;
     setKnowledgeFiles([]);
     setKnowledgeStatus(null);
+    setKnowledgeLoadError(null);
     setKnowledgeLoading(true);
     const load = async () => {
-      const { ok, result } = await invokeProjectCommand('list_project_knowledge_files', {
+      const { ok, result, error } = await invokeProjectCommand('list_project_knowledge_files', {
         projectId: project.id,
       });
       if (cancelled) return;
       setKnowledgeLoading(false);
-      if (!ok || !Array.isArray(result)) return;
+      if (!ok || !Array.isArray(result)) {
+        setKnowledgeLoadError(
+          ok ? "The knowledge index returned an unexpected response." : error || "Could not load knowledge files.",
+        );
+        return;
+      }
       setKnowledgeFiles(
         (result as KnowledgeFileRecord[]).map((record) => knowledgeEntryFromRecord(record, "knowledge file")),
       );
@@ -269,7 +319,7 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
     return () => {
       cancelled = true;
     };
-  }, [project.id]);
+  }, [project.id, knowledgeReloadKey]);
 
   const handleKnowledgeFiles = async (fileList: FileList | File[] | null) => {
     if (!fileList || fileList.length === 0 || knowledgeBusy) return;
@@ -429,18 +479,24 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
       data-testid="project-workspace-panel"
       data-project-id={project.id}
       aria-label={`Project workspace for ${project.name}`}
-      className="ap-glass mt-[8px] rounded-[12px] p-[18px]"
+      className="ap-glass mt-[8px] rounded-[var(--radius-card)] p-[18px]"
       style={{ border: "1px solid var(--border)" }}
     >
-      <div className="flex items-center justify-between gap-[12px]">
-        <h2 className="text-[14px] leading-[20px] font-semibold" style={{ color: "var(--ink)" }}>
-          Project Workspace
-        </h2>
+      <div className="flex items-start justify-between gap-[12px]">
+        <div className="min-w-0">
+          <h2 className="text-[14px] leading-[20px] font-semibold" style={{ color: "var(--ink)" }}>
+            Project Workspace
+          </h2>
+          <p className="mt-[1px] text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
+            Local folder, knowledge files, and standing instructions.
+          </p>
+        </div>
         <button
           type="button"
           onClick={onClose}
           aria-label="Close project workspace"
-          className="kt-btn-icon flex h-[28px] w-[28px] items-center justify-center"
+          title="Close"
+          className="kt-btn-icon flex h-[28px] w-[28px] shrink-0 items-center justify-center"
         >
           <X className="h-[14px] w-[14px]" strokeWidth={1.75} />
         </button>
@@ -471,8 +527,8 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
             onChange={(e) => setFolderPath(e.target.value)}
             placeholder="Folder (optional)"
             aria-label="Folder path (optional)"
-            className="min-w-[220px] flex-1 rounded-[8px] px-[10px] py-[8px] text-[13px] leading-[18px] focus:outline-none"
-            style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border)", color: "var(--ink)" }}
+            className="min-w-[220px] flex-1 rounded-[var(--radius-control)] px-[10px] py-[8px] text-[13px] leading-[18px]"
+            style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border-strong)", color: "var(--ink)" }}
           />
           <button
             type="button"
@@ -511,8 +567,8 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
             disabled={mountBusy}
             onChange={(e) => void handleMountModeChange(e.target.value)}
             aria-label="Mount mode"
-            className="h-[34px] rounded-[8px] px-[10px] text-[12.5px] leading-[16px] focus:outline-none"
-            style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border)", color: "var(--ink)" }}
+            className="h-[34px] rounded-[var(--radius-control)] px-[10px] text-[12.5px] leading-[16px]"
+            style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border-strong)", color: "var(--ink)" }}
           >
             <option value="read_only">Read only</option>
             <option value="read_write_no_delete">Edit files (no delete)</option>
@@ -522,15 +578,21 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
             <span className="text-[12px]" style={{ color: "var(--muted)" }}>Saving…</span>
           )}
         </div>
-        {folderStatus && (
-          <p
-            role={folderStatus.startsWith("Could not") ? "alert" : "status"}
-            className="mt-[6px] text-[12px] leading-[16px]"
-            style={{ color: folderStatus.startsWith("Could not") ? "var(--danger)" : "var(--ink-secondary)" }}
-          >
-            {folderStatus}
-          </p>
-        )}
+        {folderStatus &&
+          (folderStatus.kind === "error" ? (
+            <ErrorChip className="mt-[8px]" testId="folder-status">
+              {folderStatus.message}
+            </ErrorChip>
+          ) : (
+            <p
+              role="status"
+              data-testid="folder-status"
+              className="mt-[8px] text-[12px] leading-[16px]"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              {folderStatus.message}
+            </p>
+          ))}
       </div>
 
       <div className="mt-[20px]">
@@ -542,14 +604,15 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
           onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
           onDragLeave={() => setIsDragging(false)}
           onDrop={(e) => { e.preventDefault(); setIsDragging(false); void handleKnowledgeFiles(e.dataTransfer.files); }}
-          className="mt-[8px] rounded-[10px] p-[16px] text-center"
+          className="mt-[8px] rounded-[var(--radius-card)] p-[16px] text-center"
           style={{
             backgroundColor: isDragging ? "var(--surface-hover)" : "var(--surface-solid)",
-            border: "1px dashed var(--border-strong)",
+            border: isDragging ? "1px dashed var(--accent)" : "1px dashed var(--border-strong)",
+            transition: "background-color 120ms ease-out, border-color 120ms ease-out",
           }}
         >
           <p className="text-[12.5px] leading-[18px]" style={{ color: "var(--ink-secondary)" }}>
-            Drag &amp; drop files here, or browse for files
+            {isDragging ? "Drop to index these files" : "Drag & drop files here, or browse for files"}
           </p>
           <p className="mt-[4px] text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
             Supported: .pdf, .docx, .xlsx, .pptx, .csv, .md, .txt
@@ -576,24 +639,71 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
             onChange={(e) => { void handleKnowledgeFiles(e.target.files); e.target.value = ""; }}
           />
         </div>
-        {knowledgeStatus && (
-          <p
-            role={knowledgeStatus.kind === "error" ? "alert" : "status"}
-            data-testid="knowledge-status"
-            className="mt-[8px] text-[12px] leading-[16px]"
-            style={{ color: knowledgeStatus.kind === "error" ? "var(--danger)" : "var(--ink-secondary)" }}
-          >
-            {knowledgeStatus.message}
-          </p>
-        )}
+        {knowledgeStatus &&
+          (knowledgeStatus.kind === "error" ? (
+            <ErrorChip className="mt-[8px]" testId="knowledge-status">
+              {knowledgeStatus.message}
+            </ErrorChip>
+          ) : (
+            <p
+              role="status"
+              data-testid="knowledge-status"
+              className="mt-[8px] text-[12px] leading-[16px]"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              {knowledgeStatus.message}
+            </p>
+          ))}
         {knowledgeLoading ? (
-          <p className="mt-[10px] text-[12px] leading-[16px]" style={{ color: "var(--muted)" }}>
-            Loading files…
-          </p>
+          <div
+            className="mt-[10px] flex flex-col gap-[6px]"
+            aria-hidden="true"
+            data-testid="knowledge-loading"
+          >
+            {[0, 1].map((row) => (
+              <div
+                key={row}
+                className="flex items-center gap-[10px] rounded-[var(--radius-control)] px-[10px] py-[9px]"
+                style={{ border: "1px solid var(--border)" }}
+              >
+                <span className="h-[12px] w-[12px] shrink-0 animate-pulse rounded-[3px]" style={{ backgroundColor: "var(--surface-2)" }} />
+                <span className="h-[8px] flex-1 animate-pulse rounded-full" style={{ backgroundColor: "var(--surface-2)", maxWidth: row === 0 ? "46%" : "32%" }} />
+              </div>
+            ))}
+            <span className="sr-only">Loading knowledge files…</span>
+          </div>
+        ) : knowledgeLoadError ? (
+          <div className="mt-[10px] flex flex-wrap items-center gap-[8px]">
+            <ErrorChip className="min-w-0 flex-1" testId="knowledge-load-error">
+              {knowledgeLoadError}
+            </ErrorChip>
+            <button
+              type="button"
+              onClick={() => setKnowledgeReloadKey((k) => k + 1)}
+              data-testid="knowledge-retry-btn"
+              className="kt-btn-secondary flex h-[30px] shrink-0 items-center gap-[5px] px-[10px] text-[11.5px] leading-[15px] font-medium"
+              style={{ border: "1px solid var(--border-strong)" }}
+            >
+              <RefreshCw className="h-[12px] w-[12px]" strokeWidth={1.85} aria-hidden="true" />
+              <span>Retry</span>
+            </button>
+          </div>
         ) : knowledgeFiles.length === 0 ? (
-          <p className="mt-[10px] text-[12px] leading-[16px]" style={{ color: "var(--muted)" }}>
-            No knowledge files indexed yet.
-          </p>
+          <div
+            data-testid="knowledge-empty"
+            className="mt-[10px] flex items-center gap-[9px] rounded-[var(--radius-control)] px-[11px] py-[9px]"
+            style={{ backgroundColor: "var(--surface-2)", border: "1px dashed var(--border)" }}
+          >
+            <FileText className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} style={{ color: "var(--muted)" }} aria-hidden="true" />
+            <div className="min-w-0">
+              <div className="text-[12px] leading-[16px] font-medium" style={{ color: "var(--ink-secondary)" }}>
+                No knowledge files indexed yet
+              </div>
+              <div className="text-[11px] leading-[15px]" style={{ color: "var(--muted)" }}>
+                Drop a PDF, doc, or sheet above and Kotoba can cite it in this project.
+              </div>
+            </div>
+          </div>
         ) : (
           <ul className="mt-[10px] flex flex-col gap-[6px]">
             {knowledgeFiles.map((entry) => (
@@ -601,7 +711,7 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
                 key={entry.id}
                 data-testid="knowledge-file-item"
                 data-knowledge-id={entry.id}
-                className="flex items-center justify-between gap-[12px] rounded-[8px] px-[10px] py-[8px]"
+                className="flex items-center justify-between gap-[12px] rounded-[var(--radius-control)] px-[10px] py-[8px]"
                 style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border)" }}
               >
                 <div className="flex min-w-0 items-center gap-[8px]">
@@ -641,8 +751,8 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
           placeholder="How should Kotoba work on this project?"
           aria-label="Project custom instructions"
           rows={4}
-          className="mt-[8px] w-full resize-y rounded-[8px] px-[10px] py-[8px] text-[13px] leading-[18px] focus:outline-none"
-          style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border)", color: "var(--ink)" }}
+          className="mt-[8px] w-full resize-y rounded-[var(--radius-control)] px-[10px] py-[8px] text-[13px] leading-[18px]"
+          style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border-strong)", color: "var(--ink)" }}
         />
         {instructionsStatus && (
           <p role="status" className="mt-[6px] text-[12px] leading-[16px]" style={{ color: "var(--muted)" }}>
@@ -713,7 +823,7 @@ const SkillsPanel: React.FC = () => {
   };
 
   return (
-    <section data-testid="skills-panel" aria-label="Reusable Instructions" className="ap-glass mt-[28px] max-w-[740px] rounded-[12px] p-[18px]" style={{ border: "1px solid var(--border)" }}>
+    <section data-testid="skills-panel" aria-label="Reusable Instructions" className="ap-glass mt-[28px] max-w-[740px] rounded-[var(--radius-card)] p-[18px]" style={{ border: "1px solid var(--border)" }}>
       <div className="flex items-baseline justify-between gap-[12px]">
         <h2 className="text-[14px] leading-[20px] font-semibold" style={{ color: "var(--ink)" }}>Reusable Instructions</h2>
         <span className="font-mono-code text-[11.5px]" style={{ color: "var(--muted)" }}>{skills.length} {skills.length === 1 ? "instruction" : "instructions"}</span>
@@ -741,34 +851,55 @@ const SkillsPanel: React.FC = () => {
       {showCreateForm && (
         <form onSubmit={(e) => void handleCreate(e)} className="mt-[10px] flex flex-col gap-[8px]">
           <div className="flex flex-wrap gap-[8px]">
-            <input type="text" data-testid="skill-name-input" value={name} onChange={(e) => setName(e.target.value)} placeholder="Instruction name" aria-label="Instruction name" className="min-w-[160px] flex-1 rounded-[8px] px-[10px] py-[8px] text-[13px] focus:outline-none" style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border)", color: "var(--ink)" }} />
+            <input type="text" data-testid="skill-name-input" value={name} onChange={(e) => setName(e.target.value)} placeholder="Instruction name" aria-label="Instruction name" className="min-w-[160px] flex-1 rounded-[var(--radius-control)] px-[10px] py-[8px] text-[13px]" style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border-strong)", color: "var(--ink)" }} />
           </div>
           {showSlugAdvanced && (
-            <input type="text" data-testid="skill-slug-input" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="Short id (optional)" aria-label="Instruction short id" className="min-w-[140px] w-full rounded-[8px] px-[10px] py-[8px] text-[13px] focus:outline-none" style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border)", color: "var(--ink)" }} />
+            <input type="text" data-testid="skill-slug-input" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="Short id (optional)" aria-label="Instruction short id" className="min-w-[140px] w-full rounded-[var(--radius-control)] px-[10px] py-[8px] text-[13px]" style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border-strong)", color: "var(--ink)" }} />
           )}
           <button type="button" onClick={() => setShowSlugAdvanced((v) => !v)} aria-expanded={showSlugAdvanced} className="w-fit text-[12px] leading-[16px] font-medium underline decoration-[1px] underline-offset-[3px]" style={{ color: "var(--muted)" }}>
             {showSlugAdvanced ? "Hide advanced options" : "Show advanced options"}
           </button>
-          <input type="text" data-testid="skill-description-input" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Description (optional)" aria-label="Instruction description" className="w-full rounded-[8px] px-[10px] py-[8px] text-[13px] focus:outline-none" style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border)", color: "var(--ink)" }} />
-          <textarea data-testid="skill-instructions-input" value={instructions} onChange={(e) => setInstructions(e.target.value)} placeholder="What should Kotoba do?" aria-label="Instruction details" rows={3} className="w-full resize-y rounded-[8px] px-[10px] py-[8px] text-[13px] focus:outline-none" style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border)", color: "var(--ink)" }} />
-          {error && <p role="alert" className="text-[12px]" style={{ color: "var(--danger)" }}>{error}</p>}
+          <input type="text" data-testid="skill-description-input" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Description (optional)" aria-label="Instruction description" className="w-full rounded-[var(--radius-control)] px-[10px] py-[8px] text-[13px]" style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border-strong)", color: "var(--ink)" }} />
+          <textarea data-testid="skill-instructions-input" value={instructions} onChange={(e) => setInstructions(e.target.value)} placeholder="What should Kotoba do?" aria-label="Instruction details" rows={3} className="w-full resize-y rounded-[var(--radius-control)] px-[10px] py-[8px] text-[13px]" style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border-strong)", color: "var(--ink)" }} />
+          {error && <ErrorChip>{error}</ErrorChip>}
           <button type="submit" data-testid="create-skill-btn" disabled={!name.trim() || !instructions.trim() || !effectiveSlug || busy} className="kt-btn-secondary flex h-[34px] w-fit items-center gap-[6px] px-[12px] text-[12.5px] font-medium" style={{ border: "1px solid var(--border-strong)" }}>
             <Plus className="h-[14px] w-[14px]" strokeWidth={2.2} aria-hidden="true" />
             <span>{busy ? "Adding…" : "Add instruction"}</span>
           </button>
         </form>
       )}
-      {!showCreateForm && error && <p role="alert" className="mt-[8px] text-[12px]" style={{ color: "var(--danger)" }}>{error}</p>}
+      {!showCreateForm && error && <ErrorChip className="mt-[8px]">{error}</ErrorChip>}
       {skills.length === 0 ? (
-        <p className="mt-[12px] text-[12px] leading-[16px]" style={{ color: "var(--muted)" }}>None yet — add your first instruction and Kotoba will follow it automatically.</p>
+        <div
+          className="mt-[12px] flex items-center gap-[9px] rounded-[var(--radius-control)] px-[11px] py-[9px]"
+          style={{ backgroundColor: "var(--surface-2)", border: "1px dashed var(--border)" }}
+        >
+          <FileText className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} style={{ color: "var(--muted)" }} aria-hidden="true" />
+          <div className="min-w-0">
+            <div className="text-[12px] leading-[16px] font-medium" style={{ color: "var(--ink-secondary)" }}>
+              No reusable instructions yet
+            </div>
+            <div className="text-[11px] leading-[15px]" style={{ color: "var(--muted)" }}>
+              Add one voice, checklist, or format and Kotoba will follow it automatically.
+            </div>
+          </div>
+        </div>
       ) : (
         <ul className="mt-[12px] flex flex-col gap-[8px]">
           {skills.map((skill) => (
-            <li key={skill.id} data-testid="skill-item" data-skill-id={skill.id} className="flex items-start justify-between gap-[12px] rounded-[8px] px-[10px] py-[8px]" style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border)" }}>
+            <li key={skill.id} data-testid="skill-item" data-skill-id={skill.id} className="flex items-start justify-between gap-[12px] rounded-[var(--radius-control)] px-[10px] py-[8px]" style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border)" }}>
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-[6px]">
                   <span className="truncate text-[13px] font-medium" style={{ color: "var(--ink)" }}>{skill.name}</span>
-                  <span className="text-[11px]" style={{ color: skill.enabled ? "var(--presence)" : "var(--muted)" }}>{skill.enabled ? "enabled" : "disabled"}</span>
+                  <span
+                    className="font-mono-code shrink-0 rounded-[3px] px-[4px] py-[1px] text-[9px] leading-[12px] tracking-[0.08em] uppercase"
+                    style={{
+                      backgroundColor: skill.enabled ? "var(--accent-soft)" : "var(--surface-2)",
+                      color: skill.enabled ? "var(--accent)" : "var(--muted)",
+                    }}
+                  >
+                    {skill.enabled ? "enabled" : "disabled"}
+                  </span>
                 </div>
                 {skill.description && <p className="mt-[2px] truncate text-[12px]" style={{ color: "var(--ink-secondary)" }}>{skill.description}</p>}
                 {skill.instructions && <p className="mt-[2px] line-clamp-2 font-mono-code text-[11px] leading-[15px]" style={{ color: "var(--muted)" }}>{skill.instructions}</p>}
@@ -803,6 +934,10 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
   const [colorMenuOpen, setColorMenuOpen] = useState(false);
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [projectError, setProjectError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [artifactError, setArtifactError] = useState<string | null>(null);
+  const [creatingKind, setCreatingKind] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const colorMenuRef = useRef<HTMLDivElement | null>(null);
@@ -830,11 +965,41 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
     const trimmed = projName.trim();
     if (!trimmed || submitting) return;
     setSubmitting(true);
+    setProjectError(null);
     try {
       await newProject({ name: trimmed, color: projColor });
       setProjName("");
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : "Could not create project.");
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleCreateArtifact = async (kind: string, label: string) => {
+    if (creatingKind) return;
+    setCreatingKind(kind);
+    setArtifactError(null);
+    try {
+      await createNewArtifact({ kind, title: `Untitled ${label}` });
+      setCreateMenuOpen(false);
+    } catch (err) {
+      setArtifactError(err instanceof Error ? err.message : `Could not create ${label}.`);
+    } finally {
+      setCreatingKind(null);
+    }
+  };
+
+  const handleDeleteProject = async (p: { id: string; name: string }) => {
+    setDeleteError(null);
+    try {
+      await removeProject(p.id);
+    } catch (err) {
+      setDeleteError(
+        err instanceof Error
+          ? `Could not delete ${p.name}: ${err.message}`
+          : `Could not delete ${p.name}.`,
+      );
     }
   };
 
@@ -869,7 +1034,7 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
           onSubmit={(e) => void handleCreateProject(e)}
           className="mt-[20px] max-w-[560px]"
         >
-          <div className="ap-glass ap-composer-port flex h-[46px] items-center gap-[8px] rounded-[12px] pl-[10px] pr-[6px]">
+          <div className="ap-glass ap-composer-port flex h-[46px] items-center gap-[8px] rounded-[var(--radius-card)] pr-[6px] pl-[10px]">
             {/* Color Orb Trigger */}
             <div className="relative shrink-0" ref={colorMenuRef}>
               <button
@@ -897,7 +1062,7 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
                 <div
                   role="radiogroup"
                   aria-label="Choose project color"
-                  className="absolute left-0 top-[40px] z-40 flex items-center gap-[6px] rounded-[10px] p-[8px]"
+                  className="absolute top-[40px] left-0 z-40 flex items-center gap-[6px] rounded-[var(--radius-control)] p-[8px]"
                   style={{
                     backgroundColor: "var(--surface-solid)",
                     border: "1px solid var(--border-strong)",
@@ -958,9 +1123,19 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
             <button
               type="submit"
               disabled={!hasName || submitting}
+              aria-busy={submitting}
               className="kt-btn-primary flex h-[32px] shrink-0 items-center gap-[5px] px-[12px] text-[12.5px] leading-[16px] font-semibold"
             >
-              {hasName ? (
+              {submitting ? (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="h-[10px] w-[10px] animate-spin rounded-full"
+                    style={{ border: "1.5px solid var(--accent-btn-ink)", borderTopColor: "transparent" }}
+                  />
+                  <span>Creating…</span>
+                </>
+              ) : hasName ? (
                 <>
                   <Plus className="h-[14px] w-[14px]" strokeWidth={2.2} aria-hidden="true" />
                   <span>Create</span>
@@ -973,14 +1148,32 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
               )}
             </button>
           </div>
+          {projectError && (
+            <ErrorChip className="mt-[8px]" testId="project-create-error">
+              {projectError}
+            </ErrorChip>
+          )}
         </form>
+
+        {deleteError && (
+          <ErrorChip className="mt-[12px] max-w-[560px]" testId="project-delete-error">
+            {deleteError}
+          </ErrorChip>
+        )}
 
         {projects.length === 0 ? (
           <div className="mt-[28px] max-w-[560px]">
             <div
-              className="ap-glass rounded-[12px] p-[22px]"
+              className="ap-glass rounded-[var(--radius-card)] p-[22px]"
               style={{ border: "1px solid var(--border)" }}
             >
+              <span
+                aria-hidden="true"
+                className="mb-[10px] flex h-[30px] w-[30px] items-center justify-center rounded-[var(--radius-control)]"
+                style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
+              >
+                <FolderOpen className="h-[15px] w-[15px]" strokeWidth={1.75} />
+              </span>
               <h2
                 className="text-[16px] leading-[22px] font-semibold tracking-[-0.015em]"
                 style={{ color: "var(--ink)" }}
@@ -1043,7 +1236,7 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
                         setExpandedProjectId(expanded ? null : p.id);
                       }
                     }}
-                    className="ap-glass kt-transition flex h-[52px] cursor-pointer items-center justify-between gap-[12px] rounded-[10px] px-[14px] hover:border-[var(--border-strong)]"
+                    className="ap-glass kt-transition flex h-[52px] cursor-pointer items-center justify-between gap-[12px] rounded-[var(--radius-card)] px-[14px] hover:border-[var(--border-strong)]"
                     style={{ border: "1px solid var(--border)" }}
                   >
                     <div className="flex min-w-0 items-center gap-[12px]">
@@ -1081,11 +1274,11 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
                         onClick={(e) => {
                           e.stopPropagation();
                           if (expanded) setExpandedProjectId(null);
-                          void removeProject(p.id);
+                          void handleDeleteProject(p);
                         }}
                         aria-label={`Delete project ${p.name}`}
                         title="Delete project"
-                        className="kt-btn-icon flex h-[30px] w-[30px] shrink-0 items-center justify-center"
+                        className="kt-btn-icon flex h-[30px] w-[30px] shrink-0 items-center justify-center hover:text-[var(--danger)]"
                       >
                         <Trash2 className="h-[15px] w-[15px]" strokeWidth={1.6} />
                       </button>
@@ -1117,17 +1310,25 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
   return (
     <div className="mx-auto w-full max-w-[920px] px-[28px] pb-[48px] pt-[48px]">
       <div className="mb-[24px] flex flex-wrap items-center justify-between gap-[12px]">
-        <h1
-          className="inline-flex items-baseline gap-[5px] text-[28px] leading-[34px] font-semibold tracking-[-0.025em]"
-          style={{ color: "var(--ink)" }}
-        >
-          <span>Artifacts</span>
+        <div className="flex items-baseline gap-[10px]">
+          <h1
+            className="inline-flex items-baseline gap-[5px] text-[28px] leading-[34px] font-semibold tracking-[-0.025em]"
+            style={{ color: "var(--ink)" }}
+          >
+            <span>Artifacts</span>
+            <span
+              className="inline-block h-[6px] w-[6px] rounded-full"
+              style={{ backgroundColor: "var(--presence-cyan)" }}
+              aria-hidden="true"
+            />
+          </h1>
           <span
-            className="inline-block h-[6px] w-[6px] rounded-full"
-            style={{ backgroundColor: "var(--presence-cyan)" }}
-            aria-hidden="true"
-          />
-        </h1>
+            className="font-mono-code tabular-nums text-[11.5px] leading-[16px]"
+            style={{ color: "var(--muted)" }}
+          >
+            {artifacts.length} {artifacts.length === 1 ? "artifact" : "artifacts"}
+          </span>
+        </div>
 
         <div className="relative">
           <button
@@ -1144,7 +1345,7 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
             <div
               role="menu"
               aria-label="Create new artifact"
-              className="absolute right-0 top-[40px] z-40 w-[184px] rounded-[8px] p-[4px]"
+              className="absolute top-[40px] right-0 z-40 w-[184px] rounded-[var(--radius-control)] p-[4px]"
               style={{
                 backgroundColor: "var(--surface-solid)",
                 border: "1px solid var(--border-strong)",
@@ -1156,20 +1357,22 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
                   key={btn.kind}
                   type="button"
                   role="menuitem"
-                  onClick={() => {
-                    setCreateMenuOpen(false);
-                    void createNewArtifact({
-                      kind: btn.kind,
-                      title: `Untitled ${btn.label}`,
-                    });
-                  }}
-                  className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] leading-[18px] font-medium hover:bg-[var(--surface-hover)]"
+                  disabled={creatingKind !== null}
+                  onClick={() => void handleCreateArtifact(btn.kind, btn.label)}
+                  className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[var(--radius-control)] px-[8px] text-left text-[13px] leading-[18px] font-medium hover:bg-[var(--surface-hover)] disabled:opacity-60"
                   style={{ color: "var(--ink)" }}
                 >
                   <span style={{ color: btn.color }} aria-hidden="true">
                     {btn.icon}
                   </span>
-                  <span>{btn.label}</span>
+                  <span className="min-w-0 flex-1 truncate">{btn.label}</span>
+                  {creatingKind === btn.kind && (
+                    <span
+                      aria-hidden="true"
+                      className="h-[10px] w-[10px] shrink-0 animate-spin rounded-full"
+                      style={{ border: "1.5px solid var(--border-strong)", borderTopColor: "var(--accent)" }}
+                    />
+                  )}
                 </button>
               ))}
             </div>
@@ -1177,11 +1380,24 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
         </div>
       </div>
 
+      {artifactError && (
+        <ErrorChip className="mb-[14px] max-w-[540px]" testId="artifact-create-error">
+          {artifactError}
+        </ErrorChip>
+      )}
+
       {artifacts.length === 0 ? (
         <div
-          className="ap-glass max-w-[540px] rounded-[12px] p-[22px]"
+          className="ap-glass max-w-[540px] rounded-[var(--radius-card)] p-[22px]"
           style={{ border: "1px solid var(--border)" }}
         >
+          <span
+            aria-hidden="true"
+            className="mb-[10px] flex h-[30px] w-[30px] items-center justify-center rounded-[var(--radius-control)]"
+            style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
+          >
+            <FileText className="h-[15px] w-[15px]" strokeWidth={1.75} />
+          </span>
           <h2
             className="text-[16px] leading-[22px] font-semibold tracking-[-0.015em]"
             style={{ color: "var(--ink)" }}
@@ -1192,8 +1408,29 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
             className="mt-[6px] text-[13px] leading-[20px]"
             style={{ color: "var(--ink-secondary)" }}
           >
-            Create a Doc, Slide deck, Sheet, Design, or Whiteboard above to start co-editing with Kotoba.
+            Create a Doc, Slide deck, Sheet, Design, or Whiteboard to start co-editing with Kotoba.
           </p>
+          <div className="mt-[14px] flex flex-wrap items-center gap-[8px]">
+            {createButtons.map((btn) => (
+              <button
+                key={btn.kind}
+                type="button"
+                onClick={() => void handleCreateArtifact(btn.kind, btn.label)}
+                disabled={creatingKind !== null}
+                className="kt-transition inline-flex h-[30px] items-center gap-[7px] rounded-full px-[12px] text-[12px] leading-[16px] font-medium hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] disabled:opacity-60"
+                style={{
+                  backgroundColor: "var(--surface-solid)",
+                  border: "1px solid var(--border)",
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                <span style={{ color: btn.color }} aria-hidden="true">
+                  {btn.icon}
+                </span>
+                <span>{btn.label}</span>
+              </button>
+            ))}
+          </div>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-[12px] sm:grid-cols-2 lg:grid-cols-3">

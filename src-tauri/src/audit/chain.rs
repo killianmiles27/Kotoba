@@ -140,7 +140,11 @@ impl AuditEventInput {
         self
     }
 
-    pub fn with_model(mut self, model_id: impl Into<String>, model_digest: impl Into<String>) -> Self {
+    pub fn with_model(
+        mut self,
+        model_id: impl Into<String>,
+        model_digest: impl Into<String>,
+    ) -> Self {
         self.model_id = Some(model_id.into());
         self.model_digest = Some(model_digest.into());
         self
@@ -389,7 +393,10 @@ pub fn verify_event_chain(
         if event.seq != expected_seq {
             report.fail(
                 Some(event.seq),
-                format!("sequence gap: expected seq {expected_seq}, found {}", event.seq),
+                format!(
+                    "sequence gap: expected seq {expected_seq}, found {}",
+                    event.seq
+                ),
             );
             event_valid = false;
         }
@@ -466,7 +473,10 @@ pub fn verify_event_chain(
             Ok(false) => {
                 report.fail(
                     Some(checkpoint.up_to_seq),
-                    format!("invalid Ed25519 checkpoint signature at seq {}", checkpoint.up_to_seq),
+                    format!(
+                        "invalid Ed25519 checkpoint signature at seq {}",
+                        checkpoint.up_to_seq
+                    ),
                 );
                 checkpoint_valid = false;
             }
@@ -598,7 +608,9 @@ fn validate_optional_text(field: &str, value: Option<&str>) -> Result<(), AuditE
 
 fn validate_text(field: &str, value: &str, required: bool) -> Result<(), AuditError> {
     if required && value.trim().is_empty() {
-        return Err(AuditError::InvalidEvent(format!("{field} must not be empty")));
+        return Err(AuditError::InvalidEvent(format!(
+            "{field} must not be empty"
+        )));
     }
     if value.chars().count() > MAX_TEXT_LEN {
         return Err(AuditError::InvalidEvent(format!(
@@ -656,9 +668,17 @@ fn contains_likely_pii(value: &str) -> bool {
 
     // Labeled numeric identifiers (MRN, patient number, DOB, and similar).
     let digit_count: usize = lower.chars().filter(|c| c.is_ascii_digit()).count();
-    let has_identifier_label = ["ssn", "mrn", "patient", "dob", "birth", "diagnosis", "license"]
-        .iter()
-        .any(|label| lower.contains(label));
+    let has_identifier_label = [
+        "ssn",
+        "mrn",
+        "patient",
+        "dob",
+        "birth",
+        "diagnosis",
+        "license",
+    ]
+    .iter()
+    .any(|label| lower.contains(label));
     has_identifier_label && digit_count >= 6
 }
 
@@ -991,10 +1011,7 @@ impl AuditLedger {
         path: impl AsRef<Path>,
         seed: [u8; ED25519_KEY_BYTES],
     ) -> Result<Self, AuditError> {
-        Self::with_backend_and_key(
-            AuditBackend::Sqlite(path.as_ref().to_path_buf()),
-            seed,
-        )
+        Self::with_backend_and_key(AuditBackend::Sqlite(path.as_ref().to_path_buf()), seed)
     }
 
     pub fn sqlite_with_signing_key_seed(
@@ -1035,10 +1052,7 @@ impl AuditLedger {
     }
 
     /// Convenience constructor using a hex-encoded 32-byte signing key seed.
-    pub fn with_signing_key_hex(
-        backend: AuditBackend,
-        seed_hex: &str,
-    ) -> Result<Self, AuditError> {
+    pub fn with_signing_key_hex(backend: AuditBackend, seed_hex: &str) -> Result<Self, AuditError> {
         let seed = decode_signing_key(seed_hex)?;
         Self::with_backend_and_key(backend, seed)
     }
@@ -1058,7 +1072,14 @@ impl AuditLedger {
     }
 
     fn backend_kind(&self) -> &'static str {
-        match &*self.storage.lock().expect("audit storage mutex poisoned") {
+        // A poisoned audit mutex must not panic the caller: `backend_kind` only
+        // reads a variant tag, and sibling `lock_storage` already maps poison
+        // to `AuditError::LockPoisoned`, so recover the guard here too.
+        let storage = self
+            .storage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*storage {
             AuditStorage::Memory { .. } => "memory",
             AuditStorage::Sqlite(_) => "sqlite",
         }
@@ -1111,7 +1132,10 @@ impl AuditLedger {
 
     /// Alias for [`AuditLedger::append`], useful at call sites that read better
     /// as `append_event(...)`.
-    pub fn append_event(&self, event: impl Into<AuditEventInput>) -> Result<AuditEvent, AuditError> {
+    pub fn append_event(
+        &self,
+        event: impl Into<AuditEventInput>,
+    ) -> Result<AuditEvent, AuditError> {
         self.append(event)
     }
 
@@ -1147,7 +1171,10 @@ impl AuditLedger {
     }
 
     /// Alias for [`AuditLedger::append`].
-    pub fn record_event(&self, event: impl Into<AuditEventInput>) -> Result<AuditEvent, AuditError> {
+    pub fn record_event(
+        &self,
+        event: impl Into<AuditEventInput>,
+    ) -> Result<AuditEvent, AuditError> {
         self.append(event)
     }
 
@@ -1188,12 +1215,8 @@ impl AuditLedger {
             events[up_to_seq as usize - 1].event_hash.clone()
         };
         let timestamp_utc = normalize_timestamp(None)?;
-        let checkpoint = SignedCheckpoint::create(
-            up_to_seq,
-            tip_hash,
-            timestamp_utc,
-            &self.signing_key(),
-        )?;
+        let checkpoint =
+            SignedCheckpoint::create(up_to_seq, tip_hash, timestamp_utc, &self.signing_key())?;
         storage.append_checkpoint(&checkpoint)?;
         Ok(checkpoint)
     }
@@ -1276,8 +1299,7 @@ mod tests {
 
     #[test]
     fn valid_chain_verifies_and_hashes_are_deterministic() {
-        let ledger =
-            AuditLedger::in_memory_with_signing_key_hex(TEST_KEY_HEX).expect("ledger");
+        let ledger = AuditLedger::in_memory_with_signing_key_hex(TEST_KEY_HEX).expect("ledger");
         for label in ["alpha", "beta", "gamma"] {
             ledger.append(test_input(label)).expect("append");
         }
@@ -1290,7 +1312,10 @@ mod tests {
         assert_eq!(None, report.first_invalid_seq);
 
         let events = ledger.events().expect("events");
-        assert_eq!(vec![1, 2, 3], events.iter().map(|e| e.seq).collect::<Vec<_>>());
+        assert_eq!(
+            vec![1, 2, 3],
+            events.iter().map(|e| e.seq).collect::<Vec<_>>()
+        );
         assert_eq!(ZERO_HASH, events[0].prev_hash);
         assert_eq!(events[0].event_hash, events[1].prev_hash);
         assert_eq!(events[1].event_hash, events[2].prev_hash);
@@ -1302,8 +1327,7 @@ mod tests {
         }
 
         // Same inputs + same explicit timestamps produce byte-identical hashes.
-        let replica =
-            AuditLedger::in_memory_with_signing_key_hex(TEST_KEY_HEX).expect("replica");
+        let replica = AuditLedger::in_memory_with_signing_key_hex(TEST_KEY_HEX).expect("replica");
         for label in ["alpha", "beta", "gamma"] {
             replica.append(test_input(label)).expect("replica append");
         }
@@ -1317,8 +1341,8 @@ mod tests {
     #[test]
     fn tampered_sqlite_event_is_detected() {
         let path = TempPath::new("sqlite");
-        let ledger = AuditLedger::sqlite_with_signing_key_hex(&path.0, TEST_KEY_HEX)
-            .expect("sqlite ledger");
+        let ledger =
+            AuditLedger::sqlite_with_signing_key_hex(&path.0, TEST_KEY_HEX).expect("sqlite ledger");
         for label in ["alpha", "beta", "gamma"] {
             ledger.append(test_input(label)).expect("append");
         }
@@ -1338,7 +1362,10 @@ mod tests {
         assert!(!report.valid, "tampering must be detected");
         assert_eq!(Some(2), report.first_invalid_seq);
         assert!(
-            report.errors.iter().any(|error| error.contains("event_hash mismatch")),
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("event_hash mismatch")),
             "errors: {:?}",
             report.errors
         );
@@ -1348,8 +1375,8 @@ mod tests {
     #[test]
     fn sequence_gap_is_detected() {
         let path = TempPath::new("sqlite");
-        let ledger = AuditLedger::sqlite_with_signing_key_hex(&path.0, TEST_KEY_HEX)
-            .expect("sqlite ledger");
+        let ledger =
+            AuditLedger::sqlite_with_signing_key_hex(&path.0, TEST_KEY_HEX).expect("sqlite ledger");
         for label in ["alpha", "beta", "gamma"] {
             ledger.append(test_input(label)).expect("append");
         }
@@ -1360,55 +1387,47 @@ mod tests {
 
         let report = ledger.verify_chain().expect("verify");
         assert!(!report.valid);
-        assert!(report.errors.iter().any(|error| error.contains("sequence gap")));
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| error.contains("sequence gap")));
     }
 
     #[test]
     fn ed25519_checkpoint_signature_verifies_and_rejects_tampering() {
-        let ledger =
-            AuditLedger::in_memory_with_signing_key_hex(TEST_KEY_HEX).expect("ledger");
+        let ledger = AuditLedger::in_memory_with_signing_key_hex(TEST_KEY_HEX).expect("ledger");
         ledger.append(test_input("alpha")).expect("append");
         ledger.append(test_input("beta")).expect("append");
         let checkpoint = ledger.checkpoint().expect("checkpoint");
 
         assert!(checkpoint.verify_signature().expect("signature"));
-        assert!(
-            checkpoint
-                .verify_signature_with_public_key(ledger.public_key_hex())
-                .expect("trusted key verification")
-        );
+        assert!(checkpoint
+            .verify_signature_with_public_key(ledger.public_key_hex())
+            .expect("trusted key verification"));
         let other_key = SigningKey::from_bytes(&decode_signing_key(OTHER_KEY_HEX).expect("key"));
         let other_public = hex::encode(other_key.verifying_key().to_bytes());
-        assert!(
-            !checkpoint
-                .verify_signature_with_public_key(&other_public)
-                .expect("wrong key verification")
-        );
+        assert!(!checkpoint
+            .verify_signature_with_public_key(&other_public)
+            .expect("wrong key verification"));
 
         let mut tampered = checkpoint.clone();
         tampered.tip_hash = sha256_hex("forged-tip");
-        assert!(
-            !tampered
-                .verify_signature_with_public_key(ledger.public_key_hex())
-                .expect("tampered signature verification")
-        );
+        assert!(!tampered
+            .verify_signature_with_public_key(ledger.public_key_hex())
+            .expect("tampered signature verification"));
 
         let events = ledger.events().expect("events");
         let report = verify_event_chain(&events, &[tampered], Some(ledger.public_key_hex()));
         assert!(!report.valid);
         assert_eq!(0, report.checkpoints_verified);
-        assert!(
-            report
-                .errors
-                .iter()
-                .any(|error| error.contains("checkpoint tip mismatch"))
-        );
-        assert!(
-            report
-                .errors
-                .iter()
-                .any(|error| error.contains("invalid Ed25519"))
-        );
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| error.contains("checkpoint tip mismatch")));
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| error.contains("invalid Ed25519")));
     }
 
     #[test]
@@ -1420,10 +1439,12 @@ mod tests {
             ledger.append(test_input("alpha")).expect("append");
             ledger.append(test_input("beta")).expect("append");
         }
-        let reopened = AuditLedger::sqlite_with_signing_key_hex(&path.0, TEST_KEY_HEX)
-            .expect("reopen ledger");
+        let reopened =
+            AuditLedger::sqlite_with_signing_key_hex(&path.0, TEST_KEY_HEX).expect("reopen ledger");
         assert_eq!(2, reopened.len().expect("len"));
-        reopened.append(test_input("gamma")).expect("append after reopen");
+        reopened
+            .append(test_input("gamma"))
+            .expect("append after reopen");
         let report = reopened.verify_chain().expect("verify");
         assert!(report.valid, "errors: {:?}", report.errors);
         assert_eq!(3, report.events_verified);
@@ -1431,8 +1452,7 @@ mod tests {
 
     #[test]
     fn raw_payloads_and_pii_are_rejected() {
-        let ledger =
-            AuditLedger::in_memory_with_signing_key_hex(TEST_KEY_HEX).expect("ledger");
+        let ledger = AuditLedger::in_memory_with_signing_key_hex(TEST_KEY_HEX).expect("ledger");
 
         let mut email_actor = test_input("alpha");
         email_actor.actor_id = "alice@example.com".to_string();
@@ -1474,8 +1494,7 @@ mod tests {
 
     #[test]
     fn empty_chain_verifies() {
-        let ledger =
-            AuditLedger::in_memory_with_signing_key_hex(TEST_KEY_HEX).expect("ledger");
+        let ledger = AuditLedger::in_memory_with_signing_key_hex(TEST_KEY_HEX).expect("ledger");
         let report = ledger.verify_chain().expect("verify");
         assert!(report.valid);
         assert_eq!(0, report.events_verified);

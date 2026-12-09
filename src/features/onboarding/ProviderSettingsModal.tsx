@@ -16,7 +16,6 @@ import {
 } from "../../lib/ipc";
 import type { LocalAiProgressEvent, LocalAiStatus } from "../../lib/types";
 import { KotobaLogo } from "../../theme/KotobaLogo";
-import { useActiveTheme } from "../../theme/useActiveTheme";
 import { ThemesPanel } from "./ThemesPanel";
 import { WebSearchPanel } from "./WebSearchPanel";
 import { useDialogFocus } from "../../lib/useDialogFocus";
@@ -84,7 +83,7 @@ function Segmented<T extends string>({
       <div
         role="group"
         aria-label={label}
-        className="relative flex items-center gap-[1px] rounded-[5px] p-[2px]"
+        className="relative flex items-center gap-[1px] rounded-[var(--radius-control)] p-[2px]"
         style={{
           backgroundColor: "var(--surface-2)",
           border: "1px solid var(--border)",
@@ -99,7 +98,7 @@ function Segmented<T extends string>({
               onClick={() => onChange(option.value)}
               aria-pressed={active}
               title={option.title}
-              className="kt-transition relative flex h-[22px] items-center rounded-[3px] px-[8px]"
+              className="kt-transition relative flex h-[22px] items-center rounded-[3px] px-[8px] hover:bg-[var(--surface-hover)]"
               style={{
                 fontSize: "11px",
                 lineHeight: "14px",
@@ -133,7 +132,7 @@ function Segmented<T extends string>({
               {active && (
                 <span
                   className="relative ml-[5px] h-[4px] w-[4px] rounded-full"
-                  style={{ backgroundColor: "var(--presence-cyan)" }}
+                  style={{ backgroundColor: "var(--accent)" }}
                   aria-hidden="true"
                 />
               )}
@@ -147,6 +146,75 @@ function Segmented<T extends string>({
 
 type SettingsTab = "general" | "providers" | "themes" | "memory" | "search" | "scheduled" | "autonomy" | "mcp";
 
+interface SwitchProps {
+  id?: string;
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+  describedBy?: string;
+  testId?: string;
+}
+
+/**
+ * Tactile switch: a real SR-only checkbox drives the painted track, so the
+ * whole label toggles, keyboard focus lands on the input, and assistive tech
+ * still gets a checkbox instead of a decoration.
+ */
+const Switch: React.FC<SwitchProps> = ({ id, checked, onChange, label, describedBy, testId }) => (
+  <label data-testid={testId} className="flex shrink-0 cursor-pointer items-center gap-[8px]" title={label}>
+    <input
+      id={id}
+      type="checkbox"
+      className="peer sr-only"
+      checked={checked}
+      onChange={(e) => onChange(e.target.checked)}
+      aria-label={label}
+      aria-describedby={describedBy}
+    />
+    <span
+      aria-hidden="true"
+      className="relative flex h-[20px] w-[34px] items-center rounded-full px-[3px] transition-colors peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-[var(--focus-ring)]"
+      style={{
+        backgroundColor: checked ? "var(--accent-btn)" : "var(--surface-2)",
+        border: checked ? "1px solid var(--accent-btn)" : "1px solid var(--border-strong)",
+        justifyContent: checked ? "flex-end" : "flex-start",
+      }}
+    >
+      <span
+        className="h-[14px] w-[14px] rounded-full"
+        style={{ backgroundColor: checked ? "var(--accent-btn-ink)" : "var(--muted)" }}
+      />
+    </span>
+    <span
+      className="shrink-0 text-[11.5px] leading-[15px] font-medium"
+      style={{ color: "var(--ink-secondary)" }}
+    >
+      {checked ? "On" : "Off"}
+    </span>
+  </label>
+);
+
+/** Quiet, centered empty state shared by the settings panels. */
+const EmptyPanel: React.FC<{ icon: React.ReactNode; title: string; hint: string }> = ({ icon, title, hint }) => (
+  <div
+    className="flex flex-1 flex-col items-center justify-center gap-[8px] px-[12px] py-[24px] text-center"
+    style={{ borderTop: "1px solid var(--border)" }}
+  >
+    <span
+      aria-hidden="true"
+      className="flex h-[30px] w-[30px] items-center justify-center rounded-full"
+      style={{ backgroundColor: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--muted)" }}
+    >
+      {icon}
+    </span>
+    <div className="min-w-0">
+      <p className="text-[12.5px] leading-[18px] font-medium" style={{ color: "var(--ink-secondary)" }}>{title}</p>
+      <p className="mt-[2px] text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>{hint}</p>
+    </div>
+  </div>
+);
+
+/** Constant-layout tab ids: plain strings, no motion-library layout projection. */
 const SETTINGS_TABS: { id: SettingsTab; label: string; testId: string }[] = [
   { id: "general", label: "General", testId: "settings-tab-general" },
   { id: "providers", label: "AI Models", testId: "settings-tab-providers" },
@@ -432,9 +500,9 @@ const LocalAiCard: React.FC = () => {
   const transfer = localAiTransferText(progress);
   const stageLabel = progress?.label ?? (status?.update_available ? "Updating Local AI…" : "Preparing Local AI…");
   const pill = downloading
-    ? { label: status?.update_available ? "Updating" : "Setting up", color: "var(--presence-cyan)" }
+    ? { label: status?.update_available ? "Updating" : "Setting up", color: "var(--accent)" }
     : status?.starting
-    ? { label: "Waking up…", color: "var(--presence-cyan)" }
+    ? { label: "Waking up…", color: "var(--accent)" }
     : status?.running
       ? { label: "Active", color: "var(--presence-mint)" }
       : { label: "Ready · Sleeps when idle", color: "var(--muted)" };
@@ -444,7 +512,7 @@ const LocalAiCard: React.FC = () => {
     return (
       <div
         data-testid="local-ai-card-unavailable"
-        className="mb-[14px] flex shrink-0 items-start gap-[8px] rounded-[8px] px-[12px] py-[10px]"
+        className="mb-[14px] flex shrink-0 items-start gap-[8px] rounded-[var(--radius-card)] px-[12px] py-[10px]"
         style={{ backgroundColor: "var(--surface-2)", border: "1px solid var(--border)" }}
       >
         <Lock
@@ -475,7 +543,7 @@ const LocalAiCard: React.FC = () => {
         <span
           aria-hidden="true"
           className="h-[10px] w-[10px] animate-spin rounded-full"
-          style={{ border: "1.5px solid var(--border-strong)", borderTopColor: "var(--presence-cyan)" }}
+          style={{ border: "1.5px solid var(--border-strong)", borderTopColor: "var(--accent)" }}
         />
         Built-in Local AI · checking this PC…
       </div>
@@ -485,12 +553,12 @@ const LocalAiCard: React.FC = () => {
   return (
     <div
       data-testid="local-ai-card"
-      className="mb-[14px] shrink-0 rounded-[8px] px-[12px] py-[11px]"
+      className="mb-[14px] shrink-0 rounded-[var(--radius-card)] px-[12px] py-[11px]"
       style={{ backgroundColor: "var(--surface-2)", border: "1px solid var(--border)" }}
     >
       <div className="flex items-start gap-[8px]">
         <span
-          className="mt-[1px] flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[5px]"
+          className="mt-[1px] flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[var(--radius-control)]"
           style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
           aria-hidden="true"
         >
@@ -659,7 +727,7 @@ const LocalAiCard: React.FC = () => {
                   className="h-full rounded-full"
                   style={{
                     width: `${percent}%`,
-                    backgroundColor: "var(--presence-cyan)",
+                    backgroundColor: "var(--accent)",
                     transition: "width 180ms ease",
                   }}
                 />
@@ -684,11 +752,11 @@ const LocalAiCard: React.FC = () => {
             <p
               role="alert"
               data-testid="local-ai-error"
-              className="mt-[8px] overflow-hidden rounded-[5px] px-[9px] py-[7px] text-[11px] leading-[16px]"
+              className="mt-[8px] overflow-hidden rounded-[var(--radius-control)] px-[9px] py-[7px] text-[11px] leading-[16px]"
               style={{
                 backgroundColor: "var(--danger-bg)",
                 color: "var(--danger)",
-                borderLeft: "2px solid var(--danger)",
+                border: "1px solid color-mix(in srgb, var(--danger) 42%, transparent)",
               }}
             >
               {error ?? localAiSetupMessage(status.last_error)}
@@ -802,7 +870,7 @@ const MemoryPanel: React.FC = () => {
       <div className="mb-[12px] flex flex-wrap items-start justify-between gap-[8px]">
         <div className="min-w-0">
           <div className="flex items-center gap-[7px]">
-            <Brain className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} style={{ color: "var(--presence-cyan)" }} aria-hidden="true" />
+            <Brain className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} style={{ color: "var(--accent)" }} aria-hidden="true" />
             <div className="text-[14px] leading-[20px] font-semibold" style={{ color: "var(--ink)" }}>Memory</div>
             <span className="font-mono-code tabular-nums text-[10px] leading-[14px] tracking-[0.12em] uppercase" style={{ color: "var(--muted)" }}>
               {String(memories.length).padStart(2, "0")} NOTES
@@ -830,16 +898,17 @@ const MemoryPanel: React.FC = () => {
       </div>
 
       {error && (
-        <div role="alert" className="mb-[10px] rounded-[5px] px-[10px] py-[8px] text-[12px] leading-[17px]" style={{ backgroundColor: "var(--danger-bg)", color: "var(--danger)", borderLeft: "2px solid var(--danger)" }}>
+        <div role="alert" className="mb-[10px] rounded-[var(--radius-control)] px-[10px] py-[8px] text-[12px] leading-[17px]" style={{ backgroundColor: "var(--danger-bg)", color: "var(--danger)", border: "1px solid color-mix(in srgb, var(--danger) 42%, transparent)" }}>
           {error}
         </div>
       )}
 
       {memories.length === 0 ? (
-        <div className="flex flex-1 flex-col items-center justify-center gap-[6px] px-[12px] text-center" style={{ borderTop: "1px solid var(--border)" }}>
-          <p className="text-[12.5px] leading-[18px]" style={{ color: "var(--ink-secondary)" }}>No memories yet.</p>
-          <p className="text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>Add one above and Kotoba will carry it across sessions.</p>
-        </div>
+        <EmptyPanel
+          icon={<Brain className="h-[14px] w-[14px]" strokeWidth={1.75} />}
+          title="No memories yet"
+          hint="Add one above and Kotoba will carry it across sessions."
+        />
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto" style={{ borderTop: "1px solid var(--border)" }}>
           {memories.map((m) => (
@@ -940,7 +1009,7 @@ const McpPanel: React.FC = () => {
       <div className="mb-[12px] flex flex-wrap items-start justify-between gap-[8px]">
         <div className="min-w-0">
           <div className="flex items-center gap-[7px]">
-            <Plug className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} style={{ color: "var(--presence-cyan)" }} aria-hidden="true" />
+            <Plug className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} style={{ color: "var(--accent)" }} aria-hidden="true" />
             <div className="text-[14px] leading-[20px] font-semibold" style={{ color: "var(--ink)" }}>MCP servers</div>
             <span className="font-mono-code tabular-nums text-[10px] leading-[14px] tracking-[0.12em] uppercase" style={{ color: "var(--muted)" }}>
               {mcpServers.filter((s) => s.enabled).length} active
@@ -972,16 +1041,17 @@ const McpPanel: React.FC = () => {
       </div>
 
       {error && (
-        <div role="alert" className="mb-[10px] rounded-[5px] px-[10px] py-[8px] text-[12px] leading-[17px]" style={{ backgroundColor: "var(--danger-bg)", color: "var(--danger)", borderLeft: "2px solid var(--danger)" }}>
+        <div role="alert" className="mb-[10px] rounded-[var(--radius-control)] px-[10px] py-[8px] text-[12px] leading-[17px]" style={{ backgroundColor: "var(--danger-bg)", color: "var(--danger)", border: "1px solid color-mix(in srgb, var(--danger) 42%, transparent)" }}>
           {error}
         </div>
       )}
 
       {mcpServers.length === 0 ? (
-        <div className="flex flex-1 flex-col items-center justify-center gap-[6px] px-[12px] text-center" style={{ borderTop: "1px solid var(--border)" }}>
-          <p className="text-[12.5px] leading-[18px]" style={{ color: "var(--ink-secondary)" }}>No MCP servers connected.</p>
-          <p className="text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>Add a server above, then Probe Health to verify it.</p>
-        </div>
+        <EmptyPanel
+          icon={<Plug className="h-[14px] w-[14px]" strokeWidth={1.75} />}
+          title="No MCP servers connected"
+          hint="Add a server above, then Probe Health to verify it."
+        />
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto" style={{ borderTop: "1px solid var(--border)" }}>
           {mcpServers.map((server) => {
@@ -1102,7 +1172,7 @@ const ScheduledPanel: React.FC = () => {
       <div className="mb-[12px] flex flex-wrap items-start justify-between gap-[8px]">
         <div className="min-w-0">
           <div className="flex items-center gap-[7px]">
-            <CalendarClock className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} style={{ color: "var(--presence-cyan)" }} aria-hidden="true" />
+            <CalendarClock className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} style={{ color: "var(--accent)" }} aria-hidden="true" />
             <div className="text-[14px] leading-[20px] font-semibold" style={{ color: "var(--ink)" }}>Scheduled tasks</div>
             <span className="font-mono-code tabular-nums text-[10px] leading-[14px] tracking-[0.12em] uppercase" style={{ color: "var(--muted)" }}>
               {scheduledTasks.filter((t) => t.enabled).length} active
@@ -1147,16 +1217,17 @@ const ScheduledPanel: React.FC = () => {
       </div>
 
       {error && (
-        <div role="alert" className="mb-[10px] rounded-[5px] px-[10px] py-[8px] text-[12px] leading-[17px]" style={{ backgroundColor: "var(--danger-bg)", color: "var(--danger)", borderLeft: "2px solid var(--danger)" }}>
+        <div role="alert" className="mb-[10px] rounded-[var(--radius-control)] px-[10px] py-[8px] text-[12px] leading-[17px]" style={{ backgroundColor: "var(--danger-bg)", color: "var(--danger)", border: "1px solid color-mix(in srgb, var(--danger) 42%, transparent)" }}>
           {error}
         </div>
       )}
 
       {scheduledTasks.length === 0 ? (
-        <div className="flex flex-1 flex-col items-center justify-center gap-[6px] px-[12px] text-center" style={{ borderTop: "1px solid var(--border)" }}>
-          <p className="text-[12.5px] leading-[18px]" style={{ color: "var(--ink-secondary)" }}>No scheduled tasks yet.</p>
-          <p className="text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>Pick a preset or write a cron expression above.</p>
-        </div>
+        <EmptyPanel
+          icon={<CalendarClock className="h-[14px] w-[14px]" strokeWidth={1.75} />}
+          title="No scheduled tasks yet"
+          hint="Pick a preset or write a cron expression above."
+        />
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto" style={{ borderTop: "1px solid var(--border)" }}>
           {scheduledTasks.map((task) => (
@@ -1274,7 +1345,7 @@ const AutonomyPanel: React.FC = () => {
       <div className="mb-[12px] flex flex-wrap items-start justify-between gap-[8px]">
         <div className="min-w-0">
           <div className="flex items-center gap-[7px]">
-            <Sparkles className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} style={{ color: "var(--presence-cyan)" }} aria-hidden="true" />
+            <Sparkles className="h-[14px] w-[14px] shrink-0" strokeWidth={1.75} style={{ color: "var(--accent)" }} aria-hidden="true" />
             <div className="text-[14px] leading-[20px] font-semibold" style={{ color: "var(--ink)" }}>Permissions</div>
             <span className="font-mono-code text-[10px] leading-[14px] tracking-[0.12em] uppercase" style={{ color: "var(--muted)" }}>
               {loading ? "loading…" : saving ? "saving…" : savedNote ? savedNote : "changes save immediately"}
@@ -1287,7 +1358,7 @@ const AutonomyPanel: React.FC = () => {
       </div>
 
       {error && (
-        <div role="alert" className="mb-[10px] rounded-[5px] px-[10px] py-[8px] text-[12px] leading-[17px]" style={{ backgroundColor: "var(--danger-bg)", color: "var(--danger)", borderLeft: "2px solid var(--danger)" }}>
+        <div role="alert" className="mb-[10px] rounded-[var(--radius-control)] px-[10px] py-[8px] text-[12px] leading-[17px]" style={{ backgroundColor: "var(--danger-bg)", color: "var(--danger)", border: "1px solid color-mix(in srgb, var(--danger) 42%, transparent)" }}>
           {error}
         </div>
       )}
@@ -1304,14 +1375,14 @@ const AutonomyPanel: React.FC = () => {
               data-testid={`autonomy-option-${option.value}`}
               onClick={() => void handleSelect(option.value)}
               disabled={loading || saving}
-              className="kt-transition flex w-full items-start gap-[10px] rounded-[8px] px-[12px] py-[10px] text-left"
+              className="kt-transition flex w-full items-start gap-[10px] rounded-[var(--radius-card)] px-[12px] py-[10px] text-left"
               style={{
                 backgroundColor: active ? "var(--surface-hover)" : "var(--bg-elevated)",
                 border: active ? "1px solid var(--border-strong)" : "1px solid var(--border)",
               }}
             >
               <span className="mt-[2px] flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full" style={{ border: active ? "2px solid var(--presence-cyan)" : "2px solid var(--border-strong)" }} aria-hidden="true">
-                {active && <span className="h-[7px] w-[7px] rounded-full" style={{ backgroundColor: "var(--presence-cyan)" }} />}
+                {active && <span className="h-[7px] w-[7px] rounded-full" style={{ backgroundColor: "var(--accent)" }} />}
               </span>
               <span className="min-w-0 flex-1">
                 <span className="flex flex-wrap items-center gap-[7px]">
@@ -1350,7 +1421,6 @@ const GeneralPanel: React.FC = () => {
   const updateStatus = useKotobaStore((s) => s.updateStatus);
   const checkForUpdates = useKotobaStore((s) => s.checkForUpdates);
   const installAvailableUpdate = useKotobaStore((s) => s.installAvailableUpdate);
-  const activeTheme = useActiveTheme();
   const [customInstructions, setCustomInstructions] = useState("");
   const [instructionsLoading, setInstructionsLoading] = useState(true);
   const [instructionsError, setInstructionsError] = useState<string | null>(null);
@@ -1394,13 +1464,13 @@ const GeneralPanel: React.FC = () => {
               void setSetting("custom_instructions", customInstructions).catch((error: unknown) => setInstructionsError(errMsg(error)));
             }}
             rows={3}
-            className="mt-[8px] w-full resize-y rounded-[6px] p-[10px] text-[13px]"
-            style={{ backgroundColor: "var(--bg-elevated)", border: "1px solid var(--border)", color: "var(--ink)" }}
+            className="mt-[8px] w-full resize-y rounded-[var(--radius-control)] p-[10px] text-[13px]"
+            style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border-strong)", color: "var(--ink)" }}
           />
-          {instructionsError && <p role="alert" className="mt-[4px] text-[12px]" style={{ color: "var(--danger)" }}>{instructionsError}</p>}
+          {instructionsError && <p role="alert" className="mt-[4px] flex items-start gap-[6px] text-[12px]" style={{ color: "var(--danger)" }}>{instructionsError}</p>}
         </div>
 
-        <div data-testid="update-check-card" className="mb-[18px] rounded-[10px] p-[16px]" style={{ backgroundColor: "var(--bg-elevated)", border: "1px solid var(--border)" }}>
+        <div data-testid="update-check-card" className="mb-[18px] rounded-[var(--radius-card)] p-[16px]" style={{ backgroundColor: "var(--bg-elevated)", border: "1px solid var(--border)" }}>
           <div className="flex flex-wrap items-start justify-between gap-x-[12px] gap-y-[8px]">
             <div className="min-w-[220px] flex-1">
               <div style={rowTitle}>App Updates (Stable)</div>
@@ -1443,7 +1513,7 @@ const GeneralPanel: React.FC = () => {
           </div>
           <Segmented
             label="Mode"
-            layoutId="apsis-appearance-mode"
+            layoutId="kotoba-appearance-mode"
             value={colorMode}
             testId="appearance-mode-toggle"
             options={[
@@ -1461,7 +1531,7 @@ const GeneralPanel: React.FC = () => {
           </div>
           <Segmented
             label="Preview"
-            layoutId="apsis-appearance-preview"
+            layoutId="kotoba-appearance-preview"
             value={previewMode}
             testId="preview-mode-toggle"
             options={[
@@ -1472,7 +1542,7 @@ const GeneralPanel: React.FC = () => {
               },
               {
                 value: "themed",
-                label: activeTheme.id === "apsis" ? "Kotoba themed" : "Theme matched",
+                label: "Kotoba themed",
                 title: "Theme studio canvases in Kotoba dark mode",
               },
             ]}
@@ -1482,22 +1552,16 @@ const GeneralPanel: React.FC = () => {
 
         <div className="flex flex-wrap items-center justify-between gap-x-[16px] gap-y-[8px] py-[18px]" style={{ borderTop: "1px solid var(--border)" }}>
           <div className="min-w-[220px] flex-1">
-            <label htmlFor="composer-wren-toggle" style={rowTitle}>Composer wren</label>
-            <div id="composer-wren-description" className="mt-[2px]" style={rowSub}>Show a little bird above the message box that reacts as you work.</div>
+            <label htmlFor="composer-companion-toggle" style={rowTitle}>Composer companion</label>
+            <div id="composer-companion-description" className="mt-[2px]" style={rowSub}>Show the little bird above the message box that reacts as you work.</div>
           </div>
-          <div className="flex shrink-0 items-center gap-[8px]">
-            <input
-              id="composer-wren-toggle"
-              type="checkbox"
-              checked={showComposerWren}
-              onChange={(e) => setShowComposerWren(e.target.checked)}
-              aria-describedby="composer-wren-description"
-              style={{ accentColor: "var(--accent)", width: 14, height: 14 }}
-            />
-            <span aria-hidden="true" className="shrink-0 text-[11.5px] leading-[15px] font-medium" style={{ color: "var(--ink-secondary)" }}>
-              {showComposerWren ? "On" : "Off"}
-            </span>
-          </div>
+          <Switch
+            id="composer-companion-toggle"
+            checked={showComposerWren}
+            onChange={setShowComposerWren}
+            label="Show the composer companion bird"
+            describedBy="composer-companion-description"
+          />
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-x-[16px] gap-y-[8px] py-[18px]" style={{ borderTop: "1px solid var(--border)" }}>
@@ -1505,18 +1569,12 @@ const GeneralPanel: React.FC = () => {
             <div style={rowTitle}>Show speed pill</div>
             <div className="mt-[2px]" style={rowSub}>Show how fast replies are writing beside the model picker.</div>
           </div>
-          <label data-testid="show-tps-toggle" className="flex shrink-0 cursor-pointer items-center gap-[8px]" title="Show live generation speed next to the model">
-            <input
-              type="checkbox"
-              checked={showTps}
-              onChange={(e) => void setShowTps(e.target.checked)}
-              aria-label="Show live generation speed (tokens per second)"
-              style={{ accentColor: "var(--accent)", width: 14, height: 14 }}
-            />
-            <span className="shrink-0 text-[11.5px] leading-[15px] font-medium" style={{ color: "var(--ink-secondary)" }}>
-              {showTps ? "On" : "Off"}
-            </span>
-          </label>
+          <Switch
+            testId="show-tps-toggle"
+            checked={showTps}
+            onChange={(next) => void setShowTps(next)}
+            label="Show live generation speed (tokens per second)"
+          />
         </div>
       </div>
     </div>
@@ -1525,8 +1583,8 @@ const GeneralPanel: React.FC = () => {
 
 /**
  * Provider & model instrument — crisp opaque Settings shell (no glass blur,
- * no motion-library overhead). Skin-aware: Apsis-only chrome (rim tick,
- * Dark/Light + Background texture labels) only renders for Apsis themes.
+ * no motion-library overhead), trimmed in the active binder accent so Settings
+ * reads as one more tab in the binder rather than a separate app.
  */
 const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
   open,
@@ -1548,8 +1606,6 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
   const bulkToggleModels = useKotobaStore((s) => s.bulkToggleModels);
   const defaultModelId = useKotobaStore((s) => s.defaultModelId);
   const setDefaultModel = useKotobaStore((s) => s.setDefaultModel);
-  const activeTheme = useActiveTheme();
-  const isApsisTheme = activeTheme.id === "apsis";
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTabValue);
@@ -1771,7 +1827,7 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
             <div
               ref={panelRef}
               tabIndex={-1}
-              className="relative z-[61] flex h-[min(640px,calc(100vh-48px))] w-full max-w-[900px] flex-col overflow-hidden rounded-[14px]"
+              className="relative z-[61] flex h-[min(640px,calc(100vh-48px))] w-full max-w-[900px] flex-col overflow-hidden rounded-[var(--radius-modal)]"
               style={{
                 backgroundColor: "var(--surface-solid)",
                 border: "1px solid var(--border-strong)",
@@ -1779,14 +1835,12 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                 fontSize: "13px",
               }}
             >
-              {/* Apsis-only rim tick (30px cyan bar) — omitted for every other skin */}
-              {isApsisTheme && (
-                <span
-                  aria-hidden="true"
-                  className="pointer-events-none absolute top-0 left-[20px] h-[2px] w-[30px]"
-                  style={{ backgroundColor: "var(--presence-cyan)" }}
-                />
-              )}
+              {/* Binder rim tick — the same 2px accent used by every shell dialog */}
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute top-0 left-[20px] h-[2px] w-[30px]"
+                style={{ backgroundColor: "var(--accent)" }}
+              />
 
               {/* Single 50px modal header */}
               <div
@@ -1866,7 +1920,7 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                         tabIndex={active ? 0 : -1}
                         data-testid={tab.testId}
                         onClick={() => setActiveTab(tab.id)}
-                        className="flex h-[32px] w-auto shrink-0 items-center gap-[6px] rounded-[7px] px-[10px] text-left whitespace-nowrap sm:w-full"
+                        className="relative flex h-[32px] w-auto shrink-0 items-center gap-[6px] rounded-[var(--radius-control)] px-[10px] text-left whitespace-nowrap hover:bg-[var(--surface-hover)] sm:w-full"
                         style={{
                           backgroundColor: active ? "var(--surface-hover)" : "transparent",
                           color: active ? "var(--ink)" : "var(--muted)",
@@ -1875,6 +1929,13 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                           fontWeight: active ? 600 : 500,
                         }}
                       >
+                        {active && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute top-[7px] bottom-[7px] left-0 hidden w-[2px] rounded-[1px] sm:block"
+                            style={{ backgroundColor: "var(--accent)" }}
+                          />
+                        )}
                         <span className="min-w-0 flex-1 truncate">{tab.label}</span>
                         {count !== null && count > 0 && (
                           <span className="font-mono-code tabular-nums shrink-0 rounded-[3px] px-[4px] py-[1px] text-[9.5px] leading-[12px]" style={{ backgroundColor: active ? "var(--accent-soft)" : "var(--surface-2)", color: active ? "var(--accent)" : "var(--muted)" }}>
@@ -1908,7 +1969,7 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                         tabIndex={active ? 0 : -1}
                         data-testid={tab.testId}
                         onClick={() => setActiveTab(tab.id)}
-                        className="flex h-[32px] w-auto shrink-0 items-center gap-[6px] rounded-[7px] px-[10px] text-left whitespace-nowrap sm:w-full"
+                        className="relative flex h-[32px] w-auto shrink-0 items-center gap-[6px] rounded-[var(--radius-control)] px-[10px] text-left whitespace-nowrap hover:bg-[var(--surface-hover)] sm:w-full"
                         style={{
                           backgroundColor: active ? "var(--surface-hover)" : "transparent",
                           color: active ? "var(--ink)" : "var(--muted)",
@@ -1917,6 +1978,13 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                           fontWeight: active ? 600 : 500,
                         }}
                       >
+                        {active && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute top-[7px] bottom-[7px] left-0 hidden w-[2px] rounded-[1px] sm:block"
+                            style={{ backgroundColor: "var(--accent)" }}
+                          />
+                        )}
                         <span className="min-w-0 flex-1 truncate">{tab.label}</span>
                         {count !== null && count > 0 && (
                           <span className="font-mono-code tabular-nums shrink-0 rounded-[3px] px-[4px] py-[1px] text-[9.5px] leading-[12px]" style={{ backgroundColor: active ? "var(--accent-soft)" : "var(--surface-2)", color: active ? "var(--accent)" : "var(--muted)" }}>
@@ -2032,12 +2100,14 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
 
                   <div className="flex flex-col gap-[2px]" role="listbox" aria-label="Providers">
                     {providers.length === 0 ? (
-                      <p
-                        className="px-[6px] py-[10px] text-[12px] leading-[17px]"
-                        style={{ color: "var(--muted)" }}
-                      >
-                        No AI connected yet. Add one to start.
-                      </p>
+                      <div className="flex flex-col items-start gap-[2px] px-[6px] py-[10px]">
+                        <p className="text-[12px] leading-[17px] font-medium" style={{ color: "var(--ink-secondary)" }}>
+                          No AI connected yet
+                        </p>
+                        <p className="text-[11px] leading-[16px]" style={{ color: "var(--muted)" }}>
+                          Use Add provider above to connect one.
+                        </p>
+                      </div>
                     ) : (
                       providers.map((p) => {
                         const active = p.id === activeProvider?.id;
@@ -2061,7 +2131,7 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                               setShowAddModel(false);
                             }}
                             aria-current={active ? "true" : undefined}
-                            className="relative flex min-h-[42px] w-full flex-col items-start justify-center rounded-[6px] px-[9px] py-[5px] text-left"
+                            className="relative flex min-h-[42px] w-full flex-col items-start justify-center rounded-[var(--radius-control)] px-[9px] py-[5px] text-left hover:bg-[var(--surface-hover)]"
                             style={{
                               backgroundColor: active ? "var(--surface-hover)" : "transparent",
                             }}
@@ -2069,7 +2139,7 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                             {active && (
                               <span
                                 className="absolute top-[7px] bottom-[7px] left-0 w-[2px] rounded-[1px]"
-                                style={{ backgroundColor: "var(--presence-cyan)" }}
+                                style={{ backgroundColor: "var(--accent)" }}
                                 aria-hidden="true"
                               />
                             )}
@@ -2118,12 +2188,12 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                 <div className="flex min-w-0 flex-1 flex-col p-[18px]">
                   <LocalAiCard />
                   {!activeProvider ? (
-                    <div className="flex flex-1 flex-col items-center justify-center gap-[8px] text-center">
+                    <div className="flex flex-1 flex-col items-center justify-center gap-[8px] px-[12px] text-center">
                       <KotobaLogo size={26} />
-                      <p className="text-[13px] leading-[18px]" style={{ color: "var(--ink-secondary)" }}>
-                        Select or add a provider to manage its models.
+                      <p className="text-[13px] leading-[18px] font-medium" style={{ color: "var(--ink-secondary)" }}>
+                        Select or add a provider to manage its models
                       </p>
-                      <p className="text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
+                      <p className="max-w-[42ch] text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
                         Kotoba talks to OpenRouter, Anthropic, ChatGPT, Ollama, and any custom AI server.
                       </p>
                     </div>
@@ -2183,6 +2253,7 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                             type="button"
                             onClick={() => void handleSync()}
                             disabled={syncing}
+                            aria-busy={syncing}
                             aria-label="Sync models"
                             className="kt-btn-secondary flex h-[30px] items-center gap-[6px] px-[10px] text-[12px] leading-[16px] font-medium"
                             style={{ border: "1px solid var(--border-strong)" }}
@@ -2213,8 +2284,12 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                                 onClick={() => void handleRemoveProvider()}
                                 aria-label={`Confirm remove provider ${activeProvider.name}`}
                                 data-testid="provider-remove-confirm"
-                                className="kt-transition flex h-[30px] items-center rounded-[5px] px-[9px] text-[12px] leading-[16px] font-semibold hover:bg-[var(--danger-bg)]"
-                                style={{ color: "var(--danger)", fontSize: "12px" }}
+                                className="kt-transition flex h-[30px] items-center rounded-[var(--radius-control)] px-[9px] text-[12px] leading-[16px] font-semibold hover:bg-[var(--danger-bg)]"
+                                style={{
+                                  color: "var(--danger)",
+                                  border: "1px solid color-mix(in srgb, var(--danger) 45%, transparent)",
+                                  fontSize: "12px",
+                                }}
                               >
                                 <span>Confirm remove</span>
                               </button>
@@ -2234,7 +2309,7 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                               onClick={() => setConfirmRemove(true)}
                               aria-label={`Remove provider ${activeProvider.name}`}
                               data-testid="provider-remove-btn"
-                              className="kt-transition flex h-[30px] items-center rounded-[5px] px-[9px] text-[12px] leading-[16px] font-medium hover:bg-[var(--danger-bg)]"
+                              className="kt-transition flex h-[30px] items-center rounded-[var(--radius-control)] px-[9px] text-[12px] leading-[16px] font-medium hover:bg-[var(--danger-bg)]"
                               style={{ color: "var(--danger)", fontSize: "12px" }}
                             >
                               <span>Remove</span>
@@ -2251,11 +2326,11 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                           style={{ transition: "opacity 120ms ease" }}
                         >
                           <div
-                            className="mb-[10px] rounded-[5px] px-[10px] py-[8px] text-[12px] leading-[17px]"
+                            className="mb-[10px] rounded-[var(--radius-control)] px-[10px] py-[8px] text-[12px] leading-[17px]"
                             style={{
                               backgroundColor: "var(--danger-bg)",
                               color: "var(--danger)",
-                              borderLeft: "2px solid var(--danger)",
+                              border: "1px solid color-mix(in srgb, var(--danger) 42%, transparent)",
                             }}
                           >
                             {syncError}
@@ -2266,7 +2341,7 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                       {editingProvider && (
                         <div
                           data-testid="provider-edit-panel"
-                          className="mb-[10px] rounded-[8px] p-[12px]"
+                          className="mb-[10px] rounded-[var(--radius-card)] p-[12px]"
                           style={{
                             backgroundColor: "var(--bg-elevated)",
                             border: "1px solid var(--border-strong)",
@@ -2303,7 +2378,7 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                       {/* Filter + bulk lane */}
                       <div className="mb-[10px] flex flex-wrap items-center justify-between gap-[8px]">
                         <div
-                          className="flex h-[32px] min-w-[160px] flex-1 items-center gap-[7px] rounded-[6px] px-[9px] focus-within:outline focus-within:outline-2 focus-within:outline-[var(--focus-ring)] focus-within:outline-offset-2"
+                          className="flex h-[32px] min-w-[160px] flex-1 items-center gap-[7px] rounded-[var(--radius-control)] px-[9px] focus-within:outline focus-within:outline-2 focus-within:outline-[var(--focus-ring)] focus-within:outline-offset-2"
                           style={{
                             backgroundColor: "var(--bg-elevated)",
                             border: "1px solid var(--border)",
@@ -2396,32 +2471,23 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                       </div>
                       )}
                       {modelError && (
-                        <div role="alert" className="mb-[10px] rounded-[5px] px-[10px] py-[8px] text-[12px] leading-[17px]" style={{ backgroundColor: "var(--danger-bg)", color: "var(--danger)", borderLeft: "2px solid var(--danger)" }}>
+                        <div role="alert" className="mb-[10px] rounded-[var(--radius-control)] px-[10px] py-[8px] text-[12px] leading-[17px]" style={{ backgroundColor: "var(--danger-bg)", color: "var(--danger)", border: "1px solid color-mix(in srgb, var(--danger) 42%, transparent)" }}>
                           {modelError}
                         </div>
                       )}
 
                       {providerModels.length === 0 ? (
-                        <div
-                          className="flex flex-1 flex-col items-center justify-center gap-[6px] px-[12px] text-center"
-                          style={{ borderTop: "1px solid var(--border)" }}
-                        >
-                          <p className="text-[12.5px] leading-[18px]" style={{ color: "var(--ink-secondary)" }}>
-                            No models found for this provider yet.
-                          </p>
-                          <p className="text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
-                            Run Sync to fetch its catalog.
-                          </p>
-                        </div>
+                        <EmptyPanel
+                          icon={<Brain className="h-[14px] w-[14px]" strokeWidth={1.75} />}
+                          title="No models for this provider yet"
+                          hint="Run Sync to fetch its catalog."
+                        />
                       ) : filteredModels.length === 0 ? (
-                        <div
-                          className="flex flex-1 items-center justify-center px-[12px] text-center"
-                          style={{ borderTop: "1px solid var(--border)" }}
-                        >
-                          <p className="text-[12.5px] leading-[18px]" style={{ color: "var(--muted)" }}>
-                            No models match “{filter}”.
-                          </p>
-                        </div>
+                        <EmptyPanel
+                          icon={<Search className="h-[14px] w-[14px]" strokeWidth={1.75} />}
+                          title={`No models match “${filter}”`}
+                          hint="Clear the filter to see the full catalog."
+                        />
                       ) : (
                         <div
                           className="min-h-0 flex-1 overflow-y-auto"
@@ -2496,7 +2562,7 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                                     e.stopPropagation();
                                     void setDefaultModel(m.id);
                                   }}
-                                  className="kt-transition flex h-[26px] w-[26px] items-center justify-center rounded-[4px] hover:bg-[var(--surface-hover)]"
+                                  className="kt-transition flex h-[26px] w-[26px] items-center justify-center rounded-[3px] hover:bg-[var(--surface-hover)]"
                                   style={{
                                     color: isDefault ? "var(--accent)" : "var(--muted)",
                                   }}
@@ -2634,14 +2700,33 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                     <>Changes save immediately</>
                   )}
                 </span>
-                <button
-                  type="button"
-                  onClick={onClose}
-                  aria-label="Done"
-                  className="kt-btn-primary h-[30px] shrink-0 px-[16px] text-[12.5px] leading-[17px] font-semibold"
-                >
-                  <span>Done</span>
-                </button>
+                <span className="flex shrink-0 items-center gap-[10px]">
+                  <span
+                    className="font-mono-code hidden shrink-0 items-center gap-[4px] text-[9.5px] leading-[13px] tracking-[0.1em] whitespace-nowrap uppercase sm:flex"
+                    style={{ color: "var(--muted)" }}
+                  >
+                    <span
+                      className="font-mono-code rounded-[3px] px-[4px] py-[1px] text-[9px] leading-[12px] normal-case"
+                      style={{
+                        backgroundColor: "var(--surface-2)",
+                        border: "1px solid var(--border)",
+                        borderBottomWidth: 2,
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      esc
+                    </span>
+                    close
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    aria-label="Done"
+                    className="kt-btn-primary h-[30px] shrink-0 px-[16px] text-[12.5px] leading-[17px] font-semibold"
+                  >
+                    <span>Done</span>
+                  </button>
+                </span>
               </div>
             </div>
           </div>
