@@ -5,12 +5,23 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const AUTH_ERROR: &str = "Muse subscription login unavailable; sign in with Muse Code first";
 const USER_AGENT: &str =
     "muse-build/1.4.15 (serve; windows-x86_64; build c7a95b745e7eb209c8446981803d89c497d7cae0)";
+
+/// Longest idle wait for the first streamed chunk before the provider is
+/// treated as stalled (mirrors `openai_compat.rs`).
+const STREAM_FIRST_TOKEN_TIMEOUT: Duration = Duration::from_secs(180);
+/// Longest idle wait between streamed chunks once the turn is flowing.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Message returned (as a retryable [`ProviderError::Network`]) when the
+/// stream goes idle past the budgets above, so a stalled provider can
+/// never hang the conversation lock forever.
+const STREAM_TIMEOUT_MSG: &str = "The AI stream timed out waiting for the next token.";
 
 pub fn default_muse_auth_path() -> Option<PathBuf> {
     if let Some(config) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
@@ -107,7 +118,10 @@ impl MuseCodeProvider {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
             base_url,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
     fn key(&self) -> Result<String, ProviderError> {
@@ -193,9 +207,31 @@ impl LlmProvider for MuseCodeProvider {
         }
         let mut stream = response.bytes_stream();
         let mut buffer = Vec::new();
+        let mut saw_chunk = false;
         loop {
-            let next = tokio::select! { _ = cancel.cancelled() => return Err(ProviderError::Cancelled), chunk = stream.next() => chunk };
-            let Some(chunk) = next else { break };
+            // Idle timeout per chunk (180s before the first chunk, 90s
+            // between later chunks) so a provider that holds the
+            // connection open but sends nothing fails the turn instead
+            // of hanging forever. Mirrors `openai_compat.rs`.
+            let chunk_wait = if saw_chunk {
+                STREAM_IDLE_TIMEOUT
+            } else {
+                STREAM_FIRST_TOKEN_TIMEOUT
+            };
+            let next_chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                res = tokio::time::timeout(chunk_wait, stream.next()) => res,
+            };
+            let chunk = match next_chunk {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(_) if cancel.is_cancelled() => return Err(ProviderError::Cancelled),
+                Err(_) => {
+                    return Err(ProviderError::Network(STREAM_TIMEOUT_MSG.to_string()));
+                }
+            };
+            saw_chunk = true;
             buffer.extend_from_slice(&chunk.map_err(|e| ProviderError::Network(e.to_string()))?);
             while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = buffer.drain(..=pos).collect();
@@ -315,6 +351,18 @@ impl LlmProvider for MuseCodeProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn stream_timeout_budgets_match_openai_compat() {
+        // 180s before the first chunk, 90s between later chunks.
+        assert_eq!(STREAM_FIRST_TOKEN_TIMEOUT, Duration::from_secs(180));
+        assert_eq!(STREAM_IDLE_TIMEOUT, Duration::from_secs(90));
+        assert_eq!(
+            STREAM_TIMEOUT_MSG,
+            "The AI stream timed out waiting for the next token."
+        );
+    }
     #[test]
     fn contributor_guard() {
         for id in ["contributor", "Muse-CONTRIBUTOR-1", "Contributor"] {

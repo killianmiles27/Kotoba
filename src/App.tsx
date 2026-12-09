@@ -49,6 +49,8 @@ import { Titlebar } from "./app/Titlebar";
 import { Sidebar, type SidebarSection } from "./app/Sidebar";
 import { HomeView } from "./app/HomeView";
 import { SplitPane } from "./app/SplitPane";
+import { StudioTabRail, type StudioTabId } from "./app/StudioTabRail";
+import type { ArtifactKind } from "./lib/types";
 const loadRightPaneSwitcher = () =>
   import("./app/RightPaneSwitcher").then((m) => ({ default: m.RightPaneSwitcher }));
 const RightPaneSwitcher = lazy(loadRightPaneSwitcher);
@@ -177,6 +179,9 @@ export default function App() {
   const pdfOpen = useKotobaStore((s) => s.pdfOpen);
   const sidebarOpen = useKotobaStore((s) => s.sidebarOpen);
   const setSplitRatio = useKotobaStore((s) => s.setSplitRatio);
+  const openArtifactById = useKotobaStore((s) => s.openArtifact);
+  const openBrowserPane = useKotobaStore((s) => s.openBrowserPane);
+  const createNewArtifact = useKotobaStore((s) => s.createNewArtifact);
   const closeArtifact = useKotobaStore((s) => s.closeArtifact);
   const closeBrowserPane = useKotobaStore((s) => s.closeBrowserPane);
   const closePdfPane = useKotobaStore((s) => s.closePdfPane);
@@ -449,10 +454,18 @@ export default function App() {
         e.preventDefault();
         toggleFocusMode();
       }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        if (e.key === "1") { e.preventDefault(); handleSelectStudioChat(); }
+        else if (e.key === "2") { e.preventDefault(); void handleSelectStudioKind("doc"); }
+        else if (e.key === "3") { e.preventDefault(); void handleSelectStudioKind("slides"); }
+        else if (e.key === "4") { e.preventDefault(); void handleSelectStudioKind("sheet"); }
+        else if (e.key === "5") { e.preventDefault(); void handleSelectStudioKind("design"); }
+        else if (e.key === "6") { e.preventDefault(); openBrowserPane(); }
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleNewChat, toggleSidebar, toggleFocusMode, anyModalOpen, harnessOpen, paletteOpen, openPalette, openHarness]);
+  }, [handleNewChat, toggleSidebar, toggleFocusMode, anyModalOpen, harnessOpen, paletteOpen, openPalette, openHarness, openBrowserPane]);
 
   // "Ask about this PDF" from the PDF Studio companion. If Home has no
   // active conversation yet (fresh launch, onboarding finished, PDF opened
@@ -475,7 +488,11 @@ export default function App() {
           return;
         }
       }
-      await sendMessage(conversationId, `${prompt}${excerpt}`);
+      try {
+        await sendMessage(conversationId, `${prompt}${excerpt}`);
+      } catch {
+        // Streaming error state is already surfaced in the store.
+      }
     },
     [activeConversationId, newConversation, openPdf, sendMessage],
   );
@@ -494,6 +511,48 @@ export default function App() {
     prevAnyModalOpenRef.current = anyModalOpen;
   }, [anyModalOpen]);
 
+  const activeStudioKind: StudioTabId | "whiteboard" = openArtifact
+    ? (openArtifact.kind as StudioTabId | "whiteboard")
+    : activeRightPane === "browser"
+      ? "browser"
+      : "chat";
+
+  const handleSelectStudioChat = useCallback(() => {
+    setActiveSection("home");
+    closeArtifact();
+    closeBrowserPane();
+    closePdfPane();
+  }, [closeArtifact, closeBrowserPane, closePdfPane]);
+
+  const handleSelectStudioKind = useCallback(
+    async (kind: ArtifactKind) => {
+      const state = useKotobaStore.getState();
+      const existing = state.artifacts.find((a) => a.kind === kind);
+      if (existing) {
+        openArtifactById(existing.id);
+        return;
+      }
+      const titles: Record<ArtifactKind, string> = {
+        doc: "Untitled Document",
+        slides: "Untitled Deck",
+        sheet: "Untitled Sheet",
+        design: "Untitled Design",
+        whiteboard: "Untitled Board",
+      };
+      try {
+        const created = await createNewArtifact({
+          kind,
+          title: titles[kind],
+          conversation_id: state.activeConversationId ?? undefined,
+        });
+        openArtifactById(created.id);
+      } catch {
+        // Offline/mock mode: ignore gracefully
+      }
+    },
+    [createNewArtifact, openArtifactById],
+  );
+
   const homePane = (
     <MemoHomeView
       activeSection={activeSection}
@@ -506,15 +565,17 @@ export default function App() {
 
   return (
     <div
-      className="flex h-full w-full flex-col overflow-hidden"
+      className="kt-binder-shell flex h-full w-full flex-col overflow-hidden"
       data-testid="kotoba-shell"
+      data-studio={activeStudioKind}
       style={{ background: "var(--bg)", color: "var(--ink)" }}
     >
       <ThemeRuntime />
       <div
-        className="flex min-h-0 min-w-0 flex-1 flex-row overflow-hidden"
+        className="flex min-h-0 min-w-0 flex-1 flex-col min-[900px]:flex-row overflow-hidden"
         inert={anyModalOpen || harnessOpen || approvalOpen}
       >
+      <div className="flex min-h-0 min-w-0 flex-1 flex-row overflow-hidden">
       {/* Full-height left sidebar rail (flush to top edge) */}
       {sidebarOpen && !studioFullscreen && !focusMode && (
         <MemoSidebar
@@ -622,6 +683,15 @@ export default function App() {
           )}
         </div>
       </div>
+      </div>
+      {!studioFullscreen && !focusMode && (
+        <StudioTabRail
+          activeStudio={activeStudioKind}
+          onSelectChat={handleSelectStudioChat}
+          onSelectArtifactKind={(kind) => void handleSelectStudioKind(kind)}
+          onSelectBrowser={() => openBrowserPane()}
+        />
+      )}
       </div>
 
       {/* Sleek non-intrusive update pill (stable builds, silent when current) */}

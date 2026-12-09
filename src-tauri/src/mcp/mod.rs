@@ -30,12 +30,10 @@ pub mod creds;
 
 pub use broker::{
     binary_sha256, canonical_json, tools_list_schema_sha256, tools_schema_sha256,
-    DeploymentProfile, DriftKind, McpBroker, McpBrokerError, McpDeploymentProfile,
-    NetworkPolicy, PinnedServerRecord,
+    DeploymentProfile, DriftKind, McpBroker, McpBrokerError, McpDeploymentProfile, NetworkPolicy,
+    PinnedServerRecord,
 };
-pub use creds::{
-    CredentialBroker, CredentialError, ScopedToken, ServerCredentialPolicy,
-};
+pub use creds::{CredentialBroker, CredentialError, ScopedToken, ServerCredentialPolicy};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpHealth {
@@ -61,6 +59,14 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(6);
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// A single stdin write must never be able to block the caller.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// A single stdout line read must never block the caller either: a silent
+/// server would otherwise hang every caller that forgets the outer deadline.
+/// Must stay above CALL_TIMEOUT (15s) and broker EXECUTE_TIMEOUT (30s) so
+/// legitimate long tool calls are not cut off early.
+const READ_TIMEOUT: Duration = Duration::from_secs(35);
+/// Upper bound on responses parked for other ids. A misbehaving server can
+/// otherwise stream unmatched replies until the caller's deadline.
+const MAX_PENDING_MESSAGES: usize = 64;
 /// Upper bound on `tools/list` pages followed via `nextCursor`.
 const MAX_TOOL_PAGES: usize = 5;
 
@@ -101,7 +107,10 @@ pub fn probe_mcp_command(command: &str) -> McpHealth {
         }
         return McpHealth {
             available: false,
-            message: format!("Executable not found at '{}'. Check the path or install the MCP server.", binary),
+            message: format!(
+                "Executable not found at '{}'. Check the path or install the MCP server.",
+                binary
+            ),
         };
     }
 
@@ -114,7 +123,10 @@ pub fn probe_mcp_command(command: &str) -> McpHealth {
     }
     McpHealth {
         available: false,
-        message: format!("'{}' not found on PATH. Install it (e.g. Node.js for `npx`) and retry.", binary),
+        message: format!(
+            "'{}' not found on PATH. Install it (e.g. Node.js for `npx`) and retry.",
+            binary
+        ),
     }
 }
 
@@ -140,7 +152,11 @@ fn path_candidates(binary: &str) -> Vec<String> {
     #[cfg(windows)]
     {
         let lower = binary.to_lowercase();
-        if !lower.ends_with(".exe") && !lower.ends_with(".cmd") && !lower.ends_with(".bat") && !lower.ends_with(".com") {
+        if !lower.ends_with(".exe")
+            && !lower.ends_with(".cmd")
+            && !lower.ends_with(".bat")
+            && !lower.ends_with(".com")
+        {
             out.push(format!("{binary}.exe"));
             out.push(format!("{binary}.cmd"));
             out.push(format!("{binary}.bat"));
@@ -187,7 +203,12 @@ pub async fn list_server_tools_with_env(
 
     let tools = match outcome {
         Ok(result) => result?,
-        Err(_) => return Err(format!("MCP server '{binary}' did not answer tools/list within {}s", LIST_TIMEOUT.as_secs())),
+        Err(_) => {
+            return Err(format!(
+                "MCP server '{binary}' did not answer tools/list within {}s",
+                LIST_TIMEOUT.as_secs()
+            ))
+        }
     };
 
     Ok(tools
@@ -201,7 +222,11 @@ pub async fn list_server_tools_with_env(
                 server_id: server_id.clone(),
                 server_name: server_name.clone(),
                 name,
-                description: tool.get("description").and_then(Value::as_str).unwrap_or_default().to_string(),
+                description: tool
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
                 input_schema: tool
                     .get("inputSchema")
                     .cloned()
@@ -249,7 +274,10 @@ pub async fn call_server_tool_with_env(
 
     match outcome {
         Ok(result) => result,
-        Err(_) => Err(format!("MCP server '{binary}' did not answer tools/call within {}s", CALL_TIMEOUT.as_secs())),
+        Err(_) => Err(format!(
+            "MCP server '{binary}' did not answer tools/call within {}s",
+            CALL_TIMEOUT.as_secs()
+        )),
     }
 }
 
@@ -328,13 +356,16 @@ impl McpSession {
         envs: &[(String, String)],
     ) -> Result<Self, String> {
         let mut cmd = Command::new(binary);
-        cmd.envs(envs.iter().map(|(key, value)| (key.as_str(), value.as_str())))
-            .args(inline_args)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+        cmd.envs(
+            envs.iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        )
+        .args(inline_args)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
         #[cfg(windows)]
         {
             // Keep console-based stdio servers from flashing a window.
@@ -385,9 +416,15 @@ impl McpSession {
             };
             let id = self.request("tools/list", params).await?;
             let result = self.wait_for_response(id).await?;
-            let page = result.get("tools").and_then(Value::as_array).ok_or_else(|| {
-                format!("MCP server returned an unexpected tools/list result: {}", truncate(&result.to_string(), 300))
-            })?;
+            let page = result
+                .get("tools")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    format!(
+                        "MCP server returned an unexpected tools/list result: {}",
+                        truncate(&result.to_string(), 300)
+                    )
+                })?;
             tools.extend(page.iter().cloned());
             cursor = result
                 .get("nextCursor")
@@ -403,7 +440,10 @@ impl McpSession {
 
     async fn call_tool(&mut self, tool_name: &str, arguments: Value) -> Result<Value, String> {
         let id = self
-            .request("tools/call", json!({ "name": tool_name, "arguments": arguments }))
+            .request(
+                "tools/call",
+                json!({ "name": tool_name, "arguments": arguments }),
+            )
             .await?;
         self.wait_for_response(id).await
     }
@@ -424,14 +464,18 @@ impl McpSession {
     }
 
     async fn send(&mut self, message: &Value) -> Result<(), String> {
-        let mut line = serde_json::to_string(message).map_err(|e| format!("could not encode JSON-RPC message: {e}"))?;
+        let mut line = serde_json::to_string(message)
+            .map_err(|e| format!("could not encode JSON-RPC message: {e}"))?;
         line.push('\n');
         let write = async {
             self.stdin
                 .write_all(line.as_bytes())
                 .await
                 .map_err(|e| format!("could not write to MCP server: {e}"))?;
-            self.stdin.flush().await.map_err(|e| format!("could not flush MCP server stdin: {e}"))
+            self.stdin
+                .flush()
+                .await
+                .map_err(|e| format!("could not flush MCP server stdin: {e}"))
         };
         match tokio::time::timeout(WRITE_TIMEOUT, write).await {
             Ok(result) => result,
@@ -451,14 +495,23 @@ impl McpSession {
                 .iter()
                 .position(|message| message.get("id").and_then(Value::as_u64) == Some(id));
             if let Some(position) = parked {
-                let message = self.pending.remove(position).expect("index came from position");
+                let message = self
+                    .pending
+                    .remove(position)
+                    .expect("index came from position");
                 return response_result(message);
             }
 
-            let line = match self.stdout.next_line().await {
-                Ok(Some(line)) => line,
-                Ok(None) => return Err("MCP server closed stdout before answering".to_string()),
-                Err(e) => return Err(format!("could not read from MCP server: {e}")),
+            let line = match tokio::time::timeout(READ_TIMEOUT, self.stdout.next_line()).await {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => return Err("MCP server closed stdout before answering".to_string()),
+                Ok(Err(e)) => return Err(format!("could not read from MCP server: {e}")),
+                Err(_) => {
+                    return Err(format!(
+                        "MCP server did not answer within {}s",
+                        READ_TIMEOUT.as_secs()
+                    ))
+                }
             };
             let line = line.trim();
             if line.is_empty() {
@@ -483,12 +536,15 @@ impl McpSession {
             if message_id == id {
                 return response_result(message);
             }
-            self.pending.push_back(message);
+            park_pending(&mut self.pending, message)?;
         }
     }
 
     async fn answer_server_request(&mut self, id: u64, message: &Value) -> Result<(), String> {
-        let method = message.get("method").and_then(Value::as_str).unwrap_or_default();
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let reply = if method == "ping" {
             json!({ "jsonrpc": "2.0", "id": id, "result": {} })
         } else {
@@ -512,17 +568,36 @@ impl McpSession {
     }
 }
 
+/// Park a response that arrived for a different id, refusing to grow the queue
+/// without bound. A misbehaving server that floods unmatched responses gets a
+/// protocol error instead of unbounded memory growth.
+fn park_pending(pending: &mut VecDeque<Value>, message: Value) -> Result<(), String> {
+    if pending.len() >= MAX_PENDING_MESSAGES {
+        return Err(format!(
+            "MCP server sent more than {MAX_PENDING_MESSAGES} responses for unknown request ids"
+        ));
+    }
+    pending.push_back(message);
+    Ok(())
+}
+
 /// Unwrap a JSON-RPC response, mapping an `error` object to a message.
 fn response_result(response: Value) -> Result<Value, String> {
     if let Some(error) = response.get("error") {
-        let message = error.get("message").and_then(Value::as_str).unwrap_or("unknown error");
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
         return Err(match error.get("code").and_then(Value::as_i64) {
             Some(code) => format!("MCP error {code}: {message}"),
             None => format!("MCP error: {message}"),
         });
     }
     response.get("result").cloned().ok_or_else(|| {
-        format!("MCP response carried neither result nor error: {}", truncate(&response.to_string(), 300))
+        format!(
+            "MCP response carried neither result nor error: {}",
+            truncate(&response.to_string(), 300)
+        )
     })
 }
 
@@ -642,7 +717,9 @@ fn discovery_state() -> Arc<Mutex<DiscoveryState>> {
 fn lock_discovery_state(
     state: &Mutex<DiscoveryState>,
 ) -> std::sync::MutexGuard<'_, DiscoveryState> {
-    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn fresh_cached_tools(state: &DiscoveryState) -> Option<ToolDefinitions> {
@@ -683,10 +760,9 @@ fn finish_discovery_flight(
     outcome: &DiscoveryOutcome,
 ) {
     let mut state = lock_discovery_state(state);
-    let is_current = state
-        .flight
-        .as_ref()
-        .map_or(false, |flight| flight.id == flight_id && flight.generation == generation);
+    let is_current = state.flight.as_ref().map_or(false, |flight| {
+        flight.id == flight_id && flight.generation == generation
+    });
     if !is_current {
         return;
     }
@@ -701,7 +777,13 @@ fn finish_discovery_flight(
 fn sanitize_tool_name_part(value: &str) -> String {
     let sanitized: String = value
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let trimmed = sanitized.trim_matches('_');
     if trimmed.is_empty() {
@@ -730,7 +812,11 @@ fn server_tool_prefix(server_id: &str) -> String {
     let slug = if slug.is_empty() { "server" } else { slug };
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(server_id.as_bytes());
-    let hex: String = digest.iter().take(4).map(|byte| format!("{byte:02x}")).collect();
+    let hex: String = digest
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     format!("{slug}-{hex}")
 }
 
@@ -898,9 +984,7 @@ where
 
 /// The actual refresh behind the single flight: list every enabled
 /// server's tools concurrently, skipping individual failures.
-async fn refresh_enabled_mcp_tools(
-    db: &crate::storage::Database,
-) -> DiscoveryOutcome {
+async fn refresh_enabled_mcp_tools(db: &crate::storage::Database) -> DiscoveryOutcome {
     let servers = match enabled_servers(db) {
         Ok(servers) => servers,
         Err(err) => {
@@ -942,7 +1026,11 @@ async fn refresh_enabled_mcp_tools(
             .collect::<Vec<_>>()
     });
     let mut tools: Vec<crate::providers::ToolDefinition> =
-        futures_util::future::join_all(per_server).await.into_iter().flatten().collect();
+        futures_util::future::join_all(per_server)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
     tools.sort_by(|a, b| a.name.cmp(&b.name));
     DiscoveryOutcome::Cached(tools)
 }
@@ -1038,7 +1126,12 @@ pub async fn execute_mcp_tool(
         call_server_tool_with_env(&server.command, &args, &envs, &tool_name, arguments),
     )
     .await
-    .map_err(|_| format!("MCP tool '{namespaced_name}' timed out after {}s", EXECUTE_TIMEOUT.as_secs()))??;
+    .map_err(|_| {
+        format!(
+            "MCP tool '{namespaced_name}' timed out after {}s",
+            EXECUTE_TIMEOUT.as_secs()
+        )
+    })??;
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
         return Err(mcp_result_to_text(&result));
     }
@@ -1087,7 +1180,9 @@ mod tests {
         // must name `npx` (or at least not contain the args string).
         let h = probe_mcp_command("kotoba-definitely-not-a-real-command-xyz -y pkg");
         assert!(!h.available);
-        assert!(h.message.contains("kotoba-definitely-not-a-real-command-xyz"));
+        assert!(h
+            .message
+            .contains("kotoba-definitely-not-a-real-command-xyz"));
         assert!(!h.message.contains("-y pkg"));
     }
 
@@ -1101,7 +1196,10 @@ mod tests {
 
     #[test]
     fn server_identity_uses_package_for_launchers() {
-        let args = vec!["-y".to_string(), "@modelcontextprotocol/server-filesystem".to_string()];
+        let args = vec![
+            "-y".to_string(),
+            "@modelcontextprotocol/server-filesystem".to_string(),
+        ];
         let (id, name) = server_identity("npx", &[], &args);
         assert_eq!(name, "@modelcontextprotocol/server-filesystem");
         assert!(id.starts_with("npx-"));
@@ -1120,7 +1218,9 @@ mod tests {
         // SHA-256 of the full id (`a3a9e1ed`).
         let name = namespaced_tool_name("550e8400-e29b-41d4-a716-446655440000", "sum.values");
         assert_eq!(name, "mcp__550e8400-e29b-41d4-a-a3a9e1ed__sum_values");
-        assert!(name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert!(name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
     }
 
     #[test]
@@ -1193,7 +1293,9 @@ mod tests {
         assert_eq!(digest, "a3a9e1ed");
         assert_eq!(digest.len(), 8);
         assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
-        assert!(prefix_a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert!(prefix_a
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
     }
 
     #[test]
@@ -1206,8 +1308,13 @@ mod tests {
                 .take(4)
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
-            assert!(prefix.ends_with(&expected), "prefix {prefix} must end with sha256 digest {expected}");
-            assert!(prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+            assert!(
+                prefix.ends_with(&expected),
+                "prefix {prefix} must end with sha256 digest {expected}"
+            );
+            assert!(prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
         }
     }
 
@@ -1228,7 +1335,9 @@ mod tests {
     fn result_text_extracts_text_content() {
         assert_eq!(mcp_result_to_text(&json!("hello")), "hello");
         assert_eq!(
-            mcp_result_to_text(&json!({ "content": [{ "type": "text", "text": "hi" }, { "type": "text", "text": "there" }] })),
+            mcp_result_to_text(
+                &json!({ "content": [{ "type": "text", "text": "hi" }, { "type": "text", "text": "there" }] })
+            ),
             "hi\nthere"
         );
         assert_eq!(mcp_result_to_text(&json!({ "a": 1 })), "{\"a\":1}");
@@ -1251,7 +1360,9 @@ mod tests {
         .unwrap();
         crate::mcp::invalidate_mcp_tool_cache();
         assert!(discover_enabled_mcp_tools(&db).await.is_empty());
-        assert!(execute_mcp_tool(&db, "mcp__nope__tool", "{}").await.is_err());
+        assert!(execute_mcp_tool(&db, "mcp__nope__tool", "{}")
+            .await
+            .is_err());
         assert!(execute_mcp_tool(&db, "not-mcp", "{}").await.is_err());
     }
 
@@ -1274,10 +1385,7 @@ mod tests {
         }
     }
 
-    async fn wait_for_refresh_calls(
-        calls: &std::sync::atomic::AtomicUsize,
-        expected: usize,
-    ) {
+    async fn wait_for_refresh_calls(calls: &std::sync::atomic::AtomicUsize, expected: usize) {
         use std::sync::atomic::Ordering;
         for _ in 0..200 {
             if calls.load(Ordering::SeqCst) >= expected {
@@ -1314,7 +1422,11 @@ mod tests {
             assert_eq!(tools.len(), 1);
             assert_eq!(tools[0].name, "mcp__synthetic__echo");
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "concurrent callers must share one refresh");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "concurrent callers must share one refresh"
+        );
 
         // A later call within the TTL is served from the cache and
         // must not invoke the refresh factory at all.
@@ -1356,7 +1468,11 @@ mod tests {
         let tools = survivor.await.expect("surviving discovery caller");
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "mcp__synthetic__echo");
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "aborting one waiter must not re-run the refresh");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "aborting one waiter must not re-run the refresh"
+        );
     }
 
     #[tokio::test]
@@ -1429,19 +1545,53 @@ mod tests {
         assert!(err.contains("nope"));
     }
 
+    #[test]
+    fn park_pending_caps_unmatched_responses() {
+        let mut pending: VecDeque<Value> = VecDeque::new();
+        for id in 1..=MAX_PENDING_MESSAGES as u64 {
+            park_pending(
+                &mut pending,
+                json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            )
+            .expect("parked responses below the cap must be accepted");
+        }
+        assert_eq!(pending.len(), MAX_PENDING_MESSAGES);
+        let error = park_pending(
+            &mut pending,
+            json!({ "jsonrpc": "2.0", "id": 999, "result": {} }),
+        )
+        .expect_err("a full pending queue must be a protocol error");
+        assert!(error.contains("more than"), "{error}");
+        assert_eq!(pending.len(), MAX_PENDING_MESSAGES);
+        // Order is preserved so the id lookup in `wait_for_response` stays FIFO.
+        assert_eq!(pending.front().and_then(|m| m["id"].as_u64()), Some(1));
+        assert_eq!(
+            pending.back().and_then(|m| m["id"].as_u64()),
+            Some(MAX_PENDING_MESSAGES as u64)
+        );
+    }
+
     #[tokio::test]
     async fn list_server_tools_reports_a_missing_executable() {
         let err = list_server_tools("kotoba-definitely-not-a-real-command-xyz", &[])
             .await
             .expect_err("spawn must fail");
-        assert!(err.contains("could not start MCP server"), "unexpected error: {err}");
+        assert!(
+            err.contains("could not start MCP server"),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]
     async fn call_server_tool_rejects_an_empty_tool_name() {
-        let err = call_server_tool("kotoba-definitely-not-a-real-command-xyz", &[], "  ", json!({}))
-            .await
-            .expect_err("empty tool name must be rejected");
+        let err = call_server_tool(
+            "kotoba-definitely-not-a-real-command-xyz",
+            &[],
+            "  ",
+            json!({}),
+        )
+        .await
+        .expect_err("empty tool name must be rejected");
         assert!(err.contains("tool name must not be empty"));
     }
 
@@ -1484,7 +1634,9 @@ rl.on('line', (line) => {
         std::fs::write(&script_path, script).expect("write fake server");
 
         let args = vec![script_path.to_string_lossy().to_string()];
-        let tools = list_server_tools("node", &args).await.expect("tools/list over stdio");
+        let tools = list_server_tools("node", &args)
+            .await
+            .expect("tools/list over stdio");
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "echo");
         assert_eq!(tools[0].description, "Echo the message back");

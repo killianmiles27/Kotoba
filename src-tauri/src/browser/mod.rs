@@ -29,10 +29,10 @@ use html_snapshot::{demo_snapshot, snapshot_from_html};
 
 pub use html_snapshot::{
     detect_image_magic, is_ad_tracker_host, is_ad_tracker_url, normalize_url,
-    parse_jpeg_dimensions, parse_png_dimensions, AD_TRACKER_DOMAINS, PageLink, PageSnapshot,
+    parse_jpeg_dimensions, parse_png_dimensions, PageLink, PageSnapshot, AD_TRACKER_DOMAINS,
 };
-pub(crate) use runtime_js::{fast_cursor_script, ref_invalidation_script};
 use runtime_js::{fast_cursor_env_enabled, LIVE_BROWSER_RUNTIME};
+pub(crate) use runtime_js::{fast_cursor_script, ref_invalidation_script};
 
 /// Label of the child WebView hosting the live browser.
 pub const AGENT_BROWSER_LABEL: &str = "agent-browser";
@@ -262,7 +262,10 @@ fn resolve_tab_pos(tabs: &[BrowserTabRecord], target: &str) -> Option<usize> {
     }
     tabs.iter()
         .position(|t| t.id == target)
-        .or_else(|| tabs.iter().position(|t| t.id.to_ascii_lowercase() == needle))
+        .or_else(|| {
+            tabs.iter()
+                .position(|t| t.id.to_ascii_lowercase() == needle)
+        })
         .or_else(|| {
             tabs.iter().position(|t| {
                 t.title.to_ascii_lowercase().contains(&needle)
@@ -310,8 +313,9 @@ fn switch_tab_inner(target: &str) -> Result<(String, TabSwitchUndo), String> {
     if tabs.is_empty() {
         return Err("No browser tabs are open".into());
     }
-    let pos = resolve_tab_pos(&tabs, trimmed)
-        .ok_or_else(|| format!("No open browser tab matches '{trimmed}' — call browser_list_tabs to see open tabs"))?;
+    let pos = resolve_tab_pos(&tabs, trimmed).ok_or_else(|| {
+        format!("No open browser tab matches '{trimmed}' — call browser_list_tabs to see open tabs")
+    })?;
     let prior_active_id = tabs.iter().find(|t| t.active).map(|t| t.id.clone());
     for (i, tab) in tabs.iter_mut().enumerate() {
         tab.active = i == pos;
@@ -360,8 +364,9 @@ pub fn close_tab(target: &str) -> Result<String, String> {
     if tabs.is_empty() {
         return Err("No browser tabs are open".into());
     }
-    let pos = resolve_tab_pos(&tabs, trimmed)
-        .ok_or_else(|| format!("No open browser tab matches '{trimmed}' — call browser_list_tabs to see open tabs"))?;
+    let pos = resolve_tab_pos(&tabs, trimmed).ok_or_else(|| {
+        format!("No open browser tab matches '{trimmed}' — call browser_list_tabs to see open tabs")
+    })?;
     let closed = tabs.remove(pos);
     if closed.active {
         if let Some(next) = tabs.first_mut() {
@@ -536,7 +541,13 @@ fn get_browser<R: Runtime>(app: &AppHandle<R>) -> Result<tauri::Webview<R>, Stri
     })
 }
 
-fn set_bounds_on<R: Runtime>(webview: &tauri::Webview<R>, x: f64, y: f64, width: f64, height: f64) -> Result<(), String> {
+fn set_bounds_on<R: Runtime>(
+    webview: &tauri::Webview<R>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
     webview
         .set_position(LogicalPosition::new(x, y))
         .map_err(|e| e.to_string())?;
@@ -550,7 +561,14 @@ fn set_bounds_on<R: Runtime>(webview: &tauri::Webview<R>, x: f64, y: f64, width:
 /// update its bounds, show it, and navigate to `url`.
 ///
 /// Returns the normalized URL that was navigated to.
-pub fn open_or_navigate(app: &AppHandle, url: &str, x: f64, y: f64, width: f64, height: f64) -> Result<String, String> {
+pub fn open_or_navigate(
+    app: &AppHandle,
+    url: &str,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<String, String> {
     check_browser_egress_allowed(url)?;
     let normalized = normalize_url(url);
     let parsed = Url::parse(&normalized).map_err(|e| format!("invalid url '{normalized}': {e}"))?;
@@ -564,7 +582,9 @@ pub fn open_or_navigate(app: &AppHandle, url: &str, x: f64, y: f64, width: f64, 
         return Ok(normalized);
     }
 
-    let window = app.get_window(MAIN_WINDOW_LABEL).ok_or_else(|| format!("window '{MAIN_WINDOW_LABEL}' not found"))?;
+    let window = app
+        .get_window(MAIN_WINDOW_LABEL)
+        .ok_or_else(|| format!("window '{MAIN_WINDOW_LABEL}' not found"))?;
 
     // Isolated WebView2 user-data profile: cookies/sessions never touch the
     // user's system Chrome/Edge.
@@ -573,11 +593,21 @@ pub fn open_or_navigate(app: &AppHandle, url: &str, x: f64, y: f64, width: f64, 
         .app_local_data_dir()
         .map_err(|e| e.to_string())?
         .join("browser-profile");
-    std::fs::create_dir_all(&profile_dir).map_err(|e| format!("failed to create browser profile dir {}: {e}", profile_dir.display()))?;
+    std::fs::create_dir_all(&profile_dir).map_err(|e| {
+        format!(
+            "failed to create browser profile dir {}: {e}",
+            profile_dir.display()
+        )
+    })?;
 
-    let builder = WebviewBuilder::new(AGENT_BROWSER_LABEL, WebviewUrl::External(parsed)).data_directory(profile_dir);
+    let builder = WebviewBuilder::new(AGENT_BROWSER_LABEL, WebviewUrl::External(parsed))
+        .data_directory(profile_dir);
     window
-        .add_child(builder, LogicalPosition::new(x, y), LogicalSize::new(width.max(100.0), height.max(100.0)))
+        .add_child(
+            builder,
+            LogicalPosition::new(x, y),
+            LogicalSize::new(width.max(100.0), height.max(100.0)),
+        )
         .map_err(|e| e.to_string())?;
     let _ = eval_script(app, &fast_cursor_script(fast_cursor_env_enabled()));
     let _ = eval_script(app, &ref_invalidation_script("navigation"));
@@ -591,7 +621,9 @@ pub fn navigate(app: &AppHandle, url: &str) -> Result<String, String> {
     check_browser_egress_allowed(url)?;
     let normalized = normalize_url(url);
     let parsed = Url::parse(&normalized).map_err(|e| format!("invalid url '{normalized}': {e}"))?;
-    get_browser(app)?.navigate(parsed).map_err(|e| e.to_string())?;
+    get_browser(app)?
+        .navigate(parsed)
+        .map_err(|e| e.to_string())?;
     let _ = eval_script(app, &ref_invalidation_script("navigation"));
     Ok(normalized)
 }
@@ -604,7 +636,9 @@ pub fn set_bounds(app: &AppHandle, x: f64, y: f64, width: f64, height: f64) -> R
 /// Evaluate JavaScript inside the browser WebView (e.g. injected AI-cursor
 /// overlay scripts, scrolling, or `a11y` snapshot extraction).
 pub fn eval_script(app: &AppHandle, script: &str) -> Result<(), String> {
-    get_browser(app)?.eval(script.to_string()).map_err(|e| e.to_string())
+    get_browser(app)?
+        .eval(script.to_string())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(target_os = "windows")]
@@ -621,20 +655,27 @@ async fn eval_with_result(app: &AppHandle, script: &str) -> Result<String, Strin
         .with_webview(move |platform_webview| {
             let callback_sender = Arc::clone(&sender);
             let handler = ExecuteScriptCompletedHandler::create(Box::new(move |status, json| {
-                if let Some(sender) = callback_sender.lock().unwrap().take() {
+                if let Some(sender) = callback_sender
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
                     let _ = sender.send(status.map(|()| json).map_err(|error| error.to_string()));
                 }
                 Ok(())
             }));
             // Tauri runs this closure on the UI thread that owns the controller.
             let result = unsafe {
-                platform_webview.controller().CoreWebView2().and_then(|webview| {
-                    let script = HSTRING::from(script);
-                    webview.ExecuteScript(PCWSTR(script.as_ptr()), &handler)
-                })
+                platform_webview
+                    .controller()
+                    .CoreWebView2()
+                    .and_then(|webview| {
+                        let script = HSTRING::from(script);
+                        webview.ExecuteScript(PCWSTR(script.as_ptr()), &handler)
+                    })
             };
             if let Err(error) = result {
-                if let Some(sender) = sender.lock().unwrap().take() {
+                if let Some(sender) = sender.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     let _ = sender.send(Err(error.to_string()));
                 }
             }
@@ -658,7 +699,11 @@ async fn eval_json(app: &AppHandle, script: &str) -> Result<Value, String> {
 }
 
 async fn document_state(app: &AppHandle) -> Result<Value, String> {
-    eval_json(app, "({url: location.href, ready: document.readyState, started: performance.timeOrigin})").await
+    eval_json(
+        app,
+        "({url: location.href, ready: document.readyState, started: performance.timeOrigin})",
+    )
+    .await
 }
 
 /// Best-effort CSS viewport dimensions and devicePixelRatio for mapping
@@ -724,9 +769,8 @@ pub(crate) fn prune_capture_dir(
     }
     let mut entries: Vec<CaptureEntry> = Vec::new();
     for entry in read_dir {
-        let entry = entry.map_err(|e| {
-            format!("Failed to read captures dir {}: {e}", dir.display())
-        })?;
+        let entry =
+            entry.map_err(|e| format!("Failed to read captures dir {}: {e}", dir.display()))?;
         // A capture removed concurrently between listing and metadata is
         // simply skipped; the bounds still converge on the next save.
         let metadata = match entry.metadata() {
@@ -834,7 +878,10 @@ pub(crate) async fn capture_screenshot(
             // STREAM_SEEK_SET = 0: rewind to the beginning.
             let hr = seek(raw, 0, 0, std::ptr::null_mut());
             if hr.is_err() {
-                return Err(format!("Screenshot stream seek failed (HRESULT {:#x})", hr.0));
+                return Err(format!(
+                    "Screenshot stream seek failed (HRESULT {:#x})",
+                    hr.0
+                ));
             }
             let mut bytes = Vec::new();
             let mut buffer = vec![0u8; 65_536];
@@ -847,7 +894,10 @@ pub(crate) async fn capture_screenshot(
                     &mut read_count,
                 );
                 if hr.is_err() {
-                    return Err(format!("Screenshot stream read failed (HRESULT {:#x})", hr.0));
+                    return Err(format!(
+                        "Screenshot stream read failed (HRESULT {:#x})",
+                        hr.0
+                    ));
                 }
                 if read_count == 0 {
                     break;
@@ -870,8 +920,12 @@ pub(crate) async fn capture_screenshot(
         .app_local_data_dir()
         .map_err(|e| e.to_string())?
         .join("captures");
-    std::fs::create_dir_all(&captures_dir)
-        .map_err(|e| format!("failed to create captures dir {}: {e}", captures_dir.display()))?;
+    std::fs::create_dir_all(&captures_dir).map_err(|e| {
+        format!(
+            "failed to create captures dir {}: {e}",
+            captures_dir.display()
+        )
+    })?;
     let file_path = captures_dir.join(format!("{capture_id}.png"));
 
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -885,16 +939,27 @@ pub(crate) async fn capture_screenshot(
             // `shlwapi` entry point needs no COM apartment guarantee.
             let stream_raw = unsafe { SHCreateMemStream(std::ptr::null(), 0) };
             if stream_raw.is_null() {
-                if let Some(s) = with_sender.lock().unwrap().take() {
+                if let Some(s) = with_sender
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
                     let _ = s.send(Err("Failed to create screenshot stream".to_string()));
                 }
                 return;
             }
-            *with_stream_cell.lock().unwrap() = Some(stream_raw as usize);
+            let mut stream_slot = with_stream_cell
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *stream_slot = Some(stream_raw as usize);
 
             let handler_sender = Arc::clone(&with_sender);
             let handler = CapturePreviewCompletedHandler::create(Box::new(move |status| {
-                if let Some(s) = handler_sender.lock().unwrap().take() {
+                if let Some(s) = handler_sender
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
                     let _ = s.send(status.map_err(|e| e.to_string()));
                 }
                 Ok(())
@@ -907,7 +972,11 @@ pub(crate) async fn capture_screenshot(
                 Err(error) => {
                     // The async side owns the stream and releases it exactly
                     // once after the completion is observed.
-                    if let Some(s) = with_sender.lock().unwrap().take() {
+                    if let Some(s) = with_sender
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
                         let _ = s.send(Err(format!("Failed to get CoreWebView2: {error}")));
                     }
                     return;
@@ -923,13 +992,17 @@ pub(crate) async fn capture_screenshot(
                 capture(core_raw, image_format, stream_raw, handler.as_raw())
             };
             if result.is_err() {
-                if let Some(s) = with_sender.lock().unwrap().take() {
+                if let Some(s) = with_sender
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
                     let _ = s.send(Err(format!("CapturePreview failed (HRESULT {:#x})", result.0)));
                 }
             }
     });
     if let Err(error) = with_result {
-        if let Some(raw) = stream_cell.lock().unwrap().take() {
+        if let Some(raw) = stream_cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
             unsafe { release_stream(raw as *mut c_void) };
         }
         return Err(error.to_string());
@@ -942,7 +1015,7 @@ pub(crate) async fn capture_screenshot(
     let _ = eval_script(app, "['__kotoba_cursor__','__apsis_ai_cursor__','__apsis_reticle__'].forEach(id=>{const e=document.getElementById(id);if(e)e.style.visibility='';});");
     let stream_opt = stream_cell
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .take()
         .map(|value| value as *mut c_void)
         .filter(|raw| !raw.is_null());
@@ -972,7 +1045,12 @@ pub(crate) async fn capture_screenshot(
     // Bound captures/ retention (100 files / 128 MiB). Best-effort: a
     // failed prune never fails a capture that was just saved.
     let _ = prune_capture_dir(&captures_dir, MAX_CAPTURE_FILES, MAX_CAPTURE_TOTAL_BYTES);
-    Ok((capture_id, file_path.to_string_lossy().to_string(), width, height))
+    Ok((
+        capture_id,
+        file_path.to_string_lossy().to_string(),
+        width,
+        height,
+    ))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1167,12 +1245,20 @@ pub async fn fetch_image_asset(app: &AppHandle, url: &str) -> Result<FetchedImag
         .app_local_data_dir()
         .map_err(|e| e.to_string())?
         .join("captures");
-    std::fs::create_dir_all(&captures_dir)
-        .map_err(|e| format!("failed to create captures dir {}: {e}", captures_dir.display()))?;
+    std::fs::create_dir_all(&captures_dir).map_err(|e| {
+        format!(
+            "failed to create captures dir {}: {e}",
+            captures_dir.display()
+        )
+    })?;
     let file_path = captures_dir.join(format!("{capture_id}.{ext}"));
     let byte_len = bytes.len();
-    std::fs::write(&file_path, &bytes)
-        .map_err(|e| format!("Failed to save fetched image to {}: {e}", file_path.display()))?;
+    std::fs::write(&file_path, &bytes).map_err(|e| {
+        format!(
+            "Failed to save fetched image to {}: {e}",
+            file_path.display()
+        )
+    })?;
     // Bound captures/ retention (100 files / 128 MiB). Best-effort: a
     // failed prune never fails an image that was just saved.
     let _ = prune_capture_dir(&captures_dir, MAX_CAPTURE_FILES, MAX_CAPTURE_TOTAL_BYTES);
@@ -1280,7 +1366,10 @@ pub(crate) async fn open_live_page(
     check_browser_egress_allowed(url)?;
     if !cfg!(target_os = "windows") {
         let page = fetch_public_page(url, open).await?;
-        return Ok((serde_json::to_value(page).map_err(|error| error.to_string())?, false));
+        return Ok((
+            serde_json::to_value(page).map_err(|error| error.to_string())?,
+            false,
+        ));
     }
     let _lock = LIVE_ACTION_LOCK.lock().await;
     let requested = Url::parse(url).map_err(|error| format!("Invalid source URL: {error}"))?;
@@ -1302,9 +1391,14 @@ pub(crate) async fn open_live_page(
         if let Ok(Ok(state)) = timeout(Duration::from_millis(300), document_state(app)).await {
             let current = state["url"].as_str().and_then(|url| Url::parse(url).ok());
             let changed = !had_webview
-                || previous.as_ref().is_some_and(|old| state["started"] != old["started"]);
+                || previous
+                    .as_ref()
+                    .is_some_and(|old| state["started"] != old["started"]);
             if let Some(current) = current.filter(|url| {
-                matches!(url.scheme(), "http" | "https") && (*url == requested || changed || (url.origin() == requested.origin() && url.path() == requested.path()))
+                matches!(url.scheme(), "http" | "https")
+                    && (*url == requested
+                        || changed
+                        || (url.origin() == requested.origin() && url.path() == requested.path()))
             }) {
                 if state["ready"] == "complete" {
                     check_browser_egress_allowed(current.as_str())?;
@@ -1320,7 +1414,10 @@ pub(crate) async fn open_live_page(
         return Err("The live browser did not finish loading the requested page".into());
     }
     let page = fetch_public_page(requested.as_str(), |_| {}).await?;
-    Ok((serde_json::to_value(page).map_err(|error| error.to_string())?, false))
+    Ok((
+        serde_json::to_value(page).map_err(|error| error.to_string())?,
+        false,
+    ))
 }
 
 /// Read the settled page after a navigation and prove the snapshot belongs to
@@ -1343,7 +1440,9 @@ async fn read_settled_document(app: &AppHandle) -> Result<Option<(Url, Value, Va
         while Instant::now() < deadline {
             if let Ok(state) = document_state(app).await {
                 if state["ready"] == "complete" {
-                    if let Some(candidate) = state["url"].as_str().and_then(|url| Url::parse(url).ok()) {
+                    if let Some(candidate) =
+                        state["url"].as_str().and_then(|url| Url::parse(url).ok())
+                    {
                         if matches!(candidate.scheme(), "http" | "https") {
                             observed = Some((candidate, state["started"].clone()));
                             break;
@@ -1379,7 +1478,9 @@ pub(crate) async fn live_action(
 ) -> Result<Value, String> {
     let lock_guard = LIVE_ACTION_LOCK.lock().await;
     let state = document_state(app).await?;
-    let url = state["url"].as_str().and_then(|url| Url::parse(url).ok())
+    let url = state["url"]
+        .as_str()
+        .and_then(|url| Url::parse(url).ok())
         .ok_or_else(|| "The live browser has no loaded page".to_string())?;
     check_browser_egress_allowed(url.as_str())?;
     public_addresses(&url).await?;
@@ -1389,7 +1490,10 @@ pub(crate) async fn live_action(
     let before_url = url.as_str().to_string();
     let result = live_action_on(app, action, args, &url).await;
 
-    if matches!(action, "click" | "type" | "clickAt" | "select" | "pressKey" | "goBack") {
+    if matches!(
+        action,
+        "click" | "type" | "clickAt" | "select" | "pressKey" | "goBack"
+    ) {
         let navigated = match &result {
             Err(e) if e.contains("navigated") => true,
             Ok(val) if !val.get("page").is_some_and(|page| page.is_object()) => true,
@@ -1418,11 +1522,13 @@ pub(crate) async fn live_action(
                 Some(settled) => settled,
                 None => {
                     return Err(
-                        "The live page navigated but the new page did not finish loading".to_string(),
+                        "The live page navigated but the new page did not finish loading"
+                            .to_string(),
                     )
                 }
             };
-            let new_document = settled_url.as_str() != before_url || generation != before_generation;
+            let new_document =
+                settled_url.as_str() != before_url || generation != before_generation;
             if !new_document && !settle_confirmed && action != "goBack" {
                 return Err(
                     "The live page did not settle after the action, so the result could not be confirmed. Read the page again before continuing."
@@ -1452,7 +1558,8 @@ pub(crate) async fn read_current_page(app: &AppHandle) -> Result<Value, String> 
     let url = loop {
         if let Ok(state) = document_state(app).await {
             if state["ready"] == "complete" {
-                if let Some(candidate) = state["url"].as_str().and_then(|url| Url::parse(url).ok()) {
+                if let Some(candidate) = state["url"].as_str().and_then(|url| Url::parse(url).ok())
+                {
                     if matches!(candidate.scheme(), "http" | "https") {
                         break candidate;
                     }
@@ -1493,7 +1600,8 @@ async fn live_action_on(
         url.path()
     ))
     .map_err(|error| error.to_string())?;
-    let id = serde_json::to_string(&uuid::Uuid::new_v4().to_string()).map_err(|error| error.to_string())?;
+    let id = serde_json::to_string(&uuid::Uuid::new_v4().to_string())
+        .map_err(|error| error.to_string())?;
     check_browser_egress_allowed(url.as_str())?;
     let fast_cursor = fast_cursor_script(fast_cursor_env_enabled());
     let start = format!(
@@ -1516,7 +1624,10 @@ async fn live_action_on(
                 Some("pending") => {}
                 Some("done") => return Ok(result["value"].clone()),
                 Some("error") => {
-                    return Err(result["error"].as_str().unwrap_or("Live browser action failed").to_string());
+                    return Err(result["error"]
+                        .as_str()
+                        .unwrap_or("Live browser action failed")
+                        .to_string());
                 }
                 _ => return Err("The live page navigated before the action finished".into()),
             }
@@ -1630,7 +1741,9 @@ async fn public_addresses(url: &Url) -> Result<Vec<std::net::SocketAddr>, String
     {
         return Err("Use a public HTTP or HTTPS URL without credentials".into());
     }
-    let host = url.host().ok_or_else(|| "Source URL has no host".to_string())?;
+    let host = url
+        .host()
+        .ok_or_else(|| "Source URL has no host".to_string())?;
     let port = url.port_or_known_default().expect("checked above");
     match host {
         url::Host::Domain(domain) => {
@@ -1760,10 +1873,8 @@ mod tab_capture_rollback_tests {
 
     impl TempCaptureDir {
         fn new(label: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "kotoba-{label}-{}",
-                uuid::Uuid::new_v4()
-            ));
+            let path =
+                std::env::temp_dir().join(format!("kotoba-{label}-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&path).expect("create temp captures dir");
             Self(path)
         }
@@ -1790,8 +1901,7 @@ mod tab_capture_rollback_tests {
         std::fs::create_dir_all(&subdir).expect("create subdir");
         write_capture(&subdir, "nested.png", b"nested");
 
-        let removed =
-            prune_capture_dir(&dir.0, 2, u64::MAX).expect("prune by count");
+        let removed = prune_capture_dir(&dir.0, 2, u64::MAX).expect("prune by count");
         assert_eq!(removed, 3);
         assert!(!dir.0.join("cap-00.png").exists());
         assert!(!dir.0.join("cap-01.png").exists());
@@ -1821,9 +1931,8 @@ mod tab_capture_rollback_tests {
         let dir = TempCaptureDir::new("prune-noop");
         write_capture(&dir.0, "cap-a.png", b"aaaa");
         write_capture(&dir.0, "cap-b.png", b"bbbb");
-        let removed =
-            prune_capture_dir(&dir.0, MAX_CAPTURE_FILES, MAX_CAPTURE_TOTAL_BYTES)
-                .expect("prune within limits");
+        let removed = prune_capture_dir(&dir.0, MAX_CAPTURE_FILES, MAX_CAPTURE_TOTAL_BYTES)
+            .expect("prune within limits");
         assert_eq!(removed, 0);
         assert!(dir.0.join("cap-a.png").exists());
         assert!(dir.0.join("cap-b.png").exists());
@@ -1859,8 +1968,8 @@ mod tab_capture_rollback_tests {
             "big.png",
             &vec![7u8; MAX_CAPTURE_PNG_BYTES as usize + 1],
         );
-        let err = load_capture_png_from_dir(&dir.0, "big")
-            .expect_err("over-cap png must be rejected");
+        let err =
+            load_capture_png_from_dir(&dir.0, "big").expect_err("over-cap png must be rejected");
         assert!(err.contains("16 MiB"), "unexpected error: {err}");
 
         // Traversal ids are still rejected before any path is built, and a
@@ -1869,8 +1978,7 @@ mod tab_capture_rollback_tests {
             load_capture_png_from_dir(&dir.0, "../secret").unwrap_err(),
             "Invalid capture id"
         );
-        let missing_err =
-            load_capture_png_from_dir(&dir.0, "missing").expect_err("missing png");
+        let missing_err = load_capture_png_from_dir(&dir.0, "missing").expect_err("missing png");
         assert!(
             missing_err.contains("Failed to load capture"),
             "unexpected error: {missing_err}"
@@ -1894,8 +2002,7 @@ mod tab_capture_rollback_tests {
         // Simulate browser_open_tab: record first (evicts oldest inactive,
         // t1), then the navigation fails and the caller rolls back only
         // its own mutation.
-        let (phantom_id, undo) =
-            record_tab_open_for_rollback("https://example.com/new", "New");
+        let (phantom_id, undo) = record_tab_open_for_rollback("https://example.com/new", "New");
         assert!(undo.evicted.is_some(), "opening at the cap must evict");
         assert_eq!(active_id().as_deref(), Some(phantom_id.as_str()));
         assert!(
@@ -2006,21 +2113,17 @@ mod tab_capture_rollback_tests {
     #[tokio::test]
     async fn tab_navigation_lock_blocks_concurrent_holders() {
         let guard = lock_tab_navigation().await;
-        let blocked = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            lock_tab_navigation(),
-        )
-        .await;
+        let blocked =
+            tokio::time::timeout(std::time::Duration::from_millis(100), lock_tab_navigation())
+                .await;
         assert!(
             blocked.is_err(),
             "a second tab navigation must wait while the first holds the lock"
         );
         drop(guard);
-        let _second = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            lock_tab_navigation(),
-        )
-        .await
-        .expect("lock must be free once the first guard is dropped");
+        let _second =
+            tokio::time::timeout(std::time::Duration::from_secs(5), lock_tab_navigation())
+                .await
+                .expect("lock must be free once the first guard is dropped");
     }
 }

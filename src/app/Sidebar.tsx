@@ -432,6 +432,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   // --- Windowing state (only used when isLarge) --------------------------
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
   const [range, setRange] = useState<{ start: number; end: number }>({ start: 0, end: 80 });
   const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
   const flatItems = useMemo<FlatItem[]>(() => {
@@ -508,27 +509,57 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const handleListScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el || flatItems.length === 0) return;
-    const next = rangeForViewport(flatItems, el.scrollTop, el.clientHeight);
-    setRange((prev) => (prev.start === next.start && prev.end === next.end ? prev : next));
+    // Coalesce to one binary search per frame: a trackpad or wheel scroll
+    // fires several events per frame and each one used to run a full range
+    // search plus a re-render of both section lists.
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const node = scrollRef.current;
+      if (!node) return;
+      const next = rangeForViewport(flatItems, node.scrollTop, node.clientHeight);
+      setRange((prev) => (prev.start === next.start && prev.end === next.end ? prev : next));
+    });
   }, [flatItems]);
+
+  useEffect(
+    () => () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    },
+    [],
+  );
 
   // Measure + keep the window correct on resize / list changes.
   useEffect(() => {
     if (!isLarge) return;
     const el = scrollRef.current;
     if (!el) return;
+    let raf = 0;
     const sync = () => {
-      const next = rangeForViewport(flatItems, el.scrollTop, el.clientHeight);
-      setRange((prev) => (prev.start === next.start && prev.end === next.end ? prev : next));
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        const next = rangeForViewport(flatItems, el.scrollTop, el.clientHeight);
+        setRange((prev) => (prev.start === next.start && prev.end === next.end ? prev : next));
+      });
     };
     sync();
     if (typeof ResizeObserver !== "undefined") {
       const ro = new ResizeObserver(sync);
       ro.observe(el);
-      return () => ro.disconnect();
+      return () => {
+        if (raf) cancelAnimationFrame(raf);
+        ro.disconnect();
+      };
     }
     window.addEventListener("resize", sync);
-    return () => window.removeEventListener("resize", sync);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      window.removeEventListener("resize", sync);
+    };
   }, [isLarge, flatItems]);
 
   // Keep the selected row rendered and visible when the selection itself

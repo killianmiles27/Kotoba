@@ -11,6 +11,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -34,7 +35,10 @@ impl ChatGptOAuthProvider {
             .filter(|t| !t.trim().is_empty());
         Self {
             access_token,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 }
@@ -72,6 +76,16 @@ const AUTH_FAILED_MSG: &str =
     "Authentication failed — check your API key or sign in again in Settings";
 /// Human-readable message shown in the chat UI when the provider rate-limits us.
 const RATE_LIMIT_MSG: &str = "Rate limit reached — wait a moment or switch models";
+
+/// Longest idle wait for the first streamed chunk before the provider is
+/// treated as stalled (mirrors `openai_compat.rs`).
+const STREAM_FIRST_TOKEN_TIMEOUT: Duration = Duration::from_secs(180);
+/// Longest idle wait between streamed chunks once the turn is flowing.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Message returned (as a retryable [`ProviderError::Network`]) when the
+/// stream goes idle past the budgets above, so a stalled provider can
+/// never hang the conversation lock forever.
+const STREAM_TIMEOUT_MSG: &str = "The AI stream timed out waiting for the next token.";
 
 /// Extract a human-readable message from a provider JSON error body.
 ///
@@ -370,9 +384,13 @@ pub async fn exchange_code(
             "ChatGPT sign-in blocked by deployment egress policy: {error}. No token request was sent (fail-closed)."
         ))
     })?;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| ProviderError::Network(e.to_string()))?;
     let resp = client
         .post(OAUTH_TOKEN_URL)
+        .timeout(Duration::from_secs(30))
         .form(&[
             ("grant_type", "authorization_code"),
             ("client_id", client_id),
@@ -407,9 +425,13 @@ pub async fn refresh_access_token(
             "Token refresh blocked by deployment egress policy: {error}. No request was sent (fail-closed)."
         )
     })?;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
     let resp = client
         .post(OAUTH_TOKEN_URL)
+        .timeout(Duration::from_secs(30))
         .form(&[
             ("grant_type", "refresh_token"),
             ("client_id", client_id),
@@ -708,7 +730,10 @@ fn parse_live_codex_models(payload: &Value) -> Vec<DiscoveredModel> {
             || model_id.contains("sol")
             || model_id.contains("terra")
             || model_id.contains("luna")
-            || item.get("default").and_then(|v| v.as_bool()).unwrap_or(false);
+            || item
+                .get("default")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
         out.push(DiscoveredModel {
             model_id: model_id.to_string(),
@@ -742,6 +767,7 @@ impl LlmProvider for ChatGptOAuthProvider {
             .header("Authorization", format!("Bearer {token}"))
             .header("Accept", "application/json")
             .header("originator", ORIGINATOR)
+            .timeout(Duration::from_secs(12))
             .send()
             .await;
 
@@ -856,7 +882,31 @@ impl LlmProvider for ChatGptOAuthProvider {
 
         let mut stream = resp.bytes_stream();
         let mut buffer = Vec::new();
-        while let Some(chunk) = stream.next().await {
+        let mut saw_chunk = false;
+        'stream: loop {
+            // Idle timeout per chunk (180s before the first chunk, 90s
+            // between later chunks) so a provider that holds the
+            // connection open but sends nothing fails the turn instead
+            // of hanging forever. Mirrors `openai_compat.rs`.
+            let chunk_wait = if saw_chunk {
+                STREAM_IDLE_TIMEOUT
+            } else {
+                STREAM_FIRST_TOKEN_TIMEOUT
+            };
+            let next_chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                res = tokio::time::timeout(chunk_wait, stream.next()) => res,
+            };
+            let chunk = match next_chunk {
+                Ok(Some(c)) => c,
+                Ok(None) => break 'stream,
+                Err(_) if cancel.is_cancelled() => return Err(ProviderError::Cancelled),
+                Err(_) => {
+                    return Err(ProviderError::Network(STREAM_TIMEOUT_MSG.to_string()));
+                }
+            };
+            saw_chunk = true;
             if cancel.is_cancelled() {
                 return Err(ProviderError::Cancelled);
             }
@@ -944,9 +994,7 @@ impl LlmProvider for ChatGptOAuthProvider {
                                 let message = error
                                     .as_ref()
                                     .and_then(|error| {
-                                        parse_error_body(
-                                            &json!({"error": error}).to_string(),
-                                        )
+                                        parse_error_body(&json!({"error": error}).to_string())
                                     })
                                     .unwrap_or_else(|| {
                                         "Responses stream failed or ended early".to_string()
@@ -969,8 +1017,20 @@ mod tests {
     use super::{
         build_auth_url, clean_http_error, parse_callback_query, parse_error_body,
         parse_oauth_callback_query, pkce_code_challenge, pkce_code_verifier, OAuthTokenBundle,
-        ProviderError,
+        ProviderError, STREAM_FIRST_TOKEN_TIMEOUT, STREAM_IDLE_TIMEOUT, STREAM_TIMEOUT_MSG,
     };
+    use std::time::Duration;
+
+    #[test]
+    fn stream_timeout_budgets_match_openai_compat() {
+        // 180s before the first chunk, 90s between later chunks.
+        assert_eq!(STREAM_FIRST_TOKEN_TIMEOUT, Duration::from_secs(180));
+        assert_eq!(STREAM_IDLE_TIMEOUT, Duration::from_secs(90));
+        assert_eq!(
+            STREAM_TIMEOUT_MSG,
+            "The AI stream timed out waiting for the next token."
+        );
+    }
 
     #[test]
     fn auth_url_contains_all_oauth_parameters() {

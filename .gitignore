@@ -12,3 +12,10 @@ qa/
 
 debug.log
 *.log
+src-tauri/gen/
+.impeccable/config.local.json
+.impeccable/hook.*.json
+.impeccable/mocks/
+.impeccable/questions/
+.impeccable/review/
+.impeccable/reference/

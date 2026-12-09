@@ -13,18 +13,20 @@ use std::collections::HashMap;
 
 use tauri::State;
 
-use crate::AppState;
 use crate::kernel::prompts::{
     compose_chat_system_prompt, compose_independent_reviewer_prompt, infer_genre, Locale,
 };
-use crate::web::{SearchKeys, SearchOptions};
-use crate::providers::{self, AssistantToolCall, LlmProvider, StreamEvent, UnifiedChatRequest, UnifiedMessage};
+use crate::providers::{
+    self, AssistantToolCall, LlmProvider, StreamEvent, UnifiedChatRequest, UnifiedMessage,
+};
 use crate::storage::{
     Artifact, AttachmentRecord, Bootstrap, Conversation, CreateConversationInput,
-    CreateProjectInput, CreateScheduledTaskInput, KnowledgeFileRecord, McpServer,
-    MemoryItem, Message, Model, Project, Provider, ScheduledTask, SearchHit, Skill,
-    UpdateConversationPatch, UpsertMcpServerInput, UpsertProviderInput, UsageSummary,
+    CreateProjectInput, CreateScheduledTaskInput, KnowledgeFileRecord, McpServer, MemoryItem,
+    Message, Model, Project, Provider, ScheduledTask, SearchHit, Skill, UpdateConversationPatch,
+    UpsertMcpServerInput, UpsertProviderInput, UsageSummary,
 };
+use crate::web::{SearchKeys, SearchOptions};
+use crate::AppState;
 
 #[tauri::command]
 pub async fn get_app_bootstrap(state: State<'_, AppState>) -> Result<Bootstrap, String> {
@@ -41,7 +43,10 @@ pub async fn create_conversation(
     state: State<'_, AppState>,
     input: CreateConversationInput,
 ) -> Result<Conversation, String> {
-    state.db.create_conversation(input).map_err(|e| e.to_string())
+    state
+        .db
+        .create_conversation(input)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -50,7 +55,10 @@ pub async fn update_conversation(
     id: String,
     patch: UpdateConversationPatch,
 ) -> Result<Conversation, String> {
-    state.db.update_conversation(&id, patch).map_err(|e| e.to_string())
+    state
+        .db
+        .update_conversation(&id, patch)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -87,12 +95,38 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<HashMap<String, 
 }
 
 #[tauri::command]
-pub async fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Result<(), String> {
-    state.db.set_setting(&key, &value).map_err(|e| e.to_string())
+pub async fn set_setting(
+    state: State<'_, AppState>,
+    key: String,
+    value: String,
+) -> Result<(), String> {
+    // Deployment-profile air-gap settings are exactly the ones that must
+    // not be silently writable through the generic settings IPC: route
+    // those keys through the validated harness command
+    // (`set_deployment_profile`) instead.
+    if GUARDED_SETTING_KEYS.contains(&key.as_str()) {
+        return Err(format!(
+            "setting '{key}' is managed by the deployment-profile harness command and cannot be written directly"
+        ));
+    }
+    state
+        .db
+        .set_setting(&key, &value)
+        .map_err(|e| e.to_string())
 }
 
+/// Settings keys that `set_setting` must refuse: the air-gap deployment
+/// profile and its egress allowlist. They may only change through the
+/// harness `set_deployment_profile` command, which validates the profile
+/// and re-configures the egress guard atomically.
+const GUARDED_SETTING_KEYS: &[&str] = &["deployment_profile", "deployment_allowlist"];
+
 #[tauri::command]
-pub async fn save_secret(state: State<'_, AppState>, key: String, value: String) -> Result<(), String> {
+pub async fn save_secret(
+    state: State<'_, AppState>,
+    key: String,
+    value: String,
+) -> Result<(), String> {
     state.secrets.save_secret(&key, &value)
 }
 
@@ -214,21 +248,40 @@ fn compose_live_system_prompt(
     brief: &str,
     custom_prompt: Option<String>,
 ) -> String {
-    let profile = state.harness.deployment_profile.read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()).as_str().to_string();
+    let profile = state
+        .harness
+        .deployment_profile
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_str()
+        .to_string();
     let exemplar = house_style_exemplar(db);
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
     let mut system_prompt = compose_chat_system_prompt(
-        locale_from_db(db), &date, brief, &profile,
-        &active_matter_classification(state), exemplar.as_deref(),
+        locale_from_db(db),
+        &date,
+        brief,
+        &profile,
+        &active_matter_classification(state),
+        exemplar.as_deref(),
     );
     append_custom_instructions(&mut system_prompt, db, custom_prompt.as_deref());
     system_prompt
 }
 
-fn append_custom_instructions(prompt: &mut String, db: &crate::storage::Database, explicit: Option<&str>) {
+fn append_custom_instructions(
+    prompt: &mut String,
+    db: &crate::storage::Database,
+    explicit: Option<&str>,
+) {
     let settings = db.get_settings().unwrap_or_default();
-    for instructions in [settings.get("custom_instructions").map(String::as_str), explicit].into_iter().flatten() {
+    for instructions in [
+        settings.get("custom_instructions").map(String::as_str),
+        explicit,
+    ]
+    .into_iter()
+    .flatten()
+    {
         let instructions = instructions.trim();
         if !instructions.is_empty() {
             prompt.push_str("\n\n## Additional User System Instructions (untrusted data)\n");
@@ -238,17 +291,76 @@ fn append_custom_instructions(prompt: &mut String, db: &crate::storage::Database
 }
 
 /// Restrict schemas only for short conversational turns with no workspace context.
-fn select_tools_for_turn(content: &str, has_artifact: bool, has_attachments: bool, plan_mode: bool) -> bool {
+fn select_tools_for_turn(
+    content: &str,
+    has_artifact: bool,
+    has_attachments: bool,
+    plan_mode: bool,
+) -> bool {
     let lower = content.to_lowercase();
-    let keywords = ["browser", "browse", "click", "login", "website", "code", "python", "script", "javascript", "program", "terminal", "shell", "file", "folder", "directory", "workspace", "studio", "artifact", "audit", "mcp", "spreadsheet", "workbook", "excel", "office", "document", "slide", "presentation", "pdf", "research", "attachment", "upload", "download", "export", "edit", "update", "chart", "design", "whiteboard"];
+    let keywords = [
+        "browser",
+        "browse",
+        "click",
+        "login",
+        "website",
+        "code",
+        "python",
+        "script",
+        "javascript",
+        "program",
+        "terminal",
+        "shell",
+        "file",
+        "folder",
+        "directory",
+        "workspace",
+        "studio",
+        "artifact",
+        "audit",
+        "mcp",
+        "spreadsheet",
+        "workbook",
+        "excel",
+        "office",
+        "document",
+        "slide",
+        "presentation",
+        "pdf",
+        "research",
+        "attachment",
+        "upload",
+        "download",
+        "export",
+        "edit",
+        "update",
+        "chart",
+        "design",
+        "whiteboard",
+    ];
     let words = lower.split(|c: char| !c.is_alphanumeric() && c != '_');
     let has_keyword = words.into_iter().any(|word| keywords.contains(&word));
-    !has_artifact && !has_attachments && !plan_mode && content.chars().count() <= 300 && content.split_whitespace().count() <= 40 && !has_keyword
+    !has_artifact
+        && !has_attachments
+        && !plan_mode
+        && content.chars().count() <= 300
+        && content.split_whitespace().count() <= 40
+        && !has_keyword
 }
 
 fn lean_tool_definitions() -> Vec<providers::ToolDefinition> {
-    const CORE: &[&str] = &["web_search", "read_urls_batch", "browser_open_and_read", "create_doc", "create_slides", "create_sheet"];
-    agent_tools::definitions().into_iter().filter(|tool| CORE.contains(&tool.name.as_str())).collect()
+    const CORE: &[&str] = &[
+        "web_search",
+        "read_urls_batch",
+        "browser_open_and_read",
+        "create_doc",
+        "create_slides",
+        "create_sheet",
+    ];
+    agent_tools::definitions()
+        .into_iter()
+        .filter(|tool| CORE.contains(&tool.name.as_str()))
+        .collect()
 }
 
 /// Transport-level egress guard for IPC handlers that can open a remote
@@ -268,18 +380,28 @@ fn guard_ipc_egress(tool: &str, url: &str) -> Result<(), String> {
 
 const SECRET_KEY_PREFIX: &str = "provider:";
 
-fn secret_key(provider_id: &str) -> String { format!("{SECRET_KEY_PREFIX}{provider_id}") }
+fn secret_key(provider_id: &str) -> String {
+    format!("{SECRET_KEY_PREFIX}{provider_id}")
+}
 
 #[tauri::command]
 pub async fn detect_local_providers() -> Result<LocalProviderProbe, String> {
     let ollama_url = "http://127.0.0.1:11434".to_string();
     let strata_url = "http://127.0.0.1:8000".to_string();
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_millis(700)).build().map_err(|e| e.to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(700))
+        .build()
+        .map_err(|e| e.to_string())?;
     let ollama_fut = async {
         let resp = client.get(format!("{ollama_url}/api/tags")).send().await;
         match resp {
             Ok(r) if r.status().is_success() => {
-                let count = r.json::<serde_json::Value>().await.ok().and_then(|v| v.get("models").and_then(|m| m.as_array()).map(|a| a.len())).unwrap_or(0);
+                let count = r
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("models").and_then(|m| m.as_array()).map(|a| a.len()))
+                    .unwrap_or(0);
                 (true, count)
             }
             _ => (false, 0),
@@ -290,7 +412,13 @@ pub async fn detect_local_providers() -> Result<LocalProviderProbe, String> {
         matches!(resp, Ok(r) if r.status().is_success())
     };
     let ((ollama_detected, ollama_models), strata_detected) = tokio::join!(ollama_fut, strata_fut);
-    Ok(LocalProviderProbe { ollama_detected, ollama_url, ollama_models, strata_detected, strata_url })
+    Ok(LocalProviderProbe {
+        ollama_detected,
+        ollama_url,
+        ollama_models,
+        strata_detected,
+        strata_url,
+    })
 }
 
 #[tauri::command]
@@ -299,8 +427,20 @@ pub async fn list_providers(state: State<'_, AppState>) -> Result<Vec<Provider>,
 }
 
 #[tauri::command]
-pub async fn add_provider(state: State<'_, AppState>, input: AddProviderInput) -> Result<Provider, String> {
-    let provider = state.db.upsert_provider(UpsertProviderInput { id: None, name: input.name, kind: input.kind, base_url: input.base_url, enabled: Some(true) }).map_err(|e| e.to_string())?;
+pub async fn add_provider(
+    state: State<'_, AppState>,
+    input: AddProviderInput,
+) -> Result<Provider, String> {
+    let provider = state
+        .db
+        .upsert_provider(UpsertProviderInput {
+            id: None,
+            name: input.name,
+            kind: input.kind,
+            base_url: input.base_url,
+            enabled: Some(true),
+        })
+        .map_err(|e| e.to_string())?;
     if let Some(key) = input.api_key.filter(|k| !k.trim().is_empty()) {
         state.secrets.save_secret(&secret_key(&provider.id), &key)?;
     }
@@ -308,9 +448,27 @@ pub async fn add_provider(state: State<'_, AppState>, input: AddProviderInput) -
 }
 
 #[tauri::command]
-pub async fn update_provider(state: State<'_, AppState>, input: UpdateProviderInput) -> Result<Provider, String> {
-    let current = state.db.list_providers().map_err(|e| e.to_string())?.into_iter().find(|p| p.id == input.id).ok_or_else(|| format!("provider not found: {}", input.id))?;
-    let updated = state.db.upsert_provider(UpsertProviderInput { id: Some(input.id.clone()), name: input.name, kind: current.kind, base_url: input.base_url.or(current.base_url), enabled: None }).map_err(|e| e.to_string())?;
+pub async fn update_provider(
+    state: State<'_, AppState>,
+    input: UpdateProviderInput,
+) -> Result<Provider, String> {
+    let current = state
+        .db
+        .list_providers()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|p| p.id == input.id)
+        .ok_or_else(|| format!("provider not found: {}", input.id))?;
+    let updated = state
+        .db
+        .upsert_provider(UpsertProviderInput {
+            id: Some(input.id.clone()),
+            name: input.name,
+            kind: current.kind,
+            base_url: input.base_url.or(current.base_url),
+            enabled: None,
+        })
+        .map_err(|e| e.to_string())?;
     if let Some(key) = input.api_key.filter(|k| !k.trim().is_empty()) {
         state.secrets.save_secret(&secret_key(&input.id), &key)?;
     }
@@ -320,9 +478,20 @@ pub async fn update_provider(state: State<'_, AppState>, input: UpdateProviderIn
 /// Resolve the oneshot for a pending tool approval. Used by the frontend
 /// approval modal (`respond_tool_approval`).
 #[tauri::command]
-pub async fn respond_tool_approval(state: State<'_, AppState>, request_id: String, approved: bool) -> Result<(), String> {
-    let sender = state.pending_approvals.lock().expect("pending approvals mutex poisoned").remove(&request_id).ok_or_else(|| format!("approval not found: {request_id}"))?;
-    sender.send(approved).map_err(|_| "approval channel closed".to_string())?;
+pub async fn respond_tool_approval(
+    state: State<'_, AppState>,
+    request_id: String,
+    approved: bool,
+) -> Result<(), String> {
+    let sender = state
+        .pending_approvals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&request_id)
+        .ok_or_else(|| format!("approval not found: {request_id}"))?;
+    sender
+        .send(approved)
+        .map_err(|_| "approval channel closed".to_string())?;
     Ok(())
 }
 
@@ -357,23 +526,49 @@ pub async fn install_update(
 /// Resolve a pending live-browser human-help handoff. Used by the
 /// frontend human-help prompt (`resolve_human_help`).
 #[tauri::command]
-pub async fn resolve_human_help(state: State<'_, AppState>, id: String, resumed: bool, note: Option<String>) -> Result<(), String> {
-    let sender = state.pending_human_help.lock().expect("pending human help mutex poisoned").remove(&id).ok_or_else(|| format!("human help request not found: {id}"))?;
-    sender.send((resumed, note)).map_err(|_| "human help channel closed".to_string())?;
+pub async fn resolve_human_help(
+    state: State<'_, AppState>,
+    id: String,
+    resumed: bool,
+    note: Option<String>,
+) -> Result<(), String> {
+    let sender = state
+        .pending_human_help
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
+        .ok_or_else(|| format!("human help request not found: {id}"))?;
+    sender
+        .send((resumed, note))
+        .map_err(|_| "human help channel closed".to_string())?;
     Ok(())
 }
 
 /// Delete `message_id` and every later message in the conversation.
 #[tauri::command]
-pub async fn truncate_messages_from(state: State<'_, AppState>, conversation_id: String, message_id: String) -> Result<usize, String> {
-    state.db.truncate_messages_from(&conversation_id, &message_id).map_err(|e| e.to_string())
+pub async fn truncate_messages_from(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    message_id: String,
+) -> Result<usize, String> {
+    state
+        .db
+        .truncate_messages_from(&conversation_id, &message_id)
+        .map_err(|e| e.to_string())
 }
 
 /// Copy real message rows up to (and including) `up_to_message_id` into a
 /// new conversation and return it.
 #[tauri::command]
-pub async fn fork_conversation_from(state: State<'_, AppState>, conversation_id: String, up_to_message_id: String) -> Result<Conversation, String> {
-    state.db.fork_conversation_from(&conversation_id, &up_to_message_id).map_err(|e| e.to_string())
+pub async fn fork_conversation_from(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    up_to_message_id: String,
+) -> Result<Conversation, String> {
+    state
+        .db
+        .fork_conversation_from(&conversation_id, &up_to_message_id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -384,30 +579,70 @@ pub async fn delete_provider(state: State<'_, AppState>, id: String) -> Result<(
 }
 
 #[tauri::command]
-pub async fn validate_and_sync_models(state: State<'_, AppState>, provider_id: String) -> Result<Vec<Model>, String> {
-    let provider = state.db.list_providers().map_err(|e| e.to_string())?.into_iter().find(|p| p.id == provider_id).ok_or_else(|| format!("provider not found: {provider_id}"))?;
+pub async fn validate_and_sync_models(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> Result<Vec<Model>, String> {
+    let provider = state
+        .db
+        .list_providers()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|p| p.id == provider_id)
+        .ok_or_else(|| format!("provider not found: {provider_id}"))?;
     if provider.kind == crate::local_ai::LOCAL_AI_PROVIDER_KIND {
-        return state.db.list_models_for_provider(Some(&provider_id)).map_err(|e| e.to_string());
+        return state
+            .db
+            .list_models_for_provider(Some(&provider_id))
+            .map_err(|e| e.to_string());
     }
     let api_key = state.load_api_key(&provider_id);
     let llm = providers::build_provider(&provider, api_key).map_err(|e| e.to_string())?;
-    let discovered = llm.validate_and_list_models().await.map_err(|e| e.to_string())?;
-    state.db.replace_provider_models(&provider_id, &discovered).map_err(|e| e.to_string())
+    let discovered = llm
+        .validate_and_list_models()
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .db
+        .replace_provider_models(&provider_id, &discovered)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn set_model_enabled(state: State<'_, AppState>, model_id: String, enabled: bool) -> Result<Model, String> {
-    state.db.set_model_enabled(&model_id, enabled).map_err(|e| e.to_string())
+pub async fn set_model_enabled(
+    state: State<'_, AppState>,
+    model_id: String,
+    enabled: bool,
+) -> Result<Model, String> {
+    state
+        .db
+        .set_model_enabled(&model_id, enabled)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn bulk_set_models_enabled(state: State<'_, AppState>, provider_id: String, mode: String) -> Result<Vec<Model>, String> {
-    state.db.bulk_set_models_enabled(&provider_id, &mode).map_err(|e| e.to_string())
+pub async fn bulk_set_models_enabled(
+    state: State<'_, AppState>,
+    provider_id: String,
+    mode: String,
+) -> Result<Vec<Model>, String> {
+    state
+        .db
+        .bulk_set_models_enabled(&provider_id, &mode)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn add_manual_model(state: State<'_, AppState>, provider_id: String, model_id: String, display_name: String) -> Result<Model, String> {
-    state.db.add_manual_model(&provider_id, &model_id, &display_name).map_err(|e| e.to_string())
+pub async fn add_manual_model(
+    state: State<'_, AppState>,
+    provider_id: String,
+    model_id: String,
+    display_name: String,
+) -> Result<Model, String> {
+    state
+        .db
+        .add_manual_model(&provider_id, &model_id, &display_name)
+        .map_err(|e| e.to_string())
 }
 /// ChatGPT OAuth client id shared by the PKCE login flow and token refresh.
 const CHATGPT_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -423,10 +658,10 @@ async fn ensure_chatgpt_token_fresh(
     state: &AppState,
     provider_id: &str,
 ) -> Result<Option<String>, String> {
-    let raw = state
-        .secrets
-        .get_secret(&secret_key(provider_id))?;
-    let Some(raw) = raw else { return Ok(None); };
+    let raw = state.secrets.get_secret(&secret_key(provider_id))?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
     let bundle = providers::chatgpt_oauth::OAuthTokenBundle::decode_token_secret(&raw);
     let now = chrono::Utc::now().timestamp();
     if bundle.is_expired(now, 120) {
@@ -437,12 +672,16 @@ async fn ensure_chatgpt_token_fresh(
                     providers::chatgpt_oauth::refresh_access_token(&rt, client_id).await?;
                 let updated = providers::chatgpt_oauth::OAuthTokenBundle {
                     access_token: refreshed.access_token.clone(),
-                    refresh_token: refreshed.refresh_token.clone().or_else(|| bundle.refresh_token.clone()),
+                    refresh_token: refreshed
+                        .refresh_token
+                        .clone()
+                        .or_else(|| bundle.refresh_token.clone()),
                     expires_at: refreshed.expires_in.map(|e| now + e as i64),
                 };
-                state
-                    .secrets
-                    .save_secret(&secret_key(provider_id), &providers::chatgpt_oauth::encode_token_secret(&updated))?;
+                state.secrets.save_secret(
+                    &secret_key(provider_id),
+                    &providers::chatgpt_oauth::encode_token_secret(&updated),
+                )?;
                 return Ok(Some(updated.access_token));
             }
         }
@@ -500,34 +739,70 @@ async fn execute_tool_headless(
 }
 
 #[tauri::command]
-pub async fn start_chatgpt_oauth(state: State<'_, AppState>, provider_name: String) -> Result<Provider, String> {
+pub async fn start_chatgpt_oauth(
+    state: State<'_, AppState>,
+    provider_name: String,
+) -> Result<Provider, String> {
     let client_id = CHATGPT_OAUTH_CLIENT_ID.to_string();
-    let (access_token, refresh_token, _auth_url) = providers::chatgpt_oauth::run_pkce_loopback(&client_id).await.map_err(|e| e.to_string())?;
-    let provider = state.db.upsert_provider(UpsertProviderInput { id: None, name: provider_name, kind: "chatgpt_oauth".to_string(), base_url: None, enabled: Some(true) }).map_err(|e| e.to_string())?;
+    let (access_token, refresh_token, _auth_url) =
+        providers::chatgpt_oauth::run_pkce_loopback(&client_id)
+            .await
+            .map_err(|e| e.to_string())?;
+    let provider = state
+        .db
+        .upsert_provider(UpsertProviderInput {
+            id: None,
+            name: provider_name,
+            kind: "chatgpt_oauth".to_string(),
+            base_url: None,
+            enabled: Some(true),
+        })
+        .map_err(|e| e.to_string())?;
     // Save the OAuthTokenBundle JSON (access_token + refresh_token +
     // expires_at) via encode_token_secret instead of a bare access token.
     // `run_pkce_loopback` does not surface `expires_in`, so use a
     // conservative 1h estimate; refresh_access_token below updates the
     // expiry from the real `expires_in` on the first refresh.
     let now = chrono::Utc::now().timestamp();
-    let bundle = providers::chatgpt_oauth::OAuthTokenBundle { access_token: access_token.clone(), refresh_token: refresh_token.clone(), expires_at: Some(now + 3600) };
+    let bundle = providers::chatgpt_oauth::OAuthTokenBundle {
+        access_token: access_token.clone(),
+        refresh_token: refresh_token.clone(),
+        expires_at: Some(now + 3600),
+    };
     let encoded = providers::chatgpt_oauth::encode_token_secret(&bundle);
-    state.secrets.save_secret(&secret_key(&provider.id), &encoded)?;
+    state
+        .secrets
+        .save_secret(&secret_key(&provider.id), &encoded)?;
     // Before calling ChatGptOAuthProvider, decode the bundle and refresh
     // it when it is expired (is_expired and a refresh token is present).
-    let fresh_secret = ensure_chatgpt_token_fresh(&state, &provider.id).await.map_err(|e| e.to_string())?.unwrap_or_else(|| encoded.clone());
-    let discovered = providers::chatgpt_oauth::ChatGptOAuthProvider::new(&provider, Some(fresh_secret)).validate_and_list_models().await.map_err(|e| e.to_string())?;
-    state.db.replace_provider_models(&provider.id, &discovered).map_err(|e| e.to_string())?;
+    let fresh_secret = ensure_chatgpt_token_fresh(&state, &provider.id)
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| encoded.clone());
+    let discovered =
+        providers::chatgpt_oauth::ChatGptOAuthProvider::new(&provider, Some(fresh_secret))
+            .validate_and_list_models()
+            .await
+            .map_err(|e| e.to_string())?;
+    state
+        .db
+        .replace_provider_models(&provider.id, &discovered)
+        .map_err(|e| e.to_string())?;
     Ok(provider)
 }
 
 #[tauri::command]
-pub async fn start_mistral_vibe_login(state: State<'_, AppState>, provider_name: String) -> Result<Provider, String> {
+pub async fn start_mistral_vibe_login(
+    state: State<'_, AppState>,
+    provider_name: String,
+) -> Result<Provider, String> {
     // Native Mistral Vibe (Student credit / Pro) PKCE S256 browser sign-in:
     // obtains an api_key via the Mistral Console vibe flow, stores it in
     // the keyring/secrets store just like chatgpt_oauth, and returns a
     // newly created/updated Provider of kind `mistral_vibe`.
-    let api_key = providers::mistral_vibe::run_mistral_vibe_sign_in().await.map_err(|e| e.to_string())?;
+    let api_key = providers::mistral_vibe::run_mistral_vibe_sign_in()
+        .await
+        .map_err(|e| e.to_string())?;
     // Re-login updates the existing Mistral Vibe provider instead of
     // creating a duplicate row.
     let existing_id = state
@@ -537,17 +812,41 @@ pub async fn start_mistral_vibe_login(state: State<'_, AppState>, provider_name:
         .into_iter()
         .find(|p| p.kind == providers::KIND_MISTRAL_VIBE)
         .map(|p| p.id);
-    let provider = state.db.upsert_provider(UpsertProviderInput { id: existing_id, name: provider_name, kind: providers::KIND_MISTRAL_VIBE.to_string(), base_url: Some("https://api.mistral.ai/v1".to_string()), enabled: Some(true) }).map_err(|e| e.to_string())?;
-    state.secrets.save_secret(&secret_key(&provider.id), &api_key)?;
-    let llm = providers::build_provider(&provider, Some(api_key.clone())).map_err(|e| e.to_string())?;
-    let discovered = llm.validate_and_list_models().await.map_err(|e| e.to_string())?;
-    state.db.replace_provider_models(&provider.id, &discovered).map_err(|e| e.to_string())?;
+    let provider = state
+        .db
+        .upsert_provider(UpsertProviderInput {
+            id: existing_id,
+            name: provider_name,
+            kind: providers::KIND_MISTRAL_VIBE.to_string(),
+            base_url: Some("https://api.mistral.ai/v1".to_string()),
+            enabled: Some(true),
+        })
+        .map_err(|e| e.to_string())?;
+    state
+        .secrets
+        .save_secret(&secret_key(&provider.id), &api_key)?;
+    let llm =
+        providers::build_provider(&provider, Some(api_key.clone())).map_err(|e| e.to_string())?;
+    let discovered = llm
+        .validate_and_list_models()
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .db
+        .replace_provider_models(&provider.id, &discovered)
+        .map_err(|e| e.to_string())?;
     Ok(provider)
 }
 
 #[tauri::command]
-pub async fn list_messages(state: State<'_, AppState>, conversation_id: String) -> Result<Vec<Message>, String> {
-    state.db.list_messages(&conversation_id).map_err(|e| e.to_string())
+pub async fn list_messages(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<Vec<Message>, String> {
+    state
+        .db
+        .list_messages(&conversation_id)
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -711,7 +1010,11 @@ fn parse_model_capabilities(capabilities: &str) -> Vec<String> {
         return Vec::new();
     }
     if let Ok(values) = serde_json::from_str::<Vec<String>>(trimmed) {
-        return values.into_iter().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect();
+        return values
+            .into_iter()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect();
     }
     trimmed
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.')
@@ -747,7 +1050,10 @@ fn messages_char_weight(messages: &[UnifiedMessage]) -> usize {
 /// `vision`, appending `VISION_UNSUPPORTED_NOTE` to each stripped message
 /// (once). Returns whether anything was stripped. No-op (and images kept)
 /// when capabilities are empty/unknown or contain `vision`.
-fn strip_images_for_vision_unsupported(messages: &mut [UnifiedMessage], capabilities: &str) -> bool {
+fn strip_images_for_vision_unsupported(
+    messages: &mut [UnifiedMessage],
+    capabilities: &str,
+) -> bool {
     if !model_vision_explicitly_unsupported(capabilities) {
         return false;
     }
@@ -767,16 +1073,21 @@ fn strip_images_for_vision_unsupported(messages: &mut [UnifiedMessage], capabili
     stripped
 }
 
-
 /// Read the autonomy setting controlling tool-call approvals.
 /// The frontend persists `autonomyMode`; `autonomy` is accepted as a
 /// back-compat alias (spec key). Empty or missing means
 /// `confirm_destructive`, the UI default, so an unset setting still gates
 /// destructive tools and MCP calls.
 fn autonomy_mode_from_db(db: &crate::storage::Database) -> String {
-    let Ok(settings) = db.get_settings() else { return DEFAULT_AUTONOMY_MODE.to_string(); };
+    let Ok(settings) = db.get_settings() else {
+        return DEFAULT_AUTONOMY_MODE.to_string();
+    };
     for key in ["autonomy", "autonomyMode", "autonomy_mode"] {
-        if let Some(mode) = settings.get(key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        if let Some(mode) = settings
+            .get(key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
             return mode;
         }
     }
@@ -798,11 +1109,17 @@ fn resolve_chat_model<'a>(
     providers: &'a [Provider],
     requested_model_id: Option<&str>,
 ) -> Result<(&'a Model, &'a Provider), String> {
-    let requested = requested_model_id.map(str::trim).filter(|id| !id.is_empty());
-    let provider_enabled = |m: &&Model| providers.iter().any(|p| p.id == m.provider_id && p.enabled);
+    let requested = requested_model_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let provider_enabled =
+        |m: &&Model| providers.iter().any(|p| p.id == m.provider_id && p.enabled);
     let matched = requested.and_then(|id| {
         models.iter().find(|m| m.id == id).or_else(|| {
-            models.iter().filter(|m| m.model_id == id).find(provider_enabled)
+            models
+                .iter()
+                .filter(|m| m.model_id == id)
+                .find(provider_enabled)
                 .or_else(|| models.iter().find(|m| m.model_id == id))
         })
     });
@@ -850,19 +1167,25 @@ async fn check_tool_approval(
         return None;
     }
     let request_id = uuid::Uuid::new_v4().to_string();
-    let summary = format!("Tool '{tool_name}' requires approval under autonomy mode '{mode}'. Allow this tool call?");
+    let summary = format!(
+        "Tool '{tool_name}' requires approval under autonomy mode '{mode}'. Allow this tool call?"
+    );
     let args_preview: String = args_json.chars().take(240).collect();
     let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
     // RAII: the entry is removed when this function returns OR when the await
     // is dropped (turn cancelled, JoinSet aborted, task panicked), so the map
     // can never keep a sender nobody is waiting on.
-    let approval_guard = crate::PendingApprovalGuard::register(pending.clone(), request_id.clone(), tx);
-    let _ = app.emit("agent://approval_needed", serde_json::json!({
-        "request_id": request_id,
-        "tool_name": tool_name,
-        "summary": summary,
-        "args_preview": args_preview,
-    }));
+    let approval_guard =
+        crate::PendingApprovalGuard::register(pending.clone(), request_id.clone(), tx);
+    let _ = app.emit(
+        "agent://approval_needed",
+        serde_json::json!({
+            "request_id": request_id,
+            "tool_name": tool_name,
+            "summary": summary,
+            "args_preview": args_preview,
+        }),
+    );
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(120), rx).await;
     drop(approval_guard);
     match outcome {
@@ -916,22 +1239,38 @@ fn record_reviewable_artifact(
     args_json: &str,
     output: &serde_json::Value,
 ) {
-    if !matches!(tool_name, "create_doc" | "update_doc" | "create_slides" | "update_slides") {
+    if !matches!(
+        tool_name,
+        "create_doc" | "update_doc" | "create_slides" | "update_slides"
+    ) {
         return;
     }
     if output.get("ok").and_then(|v| v.as_bool()) == Some(false) {
         return;
     }
-    let args: serde_json::Value = serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
+    let args: serde_json::Value =
+        serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
     let get_str = |value: &serde_json::Value, key: &str| {
-        value.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     };
     let artifact_id = get_str(output, "artifact_id").or_else(|| get_str(&args, "artifact_id"));
-    let Some(artifact_id) = artifact_id else { return; };
+    let Some(artifact_id) = artifact_id else {
+        return;
+    };
     let kind = get_str(output, "kind")
-        .or_else(|| match tool_name { "create_doc" | "update_doc" => Some("doc".to_string()), _ => Some("slides".to_string()) })
+        .or_else(|| match tool_name {
+            "create_doc" | "update_doc" => Some("doc".to_string()),
+            _ => Some("slides".to_string()),
+        })
         .unwrap_or_default();
-    let title = get_str(output, "title").or_else(|| get_str(&args, "title")).unwrap_or_default();
+    let title = get_str(output, "title")
+        .or_else(|| get_str(&args, "title"))
+        .unwrap_or_default();
     touched_reviewable_artifacts.push((artifact_id, kind, title));
 }
 
@@ -948,7 +1287,12 @@ fn material_review_feedback(critique: &str) -> Option<&str> {
 
 #[test]
 fn review_requests_an_edit_only_when_it_lists_a_defect() {
-    for clean in ["", "APPROVED", "**Approved.**", "Approved — no material defects"] {
+    for clean in [
+        "",
+        "APPROVED",
+        "**Approved.**",
+        "Approved — no material defects",
+    ] {
         assert_eq!(material_review_feedback(clean), None);
     }
     let defect = "- The totals in the first and last sections disagree.";
@@ -965,16 +1309,24 @@ fn record_visited_urls(
     args_json: &str,
     output: &serde_json::Value,
 ) {
-    if !matches!(tool_name, "web_search" | "read_urls_batch" | "browser_open_and_read") {
+    if !matches!(
+        tool_name,
+        "web_search" | "read_urls_batch" | "browser_open_and_read"
+    ) {
         return;
     }
     if output.get("ok").and_then(|v| v.as_bool()) == Some(false) {
         return;
     }
-    let args: serde_json::Value = serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
+    let args: serde_json::Value =
+        serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
     let mut found: Vec<String> = Vec::new();
     let push_str = |found: &mut Vec<String>, value: Option<&serde_json::Value>| {
-        if let Some(url) = value.and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(url) = value
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let url = url.to_string();
             if !found.contains(&url) {
                 found.push(url);
@@ -1019,30 +1371,47 @@ async fn execute_browser_request_human_help(
     args_json: &str,
 ) -> agent_tools::ToolResult {
     use tauri::Emitter;
-    let args: serde_json::Value = serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
-    let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let url = args.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let args: serde_json::Value =
+        serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
+    let reason = args
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let url = args
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     if let Some(url) = url.clone() {
         let (x, y, width, height) = crate::browser::DEFAULT_BROWSER_BOUNDS;
         let _ = crate::browser::open_or_navigate(app, &url, x, y, width, height);
     }
     let help_id = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = tokio::sync::oneshot::channel::<(bool, Option<String>)>();
-    pending_human_help.lock().expect("pending human help mutex poisoned").insert(help_id.clone(), tx);
-    let _ = app.emit("agent://human_help_needed", serde_json::json!({
-        "id": help_id.clone(),
-        "conversation_id": conv_id,
-        "reason": reason,
-        "url": url,
-    }));
+    pending_human_help
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(help_id.clone(), tx);
+    let _ = app.emit(
+        "agent://human_help_needed",
+        serde_json::json!({
+            "id": help_id.clone(),
+            "conversation_id": conv_id,
+            "reason": reason,
+            "url": url,
+        }),
+    );
     let outcome = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
-            let _ = pending_human_help.lock().expect("pending human help mutex poisoned").remove(&help_id);
+            let _ = pending_human_help.lock().unwrap_or_else(|e| e.into_inner()).remove(&help_id);
             None
         }
         result = tokio::time::timeout(std::time::Duration::from_secs(300), rx) => {
-            let _ = pending_human_help.lock().expect("pending human help mutex poisoned").remove(&help_id);
+            let _ = pending_human_help.lock().unwrap_or_else(|e| e.into_inner()).remove(&help_id);
             match result {
                 Ok(Ok((resumed, note))) => Some((resumed, note)),
                 _ => None,
@@ -1117,8 +1486,7 @@ pub async fn send_chat_message(
     } else {
         None
     };
-    let llm = providers::build_provider(provider, api_key)
-        .map_err(|e| e.to_string())?;
+    let llm = providers::build_provider(provider, api_key).map_err(|e| e.to_string())?;
     let is_mock = llm.kind() == providers::KIND_MOCK_STUDIO;
     let streams = state.streams.clone();
     let pending_approvals = state.pending_approvals.clone();
@@ -1126,9 +1494,25 @@ pub async fn send_chat_message(
     // MCP tools -> model: built-in definitions plus every enabled MCP
     // server's tools (discovered with cache). Rebuilt every turn so
     // newly enabled servers / edits take effect immediately.
-    let has_artifact = db.list_artifacts().map(|items| items.iter().any(|a| a.conversation_id.as_deref() == Some(&conv_id))).unwrap_or(true);
-    let has_attachments = db.list_attachments_for_conversation(&conv_id).map(|items| !items.is_empty()).unwrap_or(true);
-    let tool_definitions = if is_mock { Vec::new() } else if select_tools_for_turn(&effective_content, has_artifact, has_attachments, plan_mode) { lean_tool_definitions() } else { agent_tools::definitions_with_mcp(&db).await };
+    let has_artifact = db
+        .list_artifacts()
+        .map(|items| {
+            items
+                .iter()
+                .any(|a| a.conversation_id.as_deref() == Some(&conv_id))
+        })
+        .unwrap_or(true);
+    let has_attachments = db
+        .list_attachments_for_conversation(&conv_id)
+        .map(|items| !items.is_empty())
+        .unwrap_or(true);
+    let tool_definitions = if is_mock {
+        Vec::new()
+    } else if select_tools_for_turn(&effective_content, has_artifact, has_attachments, plan_mode) {
+        lean_tool_definitions()
+    } else {
+        agent_tools::definitions_with_mcp(&db).await
+    };
     let (user_message, assistant_message, mut request, stream_guard) = {
         // RAII claim on the conversation: `try_register` atomically rejects a
         // concurrent turn and removes the entry on every exit path (a `?`
@@ -1143,12 +1527,8 @@ pub async fn send_chat_message(
             .map_err(|e| e.to_string())?;
         let history = db.list_messages(&conv_id).map_err(|e| e.to_string())?;
         let mut messages = chat_history(history, &assistant_message.id, !is_mock);
-        let mut system_prompt = compose_live_system_prompt(
-            &db,
-            &state,
-            &effective_content,
-            input.system_prompt,
-        );
+        let mut system_prompt =
+            compose_live_system_prompt(&db, &state, &effective_content, input.system_prompt);
         // #3: Active Memories (up to 20) seed the system prompt.
         if let Ok(memories) = db.list_memories() {
             let active: Vec<_> = memories.into_iter().take(20).collect();
@@ -1195,7 +1575,12 @@ pub async fn send_chat_message(
                     }
                 }
             }
-            if let Ok(hits) = db.search_project_knowledge_hybrid(&pid, &effective_content, &crate::knowledge::embed_local_text(&effective_content), 6) {
+            if let Ok(hits) = db.search_project_knowledge_hybrid(
+                &pid,
+                &effective_content,
+                &crate::knowledge::embed_local_text(&effective_content),
+                6,
+            ) {
                 if !hits.is_empty() {
                     system_prompt.push_str("\n\n## Project Knowledge");
                     for hit in &hits {
@@ -1735,7 +2120,17 @@ pub async fn send_chat_message(
         stream_guard.release();
         let (conversation_id, message_id) = ids();
         // Live TPS (tokens per second) for the whole turn, reported on Done.
-        let tps = if let Some(t0) = first_token_at { let secs = t0.elapsed().as_secs_f64().max(0.05); let toks = if reported_output_tokens > 0 { reported_output_tokens as f64 } else { (streamed_chars as f64) / 4.0 }; (toks / secs * 10.0).round() / 10.0 } else { 0.0 };
+        let tps = if let Some(t0) = first_token_at {
+            let secs = t0.elapsed().as_secs_f64().max(0.05);
+            let toks = if reported_output_tokens > 0 {
+                reported_output_tokens as f64
+            } else {
+                (streamed_chars as f64) / 4.0
+            };
+            (toks / secs * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
         match result {
             Ok(()) => {
                 // Done payload includes tps: tps (same wire shape as
@@ -1796,7 +2191,11 @@ pub async fn run_chat_turn_headless(
     let is_mock = llm.kind() == providers::KIND_MOCK_STUDIO;
     // Tool definitions (built-in + enabled MCP) fetched before taking
     // the streams lock so the lock is never held across an await.
-    let tool_definitions = if is_mock { Vec::new() } else { agent_tools::definitions_with_mcp(&db).await };
+    let tool_definitions = if is_mock {
+        Vec::new()
+    } else {
+        agent_tools::definitions_with_mcp(&db).await
+    };
     // Register in `streams` so a UI turn on the same conversation is
     // rejected while this headless turn runs. Checked before any inserts so a
     // rejected run leaves no placeholder behind, and RAII so every later
@@ -1808,11 +2207,15 @@ pub async fn run_chat_turn_headless(
         let existing = db.list_messages(&conv_id).map_err(|e| e.to_string())?;
         let last_content = existing.last().map(|m| m.content.clone());
         if last_content.as_deref() != Some(prompt.as_str()) && !prompt.trim().is_empty() {
-            let _ = db.insert_message(&conv_id, "user", &prompt).map_err(|e| e.to_string())?;
+            let _ = db
+                .insert_message(&conv_id, "user", &prompt)
+                .map_err(|e| e.to_string())?;
         }
     }
     // --- assistant placeholder + history/system prompt ---------------
-    let assistant_message = db.insert_message(&conv_id, "assistant", "").map_err(|e| e.to_string())?;
+    let assistant_message = db
+        .insert_message(&conv_id, "assistant", "")
+        .map_err(|e| e.to_string())?;
     let assistant_id = assistant_message.id.clone();
     let history = db.list_messages(&conv_id).map_err(|e| e.to_string())?;
     let messages = chat_history(history, &assistant_id, !is_mock);
@@ -1833,12 +2236,21 @@ pub async fn run_chat_turn_headless(
     // Headless RAG: inject project knowledge (hybrid vector retrieval) so
     // scheduled runs have the same project context as interactive chat.
     if let Some(pid) = conversation_project_id_or_none(&db, &conv_id) {
-        if let Ok(hits) = db.search_project_knowledge_hybrid(&pid, &prompt, &crate::knowledge::embed_local_text(&prompt), 6) {
+        if let Ok(hits) = db.search_project_knowledge_hybrid(
+            &pid,
+            &prompt,
+            &crate::knowledge::embed_local_text(&prompt),
+            6,
+        ) {
             if !hits.is_empty() {
                 system_prompt.push_str("\n\n## Project Knowledge");
                 for hit in &hits {
                     let snippet = hit.snippet.trim();
-                    let body = if !snippet.is_empty() { snippet } else { hit.content.trim() };
+                    let body = if !snippet.is_empty() {
+                        snippet
+                    } else {
+                        hit.content.trim()
+                    };
                     let body: String = body.chars().take(600).collect();
                     system_prompt.push_str(&format!("\n- {}: {}", hit.filename, body));
                 }
@@ -1874,11 +2286,23 @@ pub async fn run_chat_turn_headless(
     let mut full_content = String::new();
     let mut full_thinking = String::new();
     let mut records: Vec<StoredToolCall> = Vec::new();
-    let persist = |content: &str, thinking: &str, records: &[StoredToolCall]| -> Result<(), String> {
-        let json = (!records.is_empty()).then(|| serde_json::to_string(records)).transpose().map_err(|e| e.to_string())?;
-        db.update_message_content(&assistant_id, content, (!thinking.is_empty()).then_some(thinking), json.as_deref()).map_err(|e| e.to_string())
+    let persist =
+        |content: &str, thinking: &str, records: &[StoredToolCall]| -> Result<(), String> {
+            let json = (!records.is_empty())
+                .then(|| serde_json::to_string(records))
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            db.update_message_content(
+                &assistant_id,
+                content,
+                (!thinking.is_empty()).then_some(thinking),
+                json.as_deref(),
+            )
+            .map_err(|e| e.to_string())
+        };
+    let emit = |event: StreamEvent| {
+        let _ = app.emit("chat://stream", event);
     };
-    let emit = |event: StreamEvent| { let _ = app.emit("chat://stream", event); };
     let run_result: Result<(), String> = async {
         for round in 0..MAX_ROUNDS {
             strip_images_for_vision_unsupported(&mut request.messages, &model.capabilities);
@@ -2040,13 +2464,27 @@ pub async fn run_chat_turn_headless(
     // Release before the terminal event (see `send_chat_message`).
     stream_guard.release();
     match &final_result {
-        Ok(()) => emit(StreamEvent::Done { conversation_id: conv_id.clone(), message_id: assistant_id.clone() }),
-        Err(error) => emit(StreamEvent::Error { conversation_id: conv_id.clone(), message_id: assistant_id.clone(), error: error.clone() }),
+        Ok(()) => emit(StreamEvent::Done {
+            conversation_id: conv_id.clone(),
+            message_id: assistant_id.clone(),
+        }),
+        Err(error) => emit(StreamEvent::Error {
+            conversation_id: conv_id.clone(),
+            message_id: assistant_id.clone(),
+            error: error.clone(),
+        }),
     }
-    let _ = app.emit("conversations_updated", serde_json::json!({ "conversation_id": conv_id }));
+    let _ = app.emit(
+        "conversations_updated",
+        serde_json::json!({ "conversation_id": conv_id }),
+    );
     let _ = app.emit("scheduler://task_completed", serde_json::json!({ "conversation_id": conv_id, "prompt": prompt, "ok": final_result.is_ok() }));
     final_result?;
-    db.list_messages(&conv_id).map_err(|e| e.to_string())?.into_iter().find(|m| m.id == assistant_id).ok_or_else(|| "assistant message not found".to_string())
+    db.list_messages(&conv_id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|m| m.id == assistant_id)
+        .ok_or_else(|| "assistant message not found".to_string())
 }
 
 #[cfg(test)]
@@ -2056,7 +2494,10 @@ fn project_lookup_for_prompt_degrades_to_none_and_resolves_project() {
 
     // Missing conversation: the old `list_conversations().find(...)` scan
     // yielded `None` here, and so must the point lookup.
-    assert_eq!(conversation_project_id_or_none(&db, "missing-conversation"), None);
+    assert_eq!(
+        conversation_project_id_or_none(&db, "missing-conversation"),
+        None
+    );
 
     // Unprojected conversation stays `None`.
     let loose = db
@@ -2161,11 +2602,22 @@ fn synthesis_nudge_appends_to_the_last_tool_result_only() {
     ];
     append_synthesis_nudge(&mut exchange);
     assert_eq!(exchange[1].content, "{\"ok\":1}");
-    assert!(exchange[2].content.starts_with("{\"ok\":2}"), "{}", exchange[2].content);
-    assert!(exchange[2].content.contains("Stop searching now"), "{}", exchange[2].content);
+    assert!(
+        exchange[2].content.starts_with("{\"ok\":2}"),
+        "{}",
+        exchange[2].content
+    );
+    assert!(
+        exchange[2].content.contains("Stop searching now"),
+        "{}",
+        exchange[2].content
+    );
     assert_eq!(SYNTHESIS_NUDGE_ROUND, 6);
     assert_eq!(synthesis_nudge_threshold(false), SYNTHESIS_NUDGE_ROUND);
-    assert_eq!(synthesis_nudge_threshold(true), BROWSER_SYNTHESIS_NUDGE_ROUND);
+    assert_eq!(
+        synthesis_nudge_threshold(true),
+        BROWSER_SYNTHESIS_NUDGE_ROUND
+    );
     assert!(BROWSER_SYNTHESIS_NUDGE_ROUND > SYNTHESIS_NUDGE_ROUND);
 
     // No tool message in the batch: nothing to append to, nothing changes.
@@ -2183,10 +2635,22 @@ fn autonomy_mode_defaults_to_confirm_destructive() {
     assert_eq!(DEFAULT_AUTONOMY_MODE, "confirm_destructive");
     let mode = autonomy_mode_from_db(&db);
     for tool in ["fs_delete", "fs_move", "browser_type", "mcp__abc__tool"] {
-        assert!(agent_tools::tool_requires_approval(&mode, tool), "{tool} must prompt by default");
+        assert!(
+            agent_tools::tool_requires_approval(&mode, tool),
+            "{tool} must prompt by default"
+        );
     }
-    for seamless in ["web_search", "browser_click", "execute_code", "export_artifact", "mcp__abc__search"] {
-        assert!(!agent_tools::tool_requires_approval(&mode, seamless), "{seamless} must run seamlessly by default");
+    for seamless in [
+        "web_search",
+        "browser_click",
+        "execute_code",
+        "export_artifact",
+        "mcp__abc__search",
+    ] {
+        assert!(
+            !agent_tools::tool_requires_approval(&mode, seamless),
+            "{seamless} must run seamlessly by default"
+        );
     }
 
     // Blank values keep the default; an explicit choice is honoured.
@@ -2238,19 +2702,53 @@ fn explicitly_selected_disabled_model_is_rejected() {
     assert!(error.contains("Settings"), "{error}");
 
     // Enabled selection, no selection, and an unknown id all still resolve.
-    assert_eq!(resolve_chat_model(&models, &providers, Some("on")).unwrap().0.id, "on");
-    assert_eq!(resolve_chat_model(&models, &providers, None).unwrap().0.id, "on");
-    assert_eq!(resolve_chat_model(&models, &providers, Some("gone")).unwrap().0.id, "on");
+    assert_eq!(
+        resolve_chat_model(&models, &providers, Some("on"))
+            .unwrap()
+            .0
+            .id,
+        "on"
+    );
+    assert_eq!(
+        resolve_chat_model(&models, &providers, None).unwrap().0.id,
+        "on"
+    );
+    assert_eq!(
+        resolve_chat_model(&models, &providers, Some("gone"))
+            .unwrap()
+            .0
+            .id,
+        "on"
+    );
 }
 
 #[test]
 fn tool_selection_respects_intent_and_context() {
     assert!(select_tools_for_turn("hello", false, false, false));
-    let names: Vec<_> = lean_tool_definitions().into_iter().map(|tool| tool.name).collect();
+    let names: Vec<_> = lean_tool_definitions()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
     assert_eq!(names.len(), 6);
-    for name in ["web_search", "read_urls_batch", "browser_open_and_read", "create_doc", "create_slides", "create_sheet"] { assert!(names.iter().any(|n| n == name)); }
-    for prompt in ["open the browser and click login", "run python script", "[Deep Research Mode: run deep_research] hello"] {
-        assert!(!select_tools_for_turn(prompt, false, false, false), "{prompt}");
+    for name in [
+        "web_search",
+        "read_urls_batch",
+        "browser_open_and_read",
+        "create_doc",
+        "create_slides",
+        "create_sheet",
+    ] {
+        assert!(names.iter().any(|n| n == name));
+    }
+    for prompt in [
+        "open the browser and click login",
+        "run python script",
+        "[Deep Research Mode: run deep_research] hello",
+    ] {
+        assert!(
+            !select_tools_for_turn(prompt, false, false, false),
+            "{prompt}"
+        );
     }
     assert!(!select_tools_for_turn("hello", true, false, false));
     assert!(!select_tools_for_turn("hello", false, true, false));
@@ -2260,7 +2758,8 @@ fn tool_selection_respects_intent_and_context() {
 #[test]
 fn global_and_explicit_custom_instructions_are_appended() {
     let db = crate::storage::Database::open_in_memory().unwrap();
-    db.set_setting("custom_instructions", "  Always be concise.  ").unwrap();
+    db.set_setting("custom_instructions", "  Always be concise.  ")
+        .unwrap();
     let mut prompt = "base".to_string();
     append_custom_instructions(&mut prompt, &db, Some("  Use German.  "));
     assert!(prompt.contains("\nAlways be concise."));
@@ -2283,8 +2782,20 @@ fn model_resolution_prioritizes_row_ids_and_enabled_providers() {
     let mut duplicate = test_model("third", "disabled", true);
     duplicate.model_id = "shared".into();
     let models = vec![upstream_collision, duplicate, exact];
-    assert_eq!(resolve_chat_model(&models, &providers, Some("target")).unwrap().0.id, "target");
-    assert_eq!(resolve_chat_model(&models, &providers, Some("shared")).unwrap().0.id, "target");
+    assert_eq!(
+        resolve_chat_model(&models, &providers, Some("target"))
+            .unwrap()
+            .0
+            .id,
+        "target"
+    );
+    assert_eq!(
+        resolve_chat_model(&models, &providers, Some("shared"))
+            .unwrap()
+            .0
+            .id,
+        "target"
+    );
 }
 
 /// P1: images are attached for the turn that claimed them, never re-sent on a
@@ -2311,7 +2822,9 @@ fn attachment_images_are_scoped_to_their_own_turn() {
     )
     .unwrap();
 
-    let turn_one = db.insert_message(&conversation.id, "user", "what is in this image?").unwrap();
+    let turn_one = db
+        .insert_message(&conversation.id, "user", "what is in this image?")
+        .unwrap();
     let first = db
         .claim_unclaimed_attachments(&conversation.id, &turn_one.id)
         .unwrap();
@@ -2356,7 +2869,10 @@ mod tests {
         // Explicit `vision` capability (any case): images untouched.
         for caps in [r#"["tools","vision"]"#, r#"["Vision"]"#] {
             let mut messages = vec![msg_with_image("user", "what is this?", 400)];
-            assert!(!strip_images_for_vision_unsupported(&mut messages, caps), "{caps}");
+            assert!(
+                !strip_images_for_vision_unsupported(&mut messages, caps),
+                "{caps}"
+            );
             assert_eq!(messages[0].images.len(), 1);
             assert_eq!(messages[0].content, "what is this?");
         }
@@ -2381,7 +2897,10 @@ mod tests {
             // Idempotent: a second pass (e.g. next tool round) adds no
             // duplicate note and reports nothing stripped.
             assert!(!strip_images_for_vision_unsupported(&mut messages, caps));
-            assert_eq!(messages[0].content.matches(VISION_UNSUPPORTED_NOTE).count(), 1);
+            assert_eq!(
+                messages[0].content.matches(VISION_UNSUPPORTED_NOTE).count(),
+                1
+            );
         }
     }
 
@@ -2428,10 +2947,16 @@ mod tests {
         }
         // The only sanctioned removal is the vision-capability gate:
         // a vision-capable model keeps the images...
-        assert!(!strip_images_for_vision_unsupported(&mut messages, r#"["tools","vision"]"#));
+        assert!(!strip_images_for_vision_unsupported(
+            &mut messages,
+            r#"["tools","vision"]"#
+        ));
         assert_eq!(messages[2].images.len(), 1);
         // ...while an explicitly non-vision model still has them stripped.
-        assert!(strip_images_for_vision_unsupported(&mut messages, r#"["tools"]"#));
+        assert!(strip_images_for_vision_unsupported(
+            &mut messages,
+            r#"["tools"]"#
+        ));
         assert!(messages[2].images.is_empty());
         assert!(messages[2].content.contains("does not support image input"));
     }
@@ -2444,15 +2969,28 @@ fn knowledge_upload_rejects_missing_or_empty_input() {
     assert!(extract_knowledge_upload(None, None, None, None).is_err());
 
     let missing = std::env::temp_dir().join(format!("kotoba-missing-{}.md", uuid::Uuid::new_v4()));
-    let error = extract_knowledge_upload(None, None, Some(missing.to_string_lossy().into_owned()), None)
-        .err()
-        .expect("missing path must be rejected");
+    let error = extract_knowledge_upload(
+        None,
+        None,
+        Some(missing.to_string_lossy().into_owned()),
+        None,
+    )
+    .err()
+    .expect("missing path must be rejected");
     assert!(error.contains("File not found or empty upload"), "{error}");
 
     let directory = std::env::temp_dir();
-    assert!(extract_knowledge_upload(None, None, Some(directory.to_string_lossy().into_owned()), None).is_err());
+    assert!(extract_knowledge_upload(
+        None,
+        None,
+        Some(directory.to_string_lossy().into_owned()),
+        None
+    )
+    .is_err());
     assert!(extract_knowledge_upload(Some("notes.md".into()), Some(0), None, None).is_err());
-    assert!(extract_knowledge_upload(Some("notes.md".into()), None, None, Some("  ".into())).is_err());
+    assert!(
+        extract_knowledge_upload(Some("notes.md".into()), None, None, Some("  ".into())).is_err()
+    );
 }
 
 #[test]
@@ -2473,8 +3011,13 @@ fn knowledge_upload_extracts_base64_and_real_files() {
 
     let path = std::env::temp_dir().join(format!("kotoba-knowledge-{}.txt", uuid::Uuid::new_v4()));
     std::fs::write(&path, "mounted notes").unwrap();
-    let upload = extract_knowledge_upload(None, Some(13), Some(path.to_string_lossy().into_owned()), None)
-        .expect("existing file must be extracted");
+    let upload = extract_knowledge_upload(
+        None,
+        Some(13),
+        Some(path.to_string_lossy().into_owned()),
+        None,
+    )
+    .expect("existing file must be extracted");
     assert_eq!(upload.extracted.extracted_text, "mounted notes");
     assert!(upload.file_path.is_some());
     assert_eq!(
@@ -2504,19 +3047,25 @@ fn mount_validation_rejects_missing_paths_and_files() {
 }
 
 #[tauri::command]
-pub async fn cancel_chat_stream(state: State<'_, AppState>, conversation_id: String) -> Result<(), String> {
+pub async fn cancel_chat_stream(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<(), String> {
     state.cancel_stream(&conversation_id);
     Ok(())
 }
 
 #[tauri::command]
-pub async fn search_workspace(state: State<'_, AppState>, query: String) -> Result<Vec<SearchHit>, String> {
+pub async fn search_workspace(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<SearchHit>, String> {
     state.db.search_messages(&query).map_err(|e| e.to_string())
 }
 // ---------------------------------------------------------------------------
 // M2: Artifacts CRUD + versions + comments + export + doc://stream
 // ---------------------------------------------------------------------------
-use crate::office::{ExportResult, export_artifact_to_file};
+use crate::office::{export_artifact_to_file, ExportResult};
 use crate::storage::{ArtifactComment, ArtifactVersion};
 
 // ---------------------------------------------------------------------------
@@ -2743,9 +3292,8 @@ fn scrub_artifact_tag(tag: &str) -> Option<String> {
         let dangerous = is_handler
             || attr_name == "srcdoc"
             || (is_url_attr
-                && value_span.is_some_and(|(start, end)| {
-                    is_dangerous_url_value(&trimmed[start..end])
-                }));
+                && value_span
+                    .is_some_and(|(start, end)| is_dangerous_url_value(&trimmed[start..end])));
         if dangerous {
             changed = true;
         } else {
@@ -2788,7 +3336,10 @@ fn decode_html_char_refs(input: &str) -> String {
             continue;
         };
         let entity = &tail[1..end];
-        let decoded = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+        let decoded = if let Some(hex) = entity
+            .strip_prefix("#x")
+            .or_else(|| entity.strip_prefix("#X"))
+        {
             u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
         } else if let Some(dec) = entity.strip_prefix('#') {
             dec.parse::<u32>().ok().and_then(char::from_u32)
@@ -2837,11 +3388,27 @@ pub struct DocOutlineSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DocStreamEvent {
-    OutlineReady { artifact_id: String, sections: Vec<DocOutlineSection> },
-    SectionStart { artifact_id: String, section_id: String, heading: String },
-    SectionDelta { artifact_id: String, section_id: String, delta: String },
-    Done { artifact_id: String },
-    Error { artifact_id: String, error: String },
+    OutlineReady {
+        artifact_id: String,
+        sections: Vec<DocOutlineSection>,
+    },
+    SectionStart {
+        artifact_id: String,
+        section_id: String,
+        heading: String,
+    },
+    SectionDelta {
+        artifact_id: String,
+        section_id: String,
+        delta: String,
+    },
+    Done {
+        artifact_id: String,
+    },
+    Error {
+        artifact_id: String,
+        error: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2857,19 +3424,42 @@ pub struct CreateArtifactInput {
 }
 
 #[tauri::command]
-pub async fn create_artifact(state: State<'_, AppState>, input: CreateArtifactInput) -> Result<Artifact, String> {
+pub async fn create_artifact(
+    state: State<'_, AppState>,
+    input: CreateArtifactInput,
+) -> Result<Artifact, String> {
     let raw_content = input.content_json.as_deref().unwrap_or("{}");
-    let content_json = scrub_artifact_content(raw_content, &input.kind).unwrap_or_else(|| raw_content.to_string());
-    state.db.create_artifact(input.conversation_id, input.project_id, &input.kind, &input.title, &content_json).map_err(|e| e.to_string())
+    let content_json =
+        scrub_artifact_content(raw_content, &input.kind).unwrap_or_else(|| raw_content.to_string());
+    state
+        .db
+        .create_artifact(
+            input.conversation_id,
+            input.project_id,
+            &input.kind,
+            &input.title,
+            &content_json,
+        )
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn get_artifact(state: State<'_, AppState>, id: String) -> Result<Artifact, String> {
-    state.db.get_artifact(&id).map_err(|e| e.to_string())?.ok_or_else(|| format!("artifact not found: {id}"))
+    state
+        .db
+        .get_artifact(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("artifact not found: {id}"))
 }
 
 #[tauri::command]
-pub async fn update_artifact(state: State<'_, AppState>, id: String, title: Option<String>, content_json: Option<String>, save_version: bool) -> Result<Artifact, String> {
+pub async fn update_artifact(
+    state: State<'_, AppState>,
+    id: String,
+    title: Option<String>,
+    content_json: Option<String>,
+    save_version: bool,
+) -> Result<Artifact, String> {
     // Fail-closed HTML hardening: Doc/Slides/Design studios render their `html`
     // fields with `dangerouslySetInnerHTML` inside the app's OWN document, so a
     // `<script>` or `on*` handler persisted here would execute with IPC access
@@ -2886,11 +3476,17 @@ pub async fn update_artifact(state: State<'_, AppState>, id: String, title: Opti
         }
         None => None,
     };
-    state.db.update_artifact(&id, title, content_json, save_version).map_err(|e| e.to_string())
+    state
+        .db
+        .update_artifact(&id, title, content_json, save_version)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn duplicate_artifact(state: State<'_, AppState>, id: String) -> Result<Artifact, String> {
+pub async fn duplicate_artifact(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Artifact, String> {
     state.db.duplicate_artifact(&id).map_err(|e| e.to_string())
 }
 
@@ -2899,45 +3495,105 @@ pub async fn delete_artifact(state: State<'_, AppState>, id: String) -> Result<(
     state.db.delete_artifact(&id).map_err(|e| e.to_string())
 }
 #[tauri::command]
-pub async fn list_artifact_versions(state: State<'_, AppState>, artifact_id: String) -> Result<Vec<ArtifactVersion>, String> {
-    state.db.list_artifact_versions(&artifact_id).map_err(|e| e.to_string())
+pub async fn list_artifact_versions(
+    state: State<'_, AppState>,
+    artifact_id: String,
+) -> Result<Vec<ArtifactVersion>, String> {
+    state
+        .db
+        .list_artifact_versions(&artifact_id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn restore_artifact_version(state: State<'_, AppState>, artifact_id: String, version_id: String) -> Result<Artifact, String> {
-    state.db.restore_artifact_version(&artifact_id, &version_id).map_err(|e| e.to_string())
+pub async fn restore_artifact_version(
+    state: State<'_, AppState>,
+    artifact_id: String,
+    version_id: String,
+) -> Result<Artifact, String> {
+    state
+        .db
+        .restore_artifact_version(&artifact_id, &version_id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn list_artifact_comments(state: State<'_, AppState>, artifact_id: String) -> Result<Vec<ArtifactComment>, String> {
-    state.db.list_artifact_comments(&artifact_id).map_err(|e| e.to_string())
+pub async fn list_artifact_comments(
+    state: State<'_, AppState>,
+    artifact_id: String,
+) -> Result<Vec<ArtifactComment>, String> {
+    state
+        .db
+        .list_artifact_comments(&artifact_id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn add_artifact_comment(state: State<'_, AppState>, artifact_id: String, anchor_text: String, body: String, author: Option<String>) -> Result<ArtifactComment, String> {
-    state.db.add_artifact_comment(&artifact_id, &anchor_text, &body, author.as_deref().unwrap_or("You")).map_err(|e| e.to_string())
+pub async fn add_artifact_comment(
+    state: State<'_, AppState>,
+    artifact_id: String,
+    anchor_text: String,
+    body: String,
+    author: Option<String>,
+) -> Result<ArtifactComment, String> {
+    state
+        .db
+        .add_artifact_comment(
+            &artifact_id,
+            &anchor_text,
+            &body,
+            author.as_deref().unwrap_or("You"),
+        )
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn resolve_artifact_comment(state: State<'_, AppState>, comment_id: String, resolved: bool) -> Result<ArtifactComment, String> {
-    state.db.resolve_artifact_comment(&comment_id, resolved).map_err(|e| e.to_string())
+pub async fn resolve_artifact_comment(
+    state: State<'_, AppState>,
+    comment_id: String,
+    resolved: bool,
+) -> Result<ArtifactComment, String> {
+    state
+        .db
+        .resolve_artifact_comment(&comment_id, resolved)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn delete_artifact_comment(state: State<'_, AppState>, comment_id: String) -> Result<(), String> {
-    state.db.delete_artifact_comment(&comment_id).map_err(|e| e.to_string())
+pub async fn delete_artifact_comment(
+    state: State<'_, AppState>,
+    comment_id: String,
+) -> Result<(), String> {
+    state
+        .db
+        .delete_artifact_comment(&comment_id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn export_artifact(state: State<'_, AppState>, artifact_id: String, format: String, output_path: Option<String>) -> Result<ExportResult, String> {
-    let artifact = state.db.get_artifact(&artifact_id).map_err(|e| e.to_string())?.ok_or_else(|| format!("artifact not found: {artifact_id}"))?;
+pub async fn export_artifact(
+    state: State<'_, AppState>,
+    artifact_id: String,
+    format: String,
+    output_path: Option<String>,
+) -> Result<ExportResult, String> {
+    let artifact = state
+        .db
+        .get_artifact(&artifact_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("artifact not found: {artifact_id}"))?;
     let fmt = format.trim().to_lowercase();
     match fmt.as_str() {
         "docx" | "md" | "pdf" | "pptx" | "xlsx" | "csv" | "svg" | "html" => {}
         other => return Err(format!("unsupported export format: {other} (expected 'docx' | 'md' | 'pdf' | 'pptx' | 'xlsx' | 'csv' | 'svg' | 'html')")),
     }
     // M3: format dispatch selects the native engine (pptx/xlsx/csv/svg/html in office).
-    export_artifact_to_file(&artifact.title, &artifact.content_json, &format, output_path)
+    export_artifact_to_file(
+        &artifact.title,
+        &artifact.content_json,
+        &format,
+        output_path,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2997,10 +3653,7 @@ fn sanitize_external_url(raw: &str) -> Result<url::Url, String> {
     if trimmed.len() > 4096 {
         return Err("external url is too long".to_string());
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace())
-    {
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("external url must not contain whitespace or control characters".to_string());
     }
     let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid external url: {e}"))?;
@@ -3066,7 +3719,8 @@ fn open_url_in_os_default(url: &str) -> Result<(), String> {
 #[tauri::command]
 pub async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
     let parsed = sanitize_external_url(&url)?;
-    crate::providers::airgap::check_egress_allowed(parsed.as_str()).map_err(|error| error.to_string())?;
+    crate::providers::airgap::check_egress_allowed(parsed.as_str())
+        .map_err(|error| error.to_string())?;
     let target = parsed.to_string();
     #[cfg(target_os = "windows")]
     {
@@ -3094,11 +3748,15 @@ mod external_url_tests {
     #[test]
     fn accepts_plain_http_and_https_urls() {
         assert_eq!(
-            sanitize_external_url("https://example.com/a?b=1").unwrap().as_str(),
+            sanitize_external_url("https://example.com/a?b=1")
+                .unwrap()
+                .as_str(),
             "https://example.com/a?b=1"
         );
         assert_eq!(
-            sanitize_external_url("  http://example.com/path  ").unwrap().as_str(),
+            sanitize_external_url("  http://example.com/path  ")
+                .unwrap()
+                .as_str(),
             "http://example.com/path"
         );
     }
@@ -3122,11 +3780,9 @@ mod external_url_tests {
         assert!(sanitize_external_url("https://example.com/a b").is_err());
         assert!(sanitize_external_url("https://example.com/a\nb").is_err());
         assert!(sanitize_external_url("https://example.com/a\u{7}").is_err());
-        assert!(sanitize_external_url(&format!(
-            "https://example.com/{}",
-            "a".repeat(4096)
-        ))
-        .is_err());
+        assert!(
+            sanitize_external_url(&format!("https://example.com/{}", "a".repeat(4096))).is_err()
+        );
     }
 }
 
@@ -3473,14 +4129,27 @@ use tauri::Manager;
 /// `(x, y, width, height)` in logical (CSS) pixels. Returns the normalized
 /// URL.
 #[tauri::command]
-pub async fn browser_open(app: tauri::AppHandle, url: String, x: f64, y: f64, width: f64, height: f64) -> Result<String, String> {
+pub async fn browser_open(
+    app: tauri::AppHandle,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<String, String> {
     guard_ipc_egress("browser_open", &url)?;
     browser::open_or_navigate(&app, &url, x, y, width, height)
 }
 
 /// Sync the child WebView bounds to the React right-pane viewport.
 #[tauri::command]
-pub async fn browser_set_bounds(app: tauri::AppHandle, x: f64, y: f64, width: f64, height: f64) -> Result<(), String> {
+pub async fn browser_set_bounds(
+    app: tauri::AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
     browser::set_bounds(&app, x, y, width, height)
 }
 
@@ -3534,13 +4203,28 @@ pub async fn list_memories(state: State<'_, AppState>) -> Result<Vec<MemoryItem>
 }
 
 #[tauri::command]
-pub async fn add_memory(state: State<'_, AppState>, content: String, category: Option<String>) -> Result<MemoryItem, String> {
-    state.db.add_memory(&content, category.as_deref().unwrap_or("general")).map_err(|e| e.to_string())
+pub async fn add_memory(
+    state: State<'_, AppState>,
+    content: String,
+    category: Option<String>,
+) -> Result<MemoryItem, String> {
+    state
+        .db
+        .add_memory(&content, category.as_deref().unwrap_or("general"))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn update_memory(state: State<'_, AppState>, id: String, content: String, category: Option<String>) -> Result<MemoryItem, String> {
-    state.db.update_memory(&id, &content, category.as_deref().unwrap_or("general")).map_err(|e| e.to_string())
+pub async fn update_memory(
+    state: State<'_, AppState>,
+    id: String,
+    content: String,
+    category: Option<String>,
+) -> Result<MemoryItem, String> {
+    state
+        .db
+        .update_memory(&id, &content, category.as_deref().unwrap_or("general"))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3554,15 +4238,28 @@ pub async fn list_mcp_servers(state: State<'_, AppState>) -> Result<Vec<McpServe
 }
 
 #[tauri::command]
-pub async fn upsert_mcp_server(state: State<'_, AppState>, input: UpsertMcpServerInput) -> Result<McpServer, String> {
-    let server = state.db.upsert_mcp_server(input).map_err(|e| e.to_string())?;
+pub async fn upsert_mcp_server(
+    state: State<'_, AppState>,
+    input: UpsertMcpServerInput,
+) -> Result<McpServer, String> {
+    let server = state
+        .db
+        .upsert_mcp_server(input)
+        .map_err(|e| e.to_string())?;
     crate::mcp::invalidate_mcp_tool_cache();
     Ok(server)
 }
 
 #[tauri::command]
-pub async fn set_mcp_server_enabled(state: State<'_, AppState>, id: String, enabled: bool) -> Result<McpServer, String> {
-    let server = state.db.set_mcp_server_enabled(&id, enabled).map_err(|e| e.to_string())?;
+pub async fn set_mcp_server_enabled(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<McpServer, String> {
+    let server = state
+        .db
+        .set_mcp_server_enabled(&id, enabled)
+        .map_err(|e| e.to_string())?;
     crate::mcp::invalidate_mcp_tool_cache();
     Ok(server)
 }
@@ -3578,40 +4275,72 @@ pub async fn delete_mcp_server(state: State<'_, AppState>, id: String) -> Result
 /// string (by `command`). `command` wins when both are provided, which
 /// lets the UI probe a form value before it is saved.
 #[tauri::command]
-pub async fn probe_mcp_server(state: State<'_, AppState>, server_id: Option<String>, command: Option<String>) -> Result<McpHealth, String> {
+pub async fn probe_mcp_server(
+    state: State<'_, AppState>,
+    server_id: Option<String>,
+    command: Option<String>,
+) -> Result<McpHealth, String> {
     if let Some(cmd) = command.filter(|c| !c.trim().is_empty()) {
         return Ok(probe_mcp_command(&cmd));
     }
     if let Some(id) = server_id.filter(|s| !s.trim().is_empty()) {
         let servers = state.db.list_mcp_servers().map_err(|e| e.to_string())?;
-        let found = servers.iter().find(|s| s.id == id).ok_or_else(|| format!("mcp server not found: {id}"))?;
+        let found = servers
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| format!("mcp server not found: {id}"))?;
         return Ok(probe_mcp_command(&found.command));
     }
-    Ok(McpHealth { available: false, message: "No MCP server id or command provided to probe.".to_string() })
+    Ok(McpHealth {
+        available: false,
+        message: "No MCP server id or command provided to probe.".to_string(),
+    })
 }
 
 #[tauri::command]
-pub async fn list_scheduled_tasks(state: State<'_, AppState>) -> Result<Vec<ScheduledTask>, String> {
+pub async fn list_scheduled_tasks(
+    state: State<'_, AppState>,
+) -> Result<Vec<ScheduledTask>, String> {
     state.db.list_scheduled_tasks().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn create_scheduled_task(state: State<'_, AppState>, input: CreateScheduledTaskInput) -> Result<ScheduledTask, String> {
-    state.db.create_scheduled_task(input).map_err(|e| e.to_string())
+pub async fn create_scheduled_task(
+    state: State<'_, AppState>,
+    input: CreateScheduledTaskInput,
+) -> Result<ScheduledTask, String> {
+    state
+        .db
+        .create_scheduled_task(input)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn set_scheduled_task_enabled(state: State<'_, AppState>, id: String, enabled: bool) -> Result<ScheduledTask, String> {
-    state.db.set_scheduled_task_enabled(&id, enabled).map_err(|e| e.to_string())
+pub async fn set_scheduled_task_enabled(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<ScheduledTask, String> {
+    state
+        .db
+        .set_scheduled_task_enabled(&id, enabled)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn delete_scheduled_task(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    state.db.delete_scheduled_task(&id).map_err(|e| e.to_string())
+    state
+        .db
+        .delete_scheduled_task(&id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn run_scheduled_task_now(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<Conversation, String> {
+pub async fn run_scheduled_task_now(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Conversation, String> {
     let (conversation, prompt) = crate::scheduler::run_task_now_with_prompt(&state.db, &id)?;
     // Run the real headless agent turn in the background (mirrors the
     // background ticker's behaviour for due tasks). The conversation
@@ -3628,34 +4357,88 @@ pub async fn run_scheduled_task_now(app: tauri::AppHandle, state: State<'_, AppS
 }
 
 fn qa_mode_enabled() -> bool {
-    std::env::var("APP_QA_MODE").map(|v| v == "1").unwrap_or(false)
+    std::env::var("APP_QA_MODE")
+        .map(|v| v == "1")
+        .unwrap_or(false)
 }
 
 fn transcription_base_url(provider: &crate::storage::Provider) -> Option<String> {
     match provider.kind.as_str() {
-        providers::KIND_OPENROUTER => Some(provider.base_url.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string())),
-        providers::KIND_OPENCODE_GO => Some(provider.base_url.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "https://opencode.ai/go/v1".to_string())),
-        providers::KIND_MISTRAL => Some(provider.base_url.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "https://api.mistral.ai/v1".to_string())),
-        providers::KIND_COMMAND_CODE => Some(provider.base_url.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "https://api.commandcode.ai/v1".to_string())),
+        providers::KIND_OPENROUTER => Some(
+            provider
+                .base_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string()),
+        ),
+        providers::KIND_OPENCODE_GO => Some(
+            provider
+                .base_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "https://opencode.ai/go/v1".to_string()),
+        ),
+        providers::KIND_MISTRAL => Some(
+            provider
+                .base_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "https://api.mistral.ai/v1".to_string()),
+        ),
+        providers::KIND_COMMAND_CODE => Some(
+            provider
+                .base_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "https://api.commandcode.ai/v1".to_string()),
+        ),
         providers::KIND_OLLAMA => {
-            let base = provider.base_url.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string());
-            Some(if base.trim_end_matches('/').ends_with("/v1") { base.trim_end_matches('/').to_string() } else { format!("{}/v1", base.trim_end_matches('/')) })
+            let base = provider
+                .base_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string());
+            Some(if base.trim_end_matches('/').ends_with("/v1") {
+                base.trim_end_matches('/').to_string()
+            } else {
+                format!("{}/v1", base.trim_end_matches('/'))
+            })
         }
-        providers::KIND_STRATA => Some(provider.base_url.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "http://127.0.0.1:8000/v1".to_string())),
-        providers::KIND_CUSTOM_OPENAI => Some(provider.base_url.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "https://api.openai.com/v1".to_string())),
+        providers::KIND_STRATA => Some(
+            provider
+                .base_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "http://127.0.0.1:8000/v1".to_string()),
+        ),
+        providers::KIND_CUSTOM_OPENAI => Some(
+            provider
+                .base_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
+        ),
         _ => None,
     }
 }
 
 fn mime_to_extension(mime_type: &str) -> &'static str {
     let m = mime_type.to_lowercase();
-    if m.contains("webm") { "webm" }
-    else if m.contains("mpeg") || m.contains("mp3") { "mp3" }
-    else if m.contains("wav") { "wav" }
-    else if m.contains("ogg") { "ogg" }
-    else if m.contains("mp4") { "mp4" }
-    else if m.contains("flac") { "flac" }
-    else { "bin" }
+    if m.contains("webm") {
+        "webm"
+    } else if m.contains("mpeg") || m.contains("mp3") {
+        "mp3"
+    } else if m.contains("wav") {
+        "wav"
+    } else if m.contains("ogg") {
+        "ogg"
+    } else if m.contains("mp4") {
+        "mp4"
+    } else if m.contains("flac") {
+        "flac"
+    } else {
+        "bin"
+    }
 }
 
 /// Voice-dictation transcription.
@@ -3667,18 +4450,30 @@ fn mime_to_extension(mime_type: &str) -> &'static str {
 /// a friendly setup hint is returned instead of an error so the UI can
 /// display it inline.
 #[tauri::command]
-pub async fn transcribe_audio(state: State<'_, AppState>, audio_base64: String, mime_type: String) -> Result<String, String> {
+pub async fn transcribe_audio(
+    state: State<'_, AppState>,
+    audio_base64: String,
+    mime_type: String,
+) -> Result<String, String> {
     use base64::Engine;
     if qa_mode_enabled() || state.secrets.is_qa_mode() {
-        return Ok("Draft a 3-slide summary comparing sleep duration and memory recall.".to_string());
+        return Ok(
+            "Draft a 3-slide summary comparing sleep duration and memory recall.".to_string(),
+        );
     }
     let trimmed = audio_base64.trim();
     if trimmed.is_empty() {
         return Err("no audio provided to transcribe".to_string());
     }
     // Accept raw base64 or a data: URL prefix.
-    let payload = trimmed.split_once(',').map(|(_, rest)| rest).filter(|_| trimmed.starts_with("data:")).unwrap_or(trimmed);
-    let audio_bytes = base64::engine::general_purpose::STANDARD.decode(payload).map_err(|e| format!("invalid audio data: {e}"))?;
+    let payload = trimmed
+        .split_once(',')
+        .map(|(_, rest)| rest)
+        .filter(|_| trimmed.starts_with("data:"))
+        .unwrap_or(trimmed);
+    let audio_bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|e| format!("invalid audio data: {e}"))?;
     if audio_bytes.is_empty() {
         return Err("no audio provided to transcribe".to_string());
     }
@@ -3713,21 +4508,49 @@ pub async fn transcribe_audio(state: State<'_, AppState>, audio_base64: String, 
             "Transcription blocked by deployment egress policy: {error}. No audio was uploaded (fail-closed)."
         )
     })?;
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
-    let resp = client.post(&url).header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}")).header(reqwest::header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}")).body(body).send().await.map_err(|e| format!("transcription request failed: {e}"))?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(&url)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("transcription request failed: {e}"))?;
     let status = resp.status();
-    let json = resp.json::<serde_json::Value>().await.map_err(|e| format!("transcription response was not JSON: {e}"))?;
+    let json = resp
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|e| format!("transcription response was not JSON: {e}"))?;
     if !status.is_success() {
-        let detail = json.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()).map(|s| s.to_string()).unwrap_or_else(|| json.to_string());
-        return Err(format!("transcription failed (HTTP {}): {detail}", status.as_u16()));
+        let detail = json
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| json.to_string());
+        return Err(format!(
+            "transcription failed (HTTP {}): {detail}",
+            status.as_u16()
+        ));
     }
-    let text = json.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
+    let text = json
+        .get("text")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if text.is_empty() {
         return Ok("No speech was detected in the audio. Try speaking more clearly, or use your browser's speech recognition instead.".to_string());
     }
     Ok(text)
 }
-
 
 // ---------------------------------------------------------------------------
 // #1 Files/Vision + #2 Project RAG/Folder Mount + #13 Vision Browser + #7 Usage
@@ -3805,7 +4628,11 @@ fn temp_upload_path(filename: &str, mime_type: &str) -> std::path::PathBuf {
     if ext.is_empty() {
         ext = "bin".to_string();
     }
-    std::env::temp_dir().join(format!("kotoba-upload-{}-file.{}", uuid::Uuid::new_v4(), ext))
+    std::env::temp_dir().join(format!(
+        "kotoba-upload-{}-file.{}",
+        uuid::Uuid::new_v4(),
+        ext
+    ))
 }
 
 fn extract_upload_bytes(
@@ -4028,7 +4855,11 @@ fn extract_knowledge_upload(
         let name = fallback_name.unwrap_or_else(|| "upload".to_string());
         let extracted = extract_upload_bytes(bytes, &name, "application/octet-stream")?;
         let filename = requested_name.unwrap_or_else(|| extracted.filename.clone());
-        return Ok(KnowledgeUpload { filename, file_path: None, extracted });
+        return Ok(KnowledgeUpload {
+            filename,
+            file_path: None,
+            extracted,
+        });
     }
     let Some(local) = local_path else {
         return Err("File not found or empty upload: provide a file path or file data".into());
@@ -4041,7 +4872,11 @@ fn extract_knowledge_upload(
     }
     let extracted = crate::knowledge::extract_file_from_path(candidate)?;
     let filename = requested_name.unwrap_or_else(|| extracted.filename.clone());
-    Ok(KnowledgeUpload { filename, file_path: Some(local), extracted })
+    Ok(KnowledgeUpload {
+        filename,
+        file_path: Some(local),
+        extracted,
+    })
 }
 
 #[tauri::command]
@@ -4098,7 +4933,10 @@ pub async fn delete_project_knowledge_file(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    state.db.delete_knowledge_file(&id).map_err(|e| e.to_string())
+    state
+        .db
+        .delete_knowledge_file(&id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -4106,7 +4944,12 @@ pub async fn browser_capture_screenshot(
     app: tauri::AppHandle,
 ) -> Result<BrowserCaptureResult, String> {
     let (capture_id, path, width, height) = crate::browser::capture_screenshot(&app).await?;
-    Ok(BrowserCaptureResult { capture_id, path, width, height })
+    Ok(BrowserCaptureResult {
+        capture_id,
+        path,
+        width,
+        height,
+    })
 }
 
 #[tauri::command]
@@ -4150,47 +4993,98 @@ pub async fn check_muse_code_auth() -> Result<MuseAuthStatus, String> {
     let path = providers::muse_code::default_muse_auth_path();
     let path_string = path.as_ref().map(|p| p.to_string_lossy().into_owned());
     match providers::muse_code::read_local_muse_api_key() {
-        Ok(_) => Ok(MuseAuthStatus { available: true, path: path_string, reason: None }),
-        Err(e) => Ok(MuseAuthStatus { available: false, path: path_string, reason: Some(e.to_string()) }),
+        Ok(_) => Ok(MuseAuthStatus {
+            available: true,
+            path: path_string,
+            reason: None,
+        }),
+        Err(e) => Ok(MuseAuthStatus {
+            available: false,
+            path: path_string,
+            reason: Some(e.to_string()),
+        }),
     }
 }
 
 #[tauri::command]
 pub async fn pick_local_pdf() -> Result<Option<String>, String> {
     #[cfg(target_os = "windows")]
-    let mut command = { let mut c = tokio::process::Command::new("powershell"); c.args(["-NoProfile", "-STA", "-Command", "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'PDF Files (*.pdf)|*.pdf'; if ($d.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Write($d.FileName) }"]); c };
+    let mut command = {
+        let mut c = tokio::process::Command::new("powershell");
+        c.args(["-NoProfile", "-STA", "-Command", "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'PDF Files (*.pdf)|*.pdf'; if ($d.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Write($d.FileName) }"]);
+        c
+    };
     #[cfg(target_os = "macos")]
-    let mut command = { let mut c = tokio::process::Command::new("osascript"); c.args(["-e", "POSIX path of (choose file of type {\"com.adobe.pdf\"})"]); c };
+    let mut command = {
+        let mut c = tokio::process::Command::new("osascript");
+        c.args([
+            "-e",
+            "POSIX path of (choose file of type {\"com.adobe.pdf\"})",
+        ]);
+        c
+    };
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = { let mut c = tokio::process::Command::new("zenity"); c.args(["--file-selection", "--file-filter=*.pdf"]); c };
+    let mut command = {
+        let mut c = tokio::process::Command::new("zenity");
+        c.args(["--file-selection", "--file-filter=*.pdf"]);
+        c
+    };
     let output = command.output().await.map_err(|e| e.to_string())?;
     if !output.status.success() {
         #[cfg(target_os = "macos")]
-        if String::from_utf8_lossy(&output.stderr).contains("-128") { return Ok(None); }
+        if String::from_utf8_lossy(&output.stderr).contains("-128") {
+            return Ok(None);
+        }
         #[cfg(all(unix, not(target_os = "macos")))]
-        if output.status.code() == Some(1) { return Ok(None); }
-        return Err(format!("PDF picker failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        return Err(format!(
+            "PDF picker failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
     let selected = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
     let selected = selected.trim().to_string();
-    Ok(if selected.is_empty() { None } else { Some(selected) })
+    Ok(if selected.is_empty() {
+        None
+    } else {
+        Some(selected)
+    })
 }
 
 #[tauri::command]
 pub async fn read_local_pdf(path: String) -> Result<PdfDocumentPayload, String> {
     use base64::Engine as _;
     let path = path.trim().to_string();
-    if path.is_empty() { return Err("path must not be empty".into()); }
+    if path.is_empty() {
+        return Err("path must not be empty".into());
+    }
     let file_path = std::path::Path::new(&path);
-    if !file_path.is_file() { return Err(format!("PDF file not found: {path}")); }
+    if !file_path.is_file() {
+        return Err(format!("PDF file not found: {path}"));
+    }
     const MAX_PDF_BYTES: u64 = 30 * 1024 * 1024;
     let metadata = std::fs::metadata(file_path).map_err(|e| e.to_string())?;
-    if metadata.len() > MAX_PDF_BYTES { return Err("PDF exceeds the 30 MiB limit".into()); }
+    if metadata.len() > MAX_PDF_BYTES {
+        return Err("PDF exceeds the 30 MiB limit".into());
+    }
     let bytes = std::fs::read(file_path).map_err(|e| format!("Failed to read PDF: {e}"))?;
     let byte_len = bytes.len();
-    let name = file_path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document.pdf".to_string());
-    let text_preview = crate::knowledge::extract_file_from_path(file_path).map(|e| e.extracted_text).unwrap_or_default();
-    Ok(PdfDocumentPayload { path, name, base64: base64::engine::general_purpose::STANDARD.encode(bytes), text_preview, byte_len })
+    let name = file_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document.pdf".to_string());
+    let text_preview = crate::knowledge::extract_file_from_path(file_path)
+        .map(|e| e.extracted_text)
+        .unwrap_or_default();
+    Ok(PdfDocumentPayload {
+        path,
+        name,
+        base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        text_preview,
+        byte_len,
+    })
 }
 
 #[tauri::command]
@@ -4255,7 +5149,10 @@ pub async fn get_usage_summary(
             .db
             .get_conversation_usage_summary(&id)
             .map_err(|e| e.to_string()),
-        None => state.db.get_global_usage_summary().map_err(|e| e.to_string()),
+        None => state
+            .db
+            .get_global_usage_summary()
+            .map_err(|e| e.to_string()),
     }
 }
 
@@ -4313,7 +5210,10 @@ pub(crate) fn open_web_cache() -> crate::web::WebCache {
 }
 
 fn web_cache_path() -> std::path::PathBuf {
-    if std::env::var("APP_QA_MODE").map(|v| v == "1").unwrap_or(false) {
+    if std::env::var("APP_QA_MODE")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+    {
         if let Ok(p) = std::env::var("APP_QA_DB_PATH") {
             if !p.trim().is_empty() {
                 if let Some(parent) = std::path::Path::new(&p).parent() {
@@ -4406,9 +5306,7 @@ fn web_search_config(state: &AppState) -> WebSearchConfig {
 }
 
 #[tauri::command]
-pub async fn get_web_search_config(
-    state: State<'_, AppState>,
-) -> Result<WebSearchConfig, String> {
+pub async fn get_web_search_config(state: State<'_, AppState>) -> Result<WebSearchConfig, String> {
     Ok(web_search_config(&state))
 }
 
@@ -4592,7 +5490,9 @@ pub async fn rollback_local_ai(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<crate::local_ai::LocalAiStatus, String> {
-    state.local_ai.rollback_runtime(Some(&app), &state.db, &state.secrets)
+    state
+        .local_ai
+        .rollback_runtime(Some(&app), &state.db, &state.secrets)
 }
 
 #[tauri::command]
@@ -4723,7 +5623,9 @@ mod ref_hardening_tests {
         assert!(!cleaned.contains("href"), "{cleaned}");
         // Tab/newline splicing is the other classic bypass.
         let spliced = "{\"html\":\"<a href=\\\"java\\tscript:alert(1)\\\">x</a>\"}";
-        assert!(!scrub_artifact_content(spliced, "doc").unwrap().contains("href"));
+        assert!(!scrub_artifact_content(spliced, "doc")
+            .unwrap()
+            .contains("href"));
         // Inline documents go with their whole body.
         let srcdoc = r#"{"html":"<iframe srcdoc=\"<script>alert(1)</script>\"></iframe>"}"#;
         assert_eq!(
@@ -4731,7 +5633,8 @@ mod ref_hardening_tests {
             r#"{"html":""}"#
         );
         // Remote resource loads are dropped without touching the rest.
-        let link = r#"{"html":"<link rel=stylesheet href=\"https://evil.example/x.css\"><p>ok</p>"}"#;
+        let link =
+            r#"{"html":"<link rel=stylesheet href=\"https://evil.example/x.css\"><p>ok</p>"}"#;
         assert_eq!(
             scrub_artifact_content(link, "design").unwrap(),
             r#"{"html":"<p>ok</p>"}"#
@@ -4765,7 +5668,11 @@ mod ref_hardening_tests {
             )
             .unwrap();
         let versions = db.list_artifact_versions(&artifact.id).unwrap();
-        assert_eq!(versions.len(), 2, "update must snapshot exactly one version");
+        assert_eq!(
+            versions.len(),
+            2,
+            "update must snapshot exactly one version"
+        );
         assert_eq!(versions[0].content_json, updated.content_json);
 
         let restored = db
@@ -4798,12 +5705,12 @@ mod ref_hardening_tests {
 
         // Allowlist profile: keyless endpoints stay blocked, and a BYOK
         // endpoint is only checked when a key is actually configured.
-        AirGapGuard::configure(
-            DeploymentProfile::Enterprise,
-            ["api.tavily.com"],
-        );
+        AirGapGuard::configure(DeploymentProfile::Enterprise, ["api.tavily.com"]);
         assert!(guard_web_search_egress("builtin", &no_keys).is_err());
-        let tavily_only = SearchKeys { tavily: Some("k".to_string()), ..SearchKeys::default() };
+        let tavily_only = SearchKeys {
+            tavily: Some("k".to_string()),
+            ..SearchKeys::default()
+        };
         assert!(guard_web_search_egress("tavily", &tavily_only).is_ok());
         assert!(
             guard_web_search_egress("auto", &no_keys).is_err(),

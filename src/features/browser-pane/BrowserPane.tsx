@@ -24,7 +24,6 @@ import {
   browserHide,
   browserEval,
   browserFetchMarkdown,
-  resolveHumanHelp,
 } from "../../lib/ipc";
 import type { PageSnapshot } from "../../lib/types";
 import { AgentCursorOverlay } from "../../components/AgentCursorOverlay";
@@ -141,6 +140,9 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
   const setBrowserAiStatus = useKotobaStore((s) => s.setBrowserAiStatus);
   const cancelStream = useKotobaStore((s) => s.cancelStream);
   const pendingHumanHelp = useKotobaStore((s) => s.pendingHumanHelp);
+  // Resolving the gate goes through the store action: it awaits the IPC and
+  // puts the banner back when the agent-side oneshot could not be resolved.
+  const resolvePendingHumanHelp = useKotobaStore((s) => s.resolvePendingHumanHelp);
 
   const activeTab =
     browserTabs.find((t) => t.id === browserActiveTabId) ?? browserTabs[0] ?? null;
@@ -151,6 +153,9 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
   const [liveBrowserActive, setLiveBrowserActive] = useState(false);
   const [snapshot, setSnapshot] = useState<PageSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
+  const [readError, setReadError] = useState<string | null>(null);
+  const [helpError, setHelpError] = useState<string | null>(null);
+  const [helpPending, setHelpPending] = useState(false);
   const [capture, setCapture] = useState<CaptureFeedback>({ status: "idle" });
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const captureTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -178,11 +183,23 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
     }
     let cancelled = false;
     setLoading(true);
+    setReadError(null);
     // A manual takeover must not be overridden by our own reader status.
     if (!aiPausedRef.current) setBrowserAiStatus("Reading page");
     void browserFetchMarkdown(toFetchUrl(activeUrl))
       .then((snap) => {
         if (!cancelled) setSnapshot(snap);
+      })
+      .catch((err: unknown) => {
+        // A failed read leaves the stale snapshot on screen; without this it
+        // looked like a successful read of the new page.
+        if (!cancelled) {
+          setReadError(
+            err instanceof Error && err.message.trim()
+              ? err.message.trim()
+              : "Could not read this page.",
+          );
+        }
       })
       .finally(() => {
         if (!cancelled) {
@@ -332,12 +349,42 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
     navigateBrowserTab(target);
   };
 
+  /**
+   * Resolve the human-help gate. The banner is cleared optimistically by the
+   * store, which restores it if the IPC fails — so a failure is visible and
+   * retryable instead of stranding the agent on a oneshot nobody will resolve.
+   */
+  const handleResolveHumanHelp = async (resumed: boolean) => {
+    if (helpPending) return;
+    setHelpError(null);
+    setHelpPending(true);
+    try {
+      await resolvePendingHumanHelp(resumed);
+    } catch (err) {
+      setHelpError(
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : "Could not reach the agent. It is still waiting — try again.",
+      );
+    } finally {
+      setHelpPending(false);
+    }
+  };
+
   const handleReadPage = async () => {
     setLoading(true);
+    setReadError(null);
     if (!aiPaused) setBrowserAiStatus("Reading page");
     try {
       const snap = await browserFetchMarkdown(toFetchUrl(activeUrl));
       setSnapshot(snap);
+    } catch (err) {
+      // Never leave just a stopped spinner: the snapshot on screen is stale.
+      setReadError(
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : "Could not read this page.",
+      );
     } finally {
       setLoading(false);
       setTimeout(() => {
@@ -621,15 +668,22 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
           >
             Kotoba needs a quick hand: {pendingHumanHelp.reason}
           </span>
+          {helpError && (
+            <span
+              role="alert"
+              data-testid="human-help-error"
+              className="min-w-0 basis-full text-[11.5px] leading-[16px]"
+              style={{ color: "var(--danger)" }}
+            >
+              Could not reach the agent: {helpError}
+            </span>
+          )}
           <button
             type="button"
             data-testid="human-help-continue"
-            onClick={() => {
-              const helpId = pendingHumanHelp.id;
-              // Dismiss immediately, then tell the agent the user is done.
-              useKotobaStore.setState({ pendingHumanHelp: null });
-              void resolveHumanHelp(helpId, true).catch(() => {});
-            }}
+            onClick={() => void handleResolveHumanHelp(true)}
+            disabled={helpPending}
+            aria-busy={helpPending}
             className="kt-btn-primary flex h-[28px] shrink-0 items-center px-[10px] text-[12px] leading-[16px] font-semibold"
           >
             {"I'm done — continue"}
@@ -637,14 +691,35 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
           <button
             type="button"
             data-testid="human-help-cancel"
-            onClick={() => {
-              const helpId = pendingHumanHelp.id;
-              useKotobaStore.setState({ pendingHumanHelp: null });
-              void resolveHumanHelp(helpId, false).catch(() => {});
-            }}
+            onClick={() => void handleResolveHumanHelp(false)}
+            disabled={helpPending}
+            aria-busy={helpPending}
             className="kt-btn-secondary flex h-[28px] shrink-0 items-center px-[10px] text-[12px] leading-[16px] font-medium"
           >
             Cancel
+          </button>
+        </div>
+      )}
+
+      {/* Page-read failure: the snapshot on screen is stale, so say so. */}
+      {readError && (
+        <div
+          role="alert"
+          data-testid="browser-read-error"
+          className="flex shrink-0 items-center justify-between gap-[8px] px-[12px] py-[6px] text-[11.5px] leading-[16px]"
+          style={{
+            backgroundColor: "var(--danger-bg)",
+            color: "var(--danger)",
+            borderBottom: "1px solid var(--danger)",
+          }}
+        >
+          <span className="min-w-0 break-words">Could not read this page: {readError}</span>
+          <button
+            type="button"
+            onClick={() => void handleReadPage()}
+            className="kt-btn-secondary flex h-[22px] shrink-0 items-center px-[6px] text-[11px] leading-[16px] font-medium"
+          >
+            Retry
           </button>
         </div>
       )}

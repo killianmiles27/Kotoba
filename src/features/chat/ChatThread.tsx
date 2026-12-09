@@ -6,7 +6,7 @@ import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 // KaTeX styles ship with the chat chunk only, so Home cold start never pays for them.
 import "katex/dist/katex.min.css";
-import { motion, AnimatePresence, MotionConfig } from "framer-motion";
+import { motion, AnimatePresence, MotionConfig, type TargetAndTransition, type Transition } from "framer-motion";
 import {
   ChevronDown,
   ChevronUp,
@@ -28,20 +28,38 @@ import {
   PenTool,
 } from "lucide-react";
 import type { Artifact, Message } from "../../lib/types";
-import { useKotobaStore, type StreamingState, type ToolCallRecord } from "../../lib/store";
+import {
+  useConversationStreamError,
+  useConversationStreaming,
+  useIsConversationStreaming,
+  useKotobaStore,
+  type StreamingState,
+  type ToolCallRecord,
+} from "../../lib/store";
 import { openExternalUrl, openPathInDefaultApp } from "../../lib/ipc";
 import { KotobaLogo } from "../../theme/KotobaLogo";
 import { WidgetRenderer, MermaidBlock } from "../openui/WidgetRenderer";
 
 interface ChatThreadProps {
   messages: Message[];
-  streaming?: StreamingState;
   compact?: boolean;
   /** Opens provider setup from the inline error action. */
   onConnectProvider?: () => void;
 }
 
 const ORBIT_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
+
+/**
+ * Hoisted Framer Motion values. Inline `{ opacity: 1, y: 0 }` literals made
+ * every streaming re-render hand Motion a brand-new target object, which it
+ * re-diffed (and re-allocated) per commit. These identities are shared by
+ * every row and never change.
+ */
+const FADE_IN_FROM: TargetAndTransition = { opacity: 0, y: 8 };
+const FADE_IN_TO: TargetAndTransition = { opacity: 1, y: 0 };
+const ROW_TRANSITION: Transition = { duration: 0.22, ease: ORBIT_EASE };
+const USER_FADE_IN_FROM: TargetAndTransition = { opacity: 0, y: 6 };
+const USER_ROW_TRANSITION: Transition = { duration: 0.2, ease: ORBIT_EASE };
 
 /** Stable empty-artifacts identity so memoized rows never break on render. */
 const EMPTY_ARTIFACTS: Artifact[] = [];
@@ -232,6 +250,31 @@ function friendlyToolActivity(name: string): string {
   return `Running ${name.replace(/_/g, " ")}…`;
 }
 
+/**
+ * Count whitespace-separated words without allocating.
+ *
+ * The live thinking drawer renders ~30x/second while a model reasons, and
+ * `text.trim().split(/\s+/).length` allocated one string per word of a
+ * growing buffer on every one of those renders. This single pass over the
+ * already-live string is allocation-free.
+ */
+function countWords(text: string): number {
+  let words = 0;
+  let inWord = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    const space =
+      code === 32 || code === 10 || code === 9 || code === 13 || code === 12;
+    if (space) {
+      inWord = false;
+    } else if (!inWord) {
+      inWord = true;
+      words += 1;
+    }
+  }
+  return words;
+}
+
 function formatElapsedSeconds(secs: number): string {
   if (secs < 60) return `${secs}s`;
   const m = Math.floor(secs / 60);
@@ -260,8 +303,14 @@ const LiveActivityPill: React.FC<{
     return () => window.clearInterval(id);
   }, []);
 
-  const runningTool = [...toolCalls].reverse().find((t) => t.result_summary === null);
-  const thinkingWords = thinking.trim() ? thinking.trim().split(/\s+/).length : 0;
+  const runningToolIdx = (() => {
+    for (let i = toolCalls.length - 1; i >= 0; i -= 1) {
+      if (toolCalls[i].result_summary === null) return i;
+    }
+    return -1;
+  })();
+  const runningTool = runningToolIdx >= 0 ? toolCalls[runningToolIdx] : undefined;
+  const thinkingWords = countWords(thinking);
 
   let label = "Working on your response…";
   if (agentStatus) {
@@ -318,7 +367,7 @@ const ThinkingDisclosure: React.FC<{ thinking: string; live?: boolean }> = ({
     }
   }, [live]);
 
-  const wordCount = thinking.trim() ? thinking.trim().split(/\s+/).length : 0;
+  const wordCount = countWords(thinking);
 
   return (
     <div className="mb-[10px]">
@@ -634,6 +683,18 @@ const REMARK_PLUGINS = [remarkGfm, remarkMath];
 const REHYPE_PLUGINS = [rehypeKatex];
 
 /**
+ * True while the markdown being rendered below is still growing.
+ *
+ * Two block types are expensive enough that a half-written source must not
+ * reach them: Mermaid re-runs graph layout + SVG serialisation on every code
+ * change (≈100ms+ per pass), and a chart/widget re-validates and re-mounts its
+ * whole tree. While a turn streams, both render as ordinary code blocks; the
+ * moment the turn completes, the final source renders once as a real diagram
+ * or widget. The user still sees the source live, so nothing disappears.
+ */
+const MarkdownStreamingContext = React.createContext(false);
+
+/**
  * react-markdown component map, hoisted to module scope. Every renderer
  * closes over only module-level helpers/components (never RichMarkdown
  * props), so one stable identity serves every render: react-markdown no
@@ -730,6 +791,7 @@ const MARKDOWN_COMPONENTS: Components = {
     </blockquote>
   ),
   pre: ({ children }) => {
+    const streamingMarkdown = React.useContext(MarkdownStreamingContext);
     // Safe guard: the only-child helper throws unless there is exactly
     // one child; take the first child (if any) instead.
     const childArray = React.Children.toArray(children);
@@ -744,10 +806,12 @@ const MARKDOWN_COMPONENTS: Components = {
     const rawText = String(
       childProps?.children ?? (typeof child === "string" ? child : ""),
     ).replace(/\n$/, "");
-    if (cls.includes("language-kotoba-widget")) {
+    // Heavy embeds wait for the final source (see MarkdownStreamingContext).
+    const deferred = streamingMarkdown;
+    if (!deferred && cls.includes("language-kotoba-widget")) {
       return <WidgetRenderer raw={rawText.trim()} />;
     }
-    if (cls.includes("language-mermaid")) {
+    if (!deferred && cls.includes("language-mermaid")) {
       return <MermaidBlock code={rawText.trim()} />;
     }
     const langMatch = cls.match(/language-([a-zA-Z0-9_-]+)/);
@@ -881,7 +945,9 @@ const MarkdownBody: React.FC<{ content: string; streaming?: boolean }> = memo(({
       className="kotoba-prose min-w-0 break-words text-[15px] leading-[1.7]"
       style={{ color: "var(--ink)" }}
     >
-      <RichMarkdown text={throttledContent} streaming={streaming} />
+      <MarkdownStreamingContext.Provider value={streaming}>
+        <RichMarkdown text={throttledContent} streaming={streaming} />
+      </MarkdownStreamingContext.Provider>
     </div>
   );
 });
@@ -984,9 +1050,9 @@ const UserMessageRow: React.FC<UserMessageRowProps> = memo(({
   return (
     <motion.div
       data-message-id={msg.id}
-      initial={isRecent ? { opacity: 0, y: 6 } : false}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.2, ease: ORBIT_EASE }}
+      initial={isRecent ? USER_FADE_IN_FROM : false}
+      animate={FADE_IN_TO}
+      transition={USER_ROW_TRANSITION}
       className={`group flex flex-col items-end ${topGap}`}
       style={
         isHighlighted
@@ -1184,9 +1250,9 @@ const AssistantMessageRow: React.FC<AssistantMessageRowProps> = memo(({
   return (
     <motion.article
       data-message-id={msg.id}
-      initial={isRecent ? { opacity: 0, y: 8 } : false}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.22, ease: ORBIT_EASE }}
+      initial={isRecent ? FADE_IN_FROM : false}
+      animate={FADE_IN_TO}
+      transition={ROW_TRANSITION}
       className={`group flex flex-col ${topGap}`}
       style={
         isHighlighted
@@ -1329,9 +1395,211 @@ const AssistantMessageRow: React.FC<AssistantMessageRowProps> = memo(({
 });
 AssistantMessageRow.displayName = "AssistantMessageRow";
 
+/**
+ * The live tail of the transcript.
+ *
+ * Only the *last* assistant row can change while a model writes, so that row
+ * owns the per-commit subscription (`useConversationStreaming`) itself. Every
+ * completed row above it is rendered by `TranscriptRows`, which no longer
+ * receives streaming state and therefore does not re-render (let alone
+ * re-parse Markdown / KaTeX / Mermaid) 30 times a second for a turn it has
+ * nothing to do with.
+ */
+interface LiveAssistantRowProps extends Omit<AssistantMessageRowProps, "live"> {
+  conversationId: string | null;
+  isLiveTail: boolean;
+}
+
+const LiveAssistantRow = memo(function LiveAssistantRow({
+  conversationId,
+  isLiveTail,
+  ...row
+}: LiveAssistantRowProps) {
+  const turn = useConversationStreaming(conversationId);
+  return <AssistantMessageRow {...row} live={isLiveTail ? turn : undefined} />;
+});
+LiveAssistantRow.displayName = "LiveAssistantRow";
+
+/**
+ * How much of a long transcript is parsed on first paint, and how much history
+ * is filled in per idle slot afterwards.
+ *
+ * Markdown + KaTeX + Mermaid cost is super-linear in transcript size: opening
+ * a 500-message chat used to synchronously parse every single row before the
+ * first frame. Only the tail is visible on open (the thread is pinned to the
+ * bottom), so mounting that tail first keeps a large conversation feeling
+ * instant; the rest fills in while the main thread is idle.
+ */
+const FIRST_PAINT_MESSAGES = 24;
+const HISTORY_FILL_CHUNK = 16;
+
+interface TranscriptRowsProps {
+  conversationId: string | null;
+  messages: Message[];
+  hasPrecedingUser: boolean[];
+  attachmentsByMessageId: Map<string, RowAttachment[]>;
+  convArtifacts: Artifact[];
+  compact: boolean;
+  isStreaming: boolean;
+  editingId: string | null;
+  editText: string;
+  highlightId: string | null;
+  copiedId: string | null;
+  regeneratingId: string | null;
+  forkingId: string | null;
+  forkedId: string | null;
+  activeModelName: string;
+  onStartEdit: (msg: Message) => void;
+  onCancelEdit: () => void;
+  onEditTextChange: React.Dispatch<React.SetStateAction<string>>;
+  onEditSave: (messageId: string, rawText: string) => void;
+  onCopy: (id: string, text: string) => void;
+  onRegenerate: (id: string) => void;
+  onFork: (msg: Message) => void;
+  onOpenArtifact: (id: string) => void;
+}
+
+const TranscriptRows = memo(function TranscriptRows({
+  conversationId,
+  messages,
+  hasPrecedingUser,
+  attachmentsByMessageId,
+  convArtifacts,
+  compact,
+  isStreaming,
+  editingId,
+  editText,
+  highlightId,
+  copiedId,
+  regeneratingId,
+  forkingId,
+  forkedId,
+  activeModelName,
+  onStartEdit,
+  onCancelEdit,
+  onEditTextChange,
+  onEditSave,
+  onCopy,
+  onRegenerate,
+  onFork,
+  onOpenArtifact,
+}: TranscriptRowsProps) {
+  const total = messages.length;
+  const [win, setWin] = useState<{ key: string | null; count: number }>(() => ({
+    key: conversationId,
+    count: Math.min(total, FIRST_PAINT_MESSAGES),
+  }));
+  // Conversation switch: reset the window *during render* (React's documented
+  // "adjust state when props change" pattern) so a long transcript never
+  // mounts in full for one frame before an effect could shrink it again.
+  if (win.key !== conversationId) {
+    setWin({ key: conversationId, count: Math.min(total, FIRST_PAINT_MESSAGES) });
+  }
+  const rendered = Math.min(Math.max(win.count, 0), total);
+  const start = Math.max(0, total - rendered);
+
+  useEffect(() => {
+    if (rendered >= total) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    let idleHandle: number | null = null;
+    const fill = () => {
+      if (cancelled) return;
+      setWin((prev) => ({
+        key: prev.key,
+        count: Math.min(total, prev.count + HISTORY_FILL_CHUNK),
+      }));
+    };
+    const idleHost = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (handle: number) => void;
+    };
+    if (typeof idleHost.requestIdleCallback === "function") {
+      idleHandle = idleHost.requestIdleCallback(fill, { timeout: 400 });
+    } else {
+      timer = window.setTimeout(fill, 48);
+    }
+    return () => {
+      cancelled = true;
+      if (idleHandle !== null) idleHost.cancelIdleCallback?.(idleHandle);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [rendered, total]);
+
+  return (
+    <>
+      {messages.slice(start).map((msg, offset) => {
+        const idx = start + offset;
+        const prevRole = idx > 0 ? messages[idx - 1].role : null;
+        const isNewTurn = prevRole === "assistant" && msg.role === "user";
+        const topGap = idx === 0 ? "" : isNewTurn ? "mt-[28px]" : "mt-[18px]";
+        const isLastMsg = idx === total - 1;
+        // Only the last 2 messages animate in: opening a long thread must not
+        // launch dozens of simultaneous Framer Motion animations.
+        const isRecent = idx >= total - 2;
+
+        if (msg.role === "user") {
+          const isEditing = editingId === msg.id;
+          return (
+            <UserMessageRow
+              key={msg.id}
+              msg={msg}
+              attachments={attachmentsByMessageId.get(msg.id) ?? EMPTY_ATTACHMENTS}
+              topGap={topGap}
+              isRecent={isRecent}
+              compact={compact}
+              isEditing={isEditing}
+              editTextValue={isEditing ? editText : ""}
+              isHighlighted={highlightId === msg.id}
+              isStreaming={isStreaming}
+              isForking={forkingId === msg.id}
+              isForked={forkedId === msg.id}
+              onStartEdit={onStartEdit}
+              onCancelEdit={onCancelEdit}
+              onEditTextChange={onEditTextChange}
+              onEditSave={onEditSave}
+              onFork={onFork}
+            />
+          );
+        }
+
+        const rowProps: Omit<AssistantMessageRowProps, "live"> = {
+          msg,
+          topGap,
+          isRecent,
+          isLast: isLastMsg,
+          isHighlighted: highlightId === msg.id,
+          isStreaming,
+          canRegenerate: Boolean(hasPrecedingUser[idx] && !isStreaming),
+          isCopied: copiedId === msg.id,
+          isRegenerating: regeneratingId === msg.id,
+          isForking: forkingId === msg.id,
+          isForked: forkedId === msg.id,
+          activeModelName,
+          artifactsForRow: isLastMsg ? convArtifacts : undefined,
+          onCopy,
+          onRegenerate,
+          onFork,
+          onOpenArtifact,
+        };
+        return isLastMsg ? (
+          <LiveAssistantRow
+            key={msg.id}
+            conversationId={conversationId}
+            isLiveTail={isStreaming}
+            {...rowProps}
+          />
+        ) : (
+          <AssistantMessageRow key={msg.id} {...rowProps} live={undefined} />
+        );
+      })}
+    </>
+  );
+});
+TranscriptRows.displayName = "TranscriptRows";
+
 const ChatThreadComponent: React.FC<ChatThreadProps> = ({
   messages,
-  streaming,
   compact = false,
   onConnectProvider,
 }) => {
@@ -1363,6 +1631,12 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
     })),
   );
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  // Two cheap, primitive subscriptions instead of the whole turn object: the
+  // thread shell (action bar, find pill, error banner, scroll bookkeeping)
+  // must not re-render on every stream commit. The live text is rendered by
+  // `LiveAssistantRow` below, which is the only per-commit subscriber.
+  const isStreaming = useIsConversationStreaming(activeConversationId);
+  const streamError = useConversationStreamError(activeConversationId);
   const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState("");
@@ -1521,16 +1795,25 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
     };
   }, []);
 
-  // Throttled markdown repaints lag raw deltas: a raw-delta scroll can run
-  // before the paint (scrollHeight not yet grown) and a trailing throttled
-  // tick after the last delta (stall) would never scroll. Observing the
-  // thread content height follows *paints* — RO fires after layout of each
-  // throttled paint. Only when pinned, so offscreen reading is preserved.
+  // Content growth follows *paints*, not raw deltas: the throttled markdown
+  // snapshot is what actually changes the thread height. The ResizeObserver
+  // is therefore the single scroll driver while a turn streams — the shell no
+  // longer subscribes to streaming text at all, so it stays render-free for
+  // the whole turn. When the reader has scrolled away, growth raises the
+  // offscreen-update dot instead of yanking them to the bottom.
   useEffect(() => {
     const el = contentRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
+    let lastHeight = el.offsetHeight;
     const ro = new ResizeObserver(() => {
-      if (pinnedRef.current) scrollToBottomInstant();
+      const height = el.offsetHeight;
+      const grew = height > lastHeight;
+      lastHeight = height;
+      if (pinnedRef.current) {
+        scrollToBottomInstant();
+      } else if (grew) {
+        setHasOffscreenUpdate(true);
+      }
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -1561,31 +1844,21 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
     scrollToBottomInstant();
   }, [activeConversationId, scrollToBottomInstant]);
 
+  // Pin on a new transcript row (a send). Streaming growth is handled by the
+  // content ResizeObserver above, so this effect does not run per commit.
   useEffect(() => {
     const countIncreased = messages.length > prevMsgCountRef.current;
     prevMsgCountRef.current = messages.length;
-    if (countIncreased) {
-      const last = messages[messages.length - 1];
-      if (last?.role === "user") {
-        pinnedRef.current = true;
-        setIsAtBottom(true);
-        setHasOffscreenUpdate(false);
-      }
+    if (!countIncreased) return;
+    const last = messages[messages.length - 1];
+    if (last?.role === "user") {
+      pinnedRef.current = true;
+      setIsAtBottom(true);
+      setHasOffscreenUpdate(false);
     }
-    if (pinnedRef.current) {
-      scrollToBottomInstant();
-    } else if (streaming?.isStreaming || countIncreased) {
-      setHasOffscreenUpdate(true);
-    }
-  }, [
-    messages.length,
-    streaming?.text,
-    streaming?.thinking,
-    streaming?.toolCalls.length,
-    streaming?.isStreaming,
-    scrollToBottomInstant,
-    messages,
-  ]);
+    if (pinnedRef.current) scrollToBottomInstant();
+    else setHasOffscreenUpdate(true);
+  }, [messages, messages.length, scrollToBottomInstant]);
 
   const jumpToLatest = () => {
     pinnedRef.current = true;
@@ -1618,15 +1891,25 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
      it) and re-sends it via the store, so the response is replaced cleanly
      in place instead of duplicated. */
   const handleRegenerate = useCallback(async (assistantId: string) => {
-    if (!activeConversationId || streaming?.isStreaming) return;
+    if (!activeConversationId || isStreaming) return;
+    setActionError(null);
     setRegeneratingId(assistantId);
     setIsAtBottom(true);
     try {
       await regenerateFromMessage(activeConversationId, assistantId);
+    } catch (err) {
+      // The store truncates, reloads and re-sends; any of those can fail, and
+      // `regenerateFromMessage` now propagates a real send failure instead of
+      // swallowing it. Say it inline, never as an unhandled rejection.
+      setActionError(
+        err instanceof Error && err.message.trim()
+          ? `Could not regenerate this answer: ${err.message}`
+          : "Could not regenerate this answer. Please try again.",
+      );
     } finally {
       setRegeneratingId(null);
     }
-  }, [activeConversationId, streaming?.isStreaming, regenerateFromMessage]);
+  }, [activeConversationId, isStreaming, regenerateFromMessage]);
 
   // --- Find-in-Chat navigation ---
   const goToMatch = useCallback(
@@ -1656,7 +1939,7 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
   // across keystrokes/streaming frames and memoized rows can bail out. ---
   const handleEditSave = useCallback(async (messageId: string, rawText: string) => {
     const text = rawText.trim();
-    if (!text || !activeConversationId || streaming?.isStreaming) return;
+    if (!text || !activeConversationId || isStreaming) return;
     setActionError(null);
     pinnedRef.current = true;
     setIsAtBottom(true);
@@ -1673,7 +1956,7 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
           : "Could not send your edit. Your text is still here — try again.",
       );
     }
-  }, [activeConversationId, streaming?.isStreaming, editAndResendMessage]);
+  }, [activeConversationId, isStreaming, editAndResendMessage]);
 
   const handleStartEdit = useCallback((msg: Message) => {
     setActionError(null);
@@ -1690,7 +1973,7 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
   // --- Fork/Branch: copies real message rows up to this message into a
   // new conversation (store.forkAtMessage) and switches to it. ---
   const handleFork = useCallback(async (msg: Message) => {
-    if (!activeConversationId || streaming?.isStreaming || forkingId) return;
+    if (!activeConversationId || isStreaming || forkingId) return;
     setActionError(null);
     setForkingId(msg.id);
     try {
@@ -1707,7 +1990,7 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
     } finally {
       setForkingId(null);
     }
-  }, [activeConversationId, streaming?.isStreaming, forkingId, forkAtMessage]);
+  }, [activeConversationId, isStreaming, forkingId, forkAtMessage]);
 
   // --- Export Chat: full conversation as a clean Markdown download ---
   const handleExport = () => {
@@ -1744,20 +2027,32 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
   // Once it lands, offer one clean approval action instead of making the
   // user retype a follow-up (and the composer already reset Plan Mode). ---
   const planAwaitingApproval = useMemo(() => {
-    if (streaming?.isStreaming) return false;
+    if (isStreaming) return false;
     const last = messages[messages.length - 1];
     if (!last || last.role !== "assistant") return false;
     const prompt = messages[messages.length - 2];
     if (!prompt || prompt.role !== "user") return false;
     return splitModeTags(prompt.content).tags.includes("Plan");
-  }, [messages, streaming?.isStreaming]);
+  }, [messages, isStreaming]);
 
   const handleApprovePlan = useCallback(() => {
-    if (!activeConversationId || streaming?.isStreaming) return;
+    if (!activeConversationId || isStreaming) return;
     pinnedRef.current = true;
     setIsAtBottom(true);
-    void sendMessage(activeConversationId, "Approved — please proceed with the plan.");
-  }, [activeConversationId, streaming?.isStreaming, sendMessage]);
+    setActionError(null);
+    // sendMessage rethrows a real IPC failure (so the composer can restore a
+    // draft); this path has no draft to restore, so surface it inline instead
+    // of letting the rejection escape the click handler.
+    void sendMessage(activeConversationId, "Approved — please proceed with the plan.").catch(
+      (err: unknown) => {
+        setActionError(
+          err instanceof Error && err.message.trim()
+            ? `Could not send your approval: ${err.message}`
+            : "Could not send your approval. Please try again.",
+        );
+      },
+    );
+  }, [activeConversationId, isStreaming, sendMessage]);
 
   return (
     <MotionConfig reducedMotion="user">
@@ -1892,72 +2187,31 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
               compact ? "px-[16px]" : "px-[28px]"
             }`}
           >
-            {messages.map((msg, idx) => {
-              const prevRole = idx > 0 ? messages[idx - 1].role : null;
-              const isNewTurn = prevRole === "assistant" && msg.role === "user";
-              const topGap = idx === 0 ? "" : isNewTurn ? "mt-[28px]" : "mt-[18px]";
-
-              const isLastAssistant =
-                msg.role === "assistant" &&
-                idx === messages.length - 1 &&
-                Boolean(streaming?.isStreaming);
-              const isLastMsg = idx === messages.length - 1;
-              // Only the last 2 messages animate in: opening a long thread
-              // must not launch 50 simultaneous Framer Motion animations.
-              const isRecent = idx >= messages.length - 2;
-
-              if (msg.role === "user") {
-                const isEditing = editingId === msg.id;
-                return (
-                  <UserMessageRow
-                    key={msg.id}
-                    msg={msg}
-                    attachments={attachmentsByMessageId.get(msg.id) ?? EMPTY_ATTACHMENTS}
-                    topGap={topGap}
-                    isRecent={isRecent}
-                    compact={compact}
-                    isEditing={isEditing}
-                    editTextValue={isEditing ? editText : ""}
-                    isHighlighted={highlightId === msg.id}
-                    isStreaming={Boolean(streaming?.isStreaming)}
-                    isForking={forkingId === msg.id}
-                    isForked={forkedId === msg.id}
-                    onStartEdit={handleStartEdit}
-                    onCancelEdit={handleCancelEdit}
-                    onEditTextChange={setEditText}
-                    onEditSave={handleEditSave}
-                    onFork={handleFork}
-                  />
-                );
-              }
-
-              const canRegenerate = Boolean(
-                hasPrecedingUser[idx] && !streaming?.isStreaming && activeConversationId,
-              );
-              return (
-                <AssistantMessageRow
-                  key={msg.id}
-                  msg={msg}
-                  topGap={topGap}
-                  isRecent={isRecent}
-                  isLast={isLastMsg}
-                  isHighlighted={highlightId === msg.id}
-                  isStreaming={Boolean(streaming?.isStreaming)}
-                  canRegenerate={canRegenerate}
-                  isCopied={copiedId === msg.id}
-                  isRegenerating={regeneratingId === msg.id}
-                  isForking={forkingId === msg.id}
-                  isForked={forkedId === msg.id}
-                  activeModelName={activeModelName}
-                  artifactsForRow={isLastMsg ? convArtifacts : undefined}
-                  live={isLastAssistant && streaming ? streaming : undefined}
-                  onCopy={handleCopy}
-                  onRegenerate={handleRegenerate}
-                  onFork={handleFork}
-                  onOpenArtifact={openArtifact}
-                />
-              );
-            })}
+            <TranscriptRows
+              conversationId={activeConversationId}
+              messages={messages}
+              hasPrecedingUser={hasPrecedingUser}
+              attachmentsByMessageId={attachmentsByMessageId}
+              convArtifacts={convArtifacts}
+              compact={compact}
+              isStreaming={isStreaming}
+              editingId={editingId}
+              editText={editText}
+              highlightId={highlightId}
+              copiedId={copiedId}
+              regeneratingId={regeneratingId}
+              forkingId={forkingId}
+              forkedId={forkedId}
+              activeModelName={activeModelName}
+              onStartEdit={handleStartEdit}
+              onCancelEdit={handleCancelEdit}
+              onEditTextChange={setEditText}
+              onEditSave={handleEditSave}
+              onCopy={handleCopy}
+              onRegenerate={handleRegenerate}
+              onFork={handleFork}
+              onOpenArtifact={openArtifact}
+            />
 
             {planAwaitingApproval && (
               <motion.div
@@ -2004,7 +2258,7 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
               </div>
             )}
 
-            {streaming?.error && (
+            {streamError && (
               <motion.div
                 role="alert"
                 initial={{ opacity: 0, y: 6 }}
@@ -2019,9 +2273,9 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
               >
                 <div className="flex flex-wrap items-center justify-between gap-[10px]">
                   <span className="min-w-0 flex-1">
-                    {formatFriendlyError(streaming.error)}
+                    {formatFriendlyError(streamError)}
                   </span>
-                  {onConnectProvider && needsProviderSetup(streaming.error) && (
+                  {onConnectProvider && needsProviderSetup(streamError) && (
                     <button
                       type="button"
                       onClick={onConnectProvider}

@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import {
+  AlertTriangle,
+  CornerDownLeft,
   FileText,
   FileType2,
   Globe,
@@ -28,7 +30,12 @@ interface PaletteItem {
   meta?: string;
   color: string;
   icon: React.ReactNode;
-  run: () => void;
+  /**
+   * Perform the action. The runner — not the item — owns the close: a resolved
+   * action closes the palette, a rejected one keeps it open with an inline
+   * error, so a failed create/PDF open can never look like it worked.
+   */
+  run: () => void | Promise<void>;
 }
 
 interface PaletteSection {
@@ -110,9 +117,9 @@ interface CommandPaletteProps {
 }
 
 /**
- * Apsis Command Palette (Ctrl+K): a single orbital instrument for jumping to
- * sessions, artifacts, studio workspaces, and shell actions. Full keyboard
- * grammar (↑ ↓ Home End ↵ Esc) with hairline grouped sections.
+ * Kotoba Command Palette (Ctrl+K): one binder index for jumping to sessions,
+ * artifacts, studio workspaces, and shell actions. Full keyboard grammar
+ * (↑ ↓ Home End ↵ Esc) with hairline grouped sections and tactile keycaps.
  */
 const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
   open,
@@ -147,6 +154,11 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
   const [query, setQuery] = useState("");
   const [workspaceHits, setWorkspaceHits] = useState<{ query: string; hits: SearchHit[] }>();
   const [activeIndex, setActiveIndex] = useState(0);
+  // Async quick-actions: stay open with a crisp inline error on failure, and
+  // show a spinner on the row that is actually starting.
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const busyRef = useRef(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -159,8 +171,39 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
     if (!open) return;
     setQuery("");
     setActiveIndex(0);
+    setActionError(null);
+    setBusyId(null);
+    busyRef.current = false;
     inputRef.current?.focus();
   }, [open]);
+
+  /**
+   * Single entry point for every row, keyboard or mouse. Re-entrancy is
+   * guarded synchronously so Enter-mashing cannot start the same create twice;
+   * rejection keeps the palette mounted and reports the real backend message.
+   */
+  const runItem = (item: PaletteItem) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusyId(item.id);
+    setActionError(null);
+    void (async () => {
+      try {
+        await item.run();
+        busyRef.current = false;
+        setBusyId(null);
+        onClose();
+      } catch (e) {
+        busyRef.current = false;
+        setBusyId(null);
+        const detail = e instanceof Error ? e.message.trim() : String(e).trim();
+        setActionError(
+          `${item.label} could not start.${detail ? ` ${detail}` : " Please try again."}`,
+        );
+        inputRef.current?.focus();
+      }
+    })();
+  };
 
   const trimmedQuery = query.trim();
   useEffect(() => {
@@ -204,10 +247,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
         meta: hit.snippet,
         color: "var(--presence-cyan)",
         icon: <TextSearch className="h-[14px] w-[14px]" strokeWidth={1.75} aria-hidden="true" />,
-        run: () => {
-          onSelectConversation(hit.conversation_id);
-          onClose();
-        },
+        run: () => onSelectConversation(hit.conversation_id),
       });
     });
   }
@@ -222,10 +262,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
         meta: c.id === activeConversationId ? "active now" : "session",
         color: c.id === activeConversationId ? "var(--presence-cyan)" : "var(--ink-secondary)",
         icon: <MessageSquare className="h-[14px] w-[14px]" strokeWidth={1.75} aria-hidden="true" />,
-        run: () => {
-          onSelectConversation(c.id);
-          onClose();
-        },
+        run: () => onSelectConversation(c.id),
       });
     });
 
@@ -238,10 +275,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
         meta: studio.kindLabel,
         color: studio.color,
         icon: studio.icon,
-        run: () => {
-          openArtifact(a.id);
-          onClose();
-        },
+        run: () => openArtifact(a.id),
       };
     });
 
@@ -257,10 +291,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
         meta: latest.title,
         color: studio.color,
         icon: studio.icon,
-        run: () => {
-          openArtifact(latest.id);
-          onClose();
-        },
+        run: () => openArtifact(latest.id),
       },
     ];
   });
@@ -274,13 +305,14 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
         meta: "Studio",
         color: studio.color,
         icon: studio.icon,
-        run: () => {
-          void createNewArtifact({
+        // Store creates the row and opens the pane; the runner closes only
+        // after that resolves. A failure keeps the palette open (audit P1-10).
+        run: async () => {
+          await createNewArtifact({
             conversation_id: activeConversationId,
             kind,
             title: `Untitled ${studio.kindLabel}`,
-          }).catch(() => undefined);
-          onClose();
+          });
         },
       };
     }),
@@ -290,10 +322,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
       meta: "PDF Studio",
       color: "var(--studio-doc)",
       icon: <FileType2 className="h-[14px] w-[14px]" strokeWidth={1.75} aria-hidden="true" />,
-      run: () => {
-        void openPdfFile().catch(() => undefined);
-        onClose();
-      },
+      run: () => openPdfFile(),
     },
     {
       id: "open-browser",
@@ -301,10 +330,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
       meta: "Live pane",
       color: "var(--presence-mint)",
       icon: <Globe className="h-[14px] w-[14px]" strokeWidth={1.75} aria-hidden="true" />,
-      run: () => {
-        openBrowserPane();
-        onClose();
-      },
+      run: () => openBrowserPane(),
     },
     {
       id: "toggle-appearance",
@@ -317,10 +343,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
         ) : (
           <Moon className="h-[14px] w-[14px]" strokeWidth={1.75} aria-hidden="true" />
         ),
-      run: () => {
-        void setColorMode(colorMode === "dark" ? "light" : "dark");
-        onClose();
-      },
+      run: () => setColorMode(colorMode === "dark" ? "light" : "dark"),
     },
   // Air-gapped deployments have no live browser: never offer the action.
   ].filter(
@@ -368,7 +391,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
       const item = flat[safeIndex];
       if (item) {
         e.preventDefault();
-        item.run();
+        runItem(item);
       }
     }
   };
@@ -391,20 +414,20 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
       <style>{`@keyframes kt-palette-in{from{opacity:0}to{opacity:1}}@keyframes kt-palette-panel-in{from{opacity:0;transform:translateY(-6px) scale(.98)}to{opacity:1;transform:none}}`}</style>
       <div
         ref={panelRef}
-        className="relative z-[61] flex w-full max-w-[560px] flex-col overflow-hidden rounded-[14px]"
+        className="relative z-[61] flex w-full max-w-[560px] flex-col overflow-hidden rounded-[var(--radius-modal)] border border-[var(--border-strong)] focus-within:border-[var(--accent)]"
         style={{
           backgroundColor: "var(--surface-solid)",
-          border: "1px solid var(--border-strong)",
           boxShadow: "var(--shadow-floating)",
           fontSize: "13px",
           animation: "kt-palette-panel-in 160ms ease-out",
+          transition: "border-color 120ms ease-out",
         }}
       >
-              {/* Apsis rim tick */}
+              {/* Binder rim tick — shell accent, matches every other dialog */}
               <span
                 aria-hidden="true"
-                className="pointer-events-none absolute left-[16px] top-0 h-[2px] w-[26px]"
-                style={{ backgroundColor: "var(--presence-cyan)" }}
+                className="pointer-events-none absolute top-0 left-[16px] h-[2px] w-[26px]"
+                style={{ backgroundColor: "var(--accent)" }}
               />
 
               {/* Prompt row */}
@@ -432,10 +455,12 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
                   aria-label="Search sessions, artifacts, and commands"
                   role="combobox"
                   aria-expanded="true"
-                  aria-controls="apsis-palette-list"
+                  aria-controls="kotoba-palette-list"
                   aria-autocomplete="list"
+                  autoComplete="off"
+                  spellCheck={false}
                   aria-activedescendant={
-                    safeIndex >= 0 ? `apsis-palette-item-${flat[safeIndex].id}` : undefined
+                    safeIndex >= 0 ? `kotoba-palette-item-${flat[safeIndex].id}` : undefined
                   }
                   data-testid="command-palette-input"
                   className="h-full min-w-0 flex-1 bg-transparent focus:outline-none"
@@ -461,10 +486,11 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
                   onClick={onClose}
                   aria-label="Close command palette"
                   title="Close (Esc)"
-                  className="kt-btn-secondary font-mono-code flex h-[20px] shrink-0 items-center rounded-[4px] px-[5px] text-[10px] leading-[14px] tracking-[0.08em]"
+                  className="kt-btn-secondary font-mono-code flex h-[22px] shrink-0 items-center rounded-[var(--radius-control)] px-[6px] text-[10px] leading-[14px] tracking-[0.08em]"
                   style={{
                     backgroundColor: "var(--surface-2)",
                     border: "1px solid var(--border)",
+                    borderBottomWidth: 2,
                     color: "var(--ink-secondary)",
                   }}
                 >
@@ -474,23 +500,37 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
 
               {/* Grouped results */}
               <div
-                id="apsis-palette-list"
+                id="kotoba-palette-list"
                 role="listbox"
                 tabIndex={-1}
                 aria-label="Palette results"
+                aria-busy={busyId !== null}
                 className="min-h-0 overflow-y-auto px-[8px] py-[8px]"
                 style={{ maxHeight: "min(360px, calc(100vh - 220px))" }}
               >
                 {sections.length === 0 ? (
-                  <div className="flex flex-col items-center gap-[6px] px-[12px] py-[28px] text-center">
+                  <div className="flex flex-col items-center gap-[8px] px-[12px] py-[28px] text-center">
                     <span
-                      className="font-mono-code text-[11px] leading-[16px] tracking-[0.14em] uppercase"
+                      aria-hidden="true"
+                      className="flex h-[30px] w-[30px] items-center justify-center rounded-full"
+                      style={{
+                        backgroundColor: "var(--surface-2)",
+                        border: "1px solid var(--border)",
+                        color: "var(--muted)",
+                      }}
+                    >
+                      <TextSearch className="h-[14px] w-[14px]" strokeWidth={1.75} />
+                    </span>
+                    <span
+                      className="font-mono-code text-[10.5px] leading-[15px] tracking-[0.14em] uppercase"
                       style={{ color: "var(--muted)" }}
                     >
-                      No matching results
+                      {trimmedQuery ? "No matching results" : "Nothing here yet"}
                     </span>
-                    <span className="text-[12.5px] leading-[18px]" style={{ color: "var(--muted)" }}>
-                      Nothing in this workspace matches “{query.trim()}”.
+                    <span className="max-w-[38ch] text-[12.5px] leading-[18px]" style={{ color: "var(--ink-secondary)" }}>
+                      {trimmedQuery
+                        ? `Nothing in this workspace matches “${trimmedQuery}”.`
+                        : "Start a chat or create a Studio — everything you make lands in this index."}
                     </span>
                   </div>
                 ) : (
@@ -524,14 +564,16 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
                             ref={(el) => {
                               itemRefs.current[item.id] = el;
                             }}
-                            id={`apsis-palette-item-${item.id}`}
+                            id={`kotoba-palette-item-${item.id}`}
                             type="button"
                             role="option"
                             tabIndex={-1}
                             aria-selected={active}
+                            aria-busy={busyId === item.id}
+                            disabled={busyId !== null}
                             onMouseMove={() => setActiveIndex(index)}
-                            onClick={item.run}
-                            className="relative flex h-[34px] w-full items-center gap-[9px] rounded-[6px] px-[8px] text-left"
+                            onClick={() => runItem(item)}
+                            className="relative flex h-[34px] w-full items-center gap-[9px] rounded-[var(--radius-control)] px-[8px] text-left disabled:cursor-progress"
                             style={{
                               backgroundColor: active ? "var(--surface-hover)" : "transparent",
                             }}
@@ -540,7 +582,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
                               <span
                                 aria-hidden="true"
                                 className="absolute top-[9px] bottom-[9px] left-0 w-[2px] rounded-[1px]"
-                                style={{ backgroundColor: "var(--presence-cyan)" }}
+                                style={{ backgroundColor: "var(--accent)" }}
                               />
                             )}
                             <span
@@ -564,15 +606,24 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
                                 {item.meta}
                               </span>
                             )}
-                            {active && (
+                            {busyId === item.id ? (
                               <span
                                 aria-hidden="true"
-                                className="font-mono-code shrink-0 text-[11px] leading-[14px]"
+                                className="h-[11px] w-[11px] shrink-0 animate-spin rounded-full"
+                                style={{
+                                  border: "1.5px solid var(--border-strong)",
+                                  borderTopColor: "var(--accent)",
+                                }}
+                              />
+                            ) : active ? (
+                              <span
+                                aria-hidden="true"
+                                className="flex shrink-0 items-center gap-[3px]"
                                 style={{ color: "var(--accent)" }}
                               >
-                                ↵
+                                <CornerDownLeft className="h-[10px] w-[10px]" strokeWidth={2} />
                               </span>
-                            )}
+                            ) : null}
                           </button>
                         );
                       })}
@@ -580,6 +631,36 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
                   ))
                 )}
               </div>
+
+              {/* Failed quick-action: keep the palette open, state the reason. */}
+              {actionError && (
+                <div
+                  role="alert"
+                  data-testid="command-palette-error"
+                  className="flex items-start gap-[7px] px-[12px] py-[8px]"
+                  style={{
+                    backgroundColor: "var(--danger-bg)",
+                    borderTop: "1px solid var(--border)",
+                    color: "var(--danger)",
+                  }}
+                >
+                  <AlertTriangle
+                    className="mt-[1px] h-[13px] w-[13px] shrink-0"
+                    strokeWidth={1.9}
+                    aria-hidden="true"
+                  />
+                  <span className="min-w-0 flex-1 text-[11.5px] leading-[16px]">{actionError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setActionError(null)}
+                    aria-label="Dismiss error"
+                    title="Dismiss"
+                    className="kt-btn-icon flex h-[18px] w-[18px] shrink-0 items-center justify-center"
+                  >
+                    <X className="h-[11px] w-[11px]" strokeWidth={2} />
+                  </button>
+                </div>
+              )}
 
               {/* Keyboard grammar footer */}
               <div
@@ -598,7 +679,8 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
                   className="font-mono-code tabular-nums shrink-0 text-[10px] leading-[14px] tracking-[0.08em]"
                   style={{ color: "var(--muted)" }}
                 >
-                  {String(flat.length).padStart(2, "0")} cmds
+                  {String(flat.length).padStart(2, "0")}{" "}
+                  {flat.length === 1 ? "action" : "actions"}
                 </span>
               </div>
       </div>
@@ -623,6 +705,7 @@ const PaletteHint: React.FC<{ keys: string; label: string }> = ({ keys, label })
       style={{
         backgroundColor: "var(--surface-2)",
         border: "1px solid var(--border)",
+        borderBottomWidth: 2,
         color: "var(--ink-secondary)",
       }}
     >

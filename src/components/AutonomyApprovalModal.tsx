@@ -27,6 +27,21 @@ function formatExpiry(value: string | undefined): string | null {
     : `${parsed.toISOString().slice(11, 16)}Z`;
 }
 
+/** Small tactile keycap used in the approval footer. */
+const Keycap: React.FC<{ children: React.ReactNode }> = ({ children }) => (
+  <span
+    className="font-mono-code shrink-0 rounded-[3px] px-[4px] py-[1px] text-[9px] leading-[12px]"
+    style={{
+      backgroundColor: "var(--surface-2)",
+      border: "1px solid var(--border)",
+      borderBottomWidth: 2,
+      color: "var(--ink-secondary)",
+    }}
+  >
+    {children}
+  </span>
+);
+
 /**
  * Fast, zero-blur, zero-framer-motion autonomy approval dialog.
  *
@@ -44,6 +59,9 @@ function formatExpiry(value: string | undefined): string | null {
 export const AutonomyApprovalModal: React.FC<{ onVisibilityChange: (visible: boolean) => void }> = ({ onVisibilityChange }) => {
   const [pending, setPending] = useState<ApprovalRequestItem[]>([]);
   const [busy, setBusy] = useState(false);
+  // Which answer is in flight, so the pressed button reports its own work
+  // instead of both buttons just dimming out.
+  const [decision, setDecision] = useState<"approve" | "deny" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const busyRef = useRef(false);
   const unsubRef = useRef<(() => void) | null>(null);
@@ -90,6 +108,7 @@ export const AutonomyApprovalModal: React.FC<{ onVisibilityChange: (visible: boo
       const requestId = current.request_id;
       busyRef.current = true;
       setBusy(true);
+      setDecision(approved ? "approve" : "deny");
       setError(null);
       void (async () => {
         try {
@@ -100,6 +119,7 @@ export const AutonomyApprovalModal: React.FC<{ onVisibilityChange: (visible: boo
         } finally {
           busyRef.current = false;
           setBusy(false);
+          setDecision(null);
         }
       })();
     },
@@ -150,18 +170,24 @@ export const AutonomyApprovalModal: React.FC<{ onVisibilityChange: (visible: boo
       aria-label="Tool approval requested"
       aria-describedby="autonomy-approval-summary"
       data-testid="autonomy-approval-modal"
+      aria-busy={busy}
       className="fixed inset-0 z-[90] flex items-center justify-center p-[24px]"
       style={{ backgroundColor: "var(--modal-scrim)" }}
     >
       <div
         ref={panelRef}
-        className="flex w-full max-w-[440px] flex-col overflow-hidden rounded-[14px]"
+        className="relative flex w-full max-w-[440px] flex-col overflow-hidden rounded-[var(--radius-modal)]"
         style={{
           backgroundColor: "var(--surface-solid)",
           border: "1px solid var(--border-strong)",
           boxShadow: "var(--shadow-floating)",
         }}
       >
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute top-0 left-[18px] h-[2px] w-[28px]"
+          style={{ backgroundColor: "var(--accent)" }}
+        />
         <div
           className="flex items-center gap-[10px] px-[18px] py-[14px]"
           style={{ borderBottom: "1px solid var(--border)" }}
@@ -290,14 +316,15 @@ export const AutonomyApprovalModal: React.FC<{ onVisibilityChange: (visible: boo
             <p
               role="alert"
               data-testid="approval-error"
-              className="overflow-hidden rounded-[6px] px-[11px] py-[8px] text-[11.5px] leading-[17px]"
+              className="flex items-start gap-[7px] overflow-hidden rounded-[var(--radius-control)] px-[11px] py-[8px] text-[11.5px] leading-[17px]"
               style={{
                 backgroundColor: "var(--danger-bg)",
+                border: "1px solid color-mix(in srgb, var(--danger) 42%, transparent)",
                 color: "var(--danger)",
-                borderLeft: "2px solid var(--danger)",
               }}
             >
-              {error}
+              <ShieldCheck className="mt-[2px] h-[12px] w-[12px] shrink-0" strokeWidth={2} aria-hidden="true" />
+              <span className="min-w-0 flex-1">{error}</span>
             </p>
           )}
           <div className="flex items-center justify-end gap-[8px] pt-[2px]">
@@ -308,9 +335,16 @@ export const AutonomyApprovalModal: React.FC<{ onVisibilityChange: (visible: boo
               disabled={busy}
               aria-label={`Deny ${current.tool_name}`}
               data-testid="approval-deny"
-              className="kt-btn-secondary kt-press h-[34px] px-[16px] text-[13px] leading-[18px] font-medium disabled:opacity-50"
+              className="kt-btn-secondary kt-press flex h-[34px] items-center gap-[6px] px-[16px] text-[13px] leading-[18px] font-medium disabled:opacity-50"
             >
-              <span>Deny</span>
+              {decision === "deny" && (
+                <span
+                  aria-hidden="true"
+                  className="h-[10px] w-[10px] animate-spin rounded-full"
+                  style={{ border: "1.5px solid var(--border-strong)", borderTopColor: "var(--ink)" }}
+                />
+              )}
+              <span>{decision === "deny" ? "Denying…" : "Deny"}</span>
             </button>
             <button
               type="button"
@@ -318,16 +352,27 @@ export const AutonomyApprovalModal: React.FC<{ onVisibilityChange: (visible: boo
               disabled={busy}
               aria-label={`Approve ${current.tool_name}`}
               data-testid="approval-approve"
-              className="kt-btn-primary kt-press h-[34px] px-[16px] text-[13px] leading-[18px] font-semibold disabled:opacity-50"
+              className="kt-btn-primary kt-press flex h-[34px] items-center gap-[6px] px-[16px] text-[13px] leading-[18px] font-semibold disabled:opacity-50"
             >
-              <span>Approve</span>
+              {decision === "approve" && (
+                <span
+                  aria-hidden="true"
+                  className="h-[10px] w-[10px] animate-spin rounded-full"
+                  style={{ border: "1.5px solid var(--accent-btn-ink)", borderTopColor: "transparent" }}
+                />
+              )}
+              <span>{decision === "approve" ? "Approving…" : "Approve"}</span>
             </button>
           </div>
           <div
-            className="text-center text-[11px] leading-[15px]"
+            className="flex items-center justify-center gap-[6px] text-[11px] leading-[15px]"
             style={{ color: "var(--muted)" }}
           >
-Choose Deny or Approve · Esc to deny
+            <Keycap>esc</Keycap>
+            <span>deny</span>
+            <span aria-hidden="true">·</span>
+            <Keycap>↵</Keycap>
+            <span>act on the focused button</span>
           </div>
         </div>
       </div>
