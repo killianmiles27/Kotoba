@@ -5,6 +5,7 @@ import type { ThemeExtensionManifest } from "./themeSchema";
  * Daylight Milk-Acetate in light mode, Night Slate Binder in dark mode,
  * anchored by the 7-hue Studio Section Wheel (Ultramarine, Teal, Chrome Amber,
  * Grass, Violet, Sienna, Oxide Orange).
+ * Fonts are bundled offline via @fontsource-variable packages (see main.tsx).
  */
 export const ACETATE_BINDER_THEME: ThemeExtensionManifest = {
   schemaVersion: 1,
@@ -13,7 +14,7 @@ export const ACETATE_BINDER_THEME: ThemeExtensionManifest = {
   author: "Kotoba",
   version: "3.0.0",
   description:
-    "Crisp milk-acetate sheets in light mode, deep night-slate in dark mode, and a tactile 7-hue stepped studio tab rail.",
+    "Crisp milk-acetate sheets in light mode, deep night-slate in dark mode (widened elevation ladder + specular top highlight), offline Plus Jakarta Sans / Source Serif 4 / JetBrains Mono, and a tactile 7-hue stepped studio tab rail.",
   builtin: true,
   swatches: ["#F6F8FC", "#2456B8", "#0D9488", "#EA580C"],
   slots: {
@@ -25,9 +26,9 @@ export const ACETATE_BINDER_THEME: ThemeExtensionManifest = {
     headerAccent: "none",
   },
   fonts: {
-    ui: '"Golos Text", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
-    serif: '"Literata", "Newsreader", Georgia, "Times New Roman", serif',
-    mono: '"JetBrains Mono", "Cascadia Mono", Consolas, monospace',
+    ui: '"Plus Jakarta Sans Variable", "Plus Jakarta Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
+    serif: '"Source Serif 4 Variable", "Source Serif 4", "Iowan Old Style", Georgia, "Times New Roman", serif',
+    mono: '"JetBrains Mono Variable", "JetBrains Mono", "Cascadia Mono", Consolas, monospace',
   },
   geometry: {
     radiusControl: "7px",
@@ -70,24 +71,26 @@ export const ACETATE_BINDER_THEME: ThemeExtensionManifest = {
       "composer-tools": "#f7f9fd",
     },
     dark: {
-      bg: "#131722",
-      "bg-rail": "#0e121b",
-      "bg-elevated": "#181e2c",
-      surface: "#181e2c",
-      "surface-solid": "#181e2c",
-      "surface-2": "#20283a",
-      "surface-hover": "#283248",
-      "rail-bg": "#0e121b",
-      "rail-surface": "#161c29",
-      "rail-hover": "#1b2232",
-      "rail-active": "#222c42",
-      "rail-border": "rgba(237, 242, 250, 0.09)",
+      // Widened Night Slate elevation ladder: deep rail -> calm slate paper
+      // -> layered sheets with headroom for the specular top highlight.
+      bg: "#131824",
+      "bg-rail": "#0d111a",
+      "bg-elevated": "#1d2538",
+      surface: "#1a2132",
+      "surface-solid": "#1a2132",
+      "surface-2": "#232c41",
+      "surface-hover": "#2b3650",
+      "rail-bg": "#0d111a",
+      "rail-surface": "#161d2c",
+      "rail-hover": "#1d2538",
+      "rail-active": "#232c41",
+      "rail-border": "rgba(226, 234, 250, 0.09)",
       "rail-ink": "#edf2fa",
       "rail-ink-secondary": "#b4c0d4",
       "rail-muted": "#8a99b2",
       "rail-accent": "#6ea0ff",
-      border: "#273042",
-      "border-strong": "#3b4861",
+      border: "rgba(226, 234, 250, 0.09)",
+      "border-strong": "rgba(226, 234, 250, 0.17)",
       ink: "#edf2fa",
       "ink-secondary": "#b4c0d4",
       muted: "#8a99b2",
@@ -98,8 +101,8 @@ export const ACETATE_BINDER_THEME: ThemeExtensionManifest = {
       "accent-btn-active": "#1e49a6",
       "accent-btn-ink": "#ffffff",
       "focus-ring": "#6ea0ff",
-      "code-bg": "#0f141f",
-      "composer-tools": "#161c29",
+      "code-bg": "#0d111a",
+      "composer-tools": "#161d2c",
     },
   },
 };

@@ -27,6 +27,7 @@ import {
   Check,
   RotateCcw,
   Send,
+  MoreHorizontal,
 } from "lucide-react";
 import type { Node as ProseMirrorNode, Schema } from "@tiptap/pm/model";
 import { useKotobaStore } from "../../../lib/store";
@@ -130,6 +131,11 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
   const [mode, setMode] = useState<EditorMode>("editing");
   const [titleMenuOpen, setTitleMenuOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
+  // True while the header itself is narrower than 560px (e.g. an 800×700
+  // split view): secondary actions collapse into the overflow menu so the
+  // document title always keeps at least 120px of visible width.
+  const [isNarrowHeader, setIsNarrowHeader] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState(artifact.title);
   const [rightDrawer, setRightDrawer] = useState<"none" | "comments" | "versions">("none");
@@ -155,6 +161,9 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
 
   const menuRef = useRef<HTMLDivElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const overflowMenuRef = useRef<HTMLDivElement | null>(null);
+  const overflowTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Newest edit per artifact, waiting out the debounce window. Keyed by id so
   // a timer that fires after the user switched documents still writes the
@@ -231,6 +240,48 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
     setPaperMode(previewMode === "true_paper");
   }, [previewMode]);
 
+  // Narrow-pane detection measures the header itself, not the viewport, so
+  // an 800×700 split view collapses secondary actions even in a wide window.
+  useEffect(() => {
+    const el = headerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const measure = () => setIsNarrowHeader(el.getBoundingClientRect().width < 560);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Widening back past 560px (or switching documents) dismisses the overflow menu.
+  useEffect(() => {
+    if (!isNarrowHeader) setOverflowMenuOpen(false);
+  }, [isNarrowHeader]);
+
+  useEffect(() => {
+    setOverflowMenuOpen(false);
+  }, [artifact.id]);
+
+  useEffect(() => {
+    if (!overflowMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (overflowMenuRef.current && !overflowMenuRef.current.contains(e.target as Node)) {
+        setOverflowMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOverflowMenuOpen(false);
+        overflowTriggerRef.current?.focus();
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [overflowMenuOpen]);
+
   useEffect(() => {
     if (!exportMenuOpen) return;
     const onDown = (e: MouseEvent) => {
@@ -238,8 +289,15 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
         setExportMenuOpen(false);
       }
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setExportMenuOpen(false);
+    };
     window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
   }, [exportMenuOpen]);
 
   const comments = artifactComments[artifact.id] ?? [];
@@ -425,6 +483,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
   const handleExport = async (format: "docx" | "md" | "pdf" | "html") => {
     setTitleMenuOpen(false);
     setExportMenuOpen(false);
+    setOverflowMenuOpen(false);
     // Flush the live editor first: the backend exports the saved row, so an
     // un-flushed keystroke would be silently missing from the file.
     const flush = await flushPendingSave(artifact.id);
@@ -443,6 +502,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
   };
 
   const handleOpenInWord = async () => {
+    setOverflowMenuOpen(false);
     const flush = await flushPendingSave(artifact.id);
     if (!flush.ok) {
       showToast(
@@ -548,6 +608,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
     >
       {/* Shared 44px Studio Header */}
       <header
+        ref={headerRef}
         className="flex h-[44px] shrink-0 items-center justify-between gap-[8px] px-[12px]"
         style={{
           backgroundColor: "var(--surface)",
@@ -577,7 +638,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
               }}
               aria-label="Document title"
               autoFocus
-              className="h-[28px] rounded-[4px] px-[8px] text-[14px] leading-[20px] font-semibold"
+              className="h-[28px] min-w-[120px] rounded-[4px] px-[8px] text-[14px] leading-[20px] font-semibold"
               style={{
                 backgroundColor: "var(--bg-elevated)",
                 border: "1px solid var(--border-strong)",
@@ -591,7 +652,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
               aria-label="Document options"
               aria-expanded={titleMenuOpen}
               data-testid="doc-title-menu-trigger"
-              className="kt-btn-secondary flex h-[28px] min-w-0 items-center gap-[4px] px-[6px] text-[14px] leading-[20px] font-semibold"
+              className="kt-btn-secondary flex h-[28px] min-w-[120px] shrink-0 items-center gap-[4px] px-[6px] text-[14px] leading-[20px] font-semibold"
               style={{ color: "var(--ink)" }}
             >
               <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">
@@ -730,6 +791,119 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
 
         {/* Right Controls */}
         <div className="flex shrink-0 items-center gap-[5px]">
+          {/* Narrow pane (<560px): secondary actions collapse into this
+              overflow menu so the title keeps ≥120px in split view. */}
+          {isNarrowHeader && (
+            <div className="relative" ref={overflowMenuRef}>
+              <button
+                type="button"
+                ref={overflowTriggerRef}
+                onClick={() => setOverflowMenuOpen((o) => !o)}
+                aria-expanded={overflowMenuOpen}
+                aria-haspopup="menu"
+                aria-label="More document actions"
+                data-testid="docs-overflow-menu-btn"
+                title="More actions"
+                className="kt-btn-icon flex h-[28px] w-[28px] items-center justify-center"
+              >
+                <MoreHorizontal className="h-4 w-4" strokeWidth={1.75} />
+              </button>
+              {overflowMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="More document actions"
+                  className="absolute right-0 top-[34px] z-40 w-[224px] rounded-[8px] p-[4px]"
+                  style={{
+                    backgroundColor: "var(--surface-solid)",
+                    border: "1px solid var(--border-strong)",
+                    boxShadow: "var(--shadow-floating)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => void handleOpenInWord()}
+                    data-testid="open-in-word-btn"
+                    className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[5px] px-[8px] text-left text-[12.5px] font-medium hover:bg-[var(--surface-hover)]"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    <ExternalLink className="h-[13px] w-[13px]" strokeWidth={1.8} style={{ color: "var(--studio-doc)" }} />
+                    <span>Open in Word</span>
+                  </button>
+
+                  <div className="my-[4px] h-px" style={{ backgroundColor: "var(--border)" }} />
+                  <div
+                    className="px-[8px] py-[4px] text-[11px] leading-[16px]"
+                    style={{ color: "var(--muted)" }}
+                  >
+                    Export
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => void handleExport("docx")}
+                    className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[5px] px-[8px] text-left text-[12.5px] font-medium hover:bg-[var(--surface-hover)]"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    <Download className="h-[13px] w-[13px]" style={{ color: "var(--studio-doc)" }} />
+                    <span>Word (.docx)</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => void handleExport("md")}
+                    className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[5px] px-[8px] text-left text-[12.5px] font-medium hover:bg-[var(--surface-hover)]"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    <Download className="h-[13px] w-[13px]" style={{ color: "var(--muted)" }} />
+                    <span>Markdown (.md)</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => void handleExport("pdf")}
+                    data-testid="export-pdf-btn"
+                    className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[5px] px-[8px] text-left text-[12.5px] font-medium hover:bg-[var(--surface-hover)]"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    <Download className="h-[13px] w-[13px]" style={{ color: "var(--muted)" }} />
+                    <span>PDF (.pdf)</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => void handleExport("html")}
+                    className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[5px] px-[8px] text-left text-[12.5px] font-medium hover:bg-[var(--surface-hover)]"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    <Download className="h-[13px] w-[13px]" style={{ color: "var(--muted)" }} />
+                    <span>Web page (.html)</span>
+                  </button>
+
+                  <div className="my-[4px] h-px" style={{ backgroundColor: "var(--border)" }} />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    aria-pressed={rightDrawer === "versions"}
+                    onClick={() => {
+                      setOverflowMenuOpen(false);
+                      setRightDrawer((d) => (d === "versions" ? "none" : "versions"));
+                    }}
+                    className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[5px] px-[8px] text-left text-[12.5px] font-medium hover:bg-[var(--surface-hover)]"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    <History className="h-[13px] w-[13px]" strokeWidth={1.75} style={{ color: "var(--muted)" }} />
+                    <span>Version history</span>
+                    {rightDrawer === "versions" && (
+                      <Check className="ml-auto h-[13px] w-[13px]" strokeWidth={2} style={{ color: "var(--accent)" }} />
+                    )}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {!isNarrowHeader && (
           <button
             type="button"
             onClick={() => void handleOpenInWord()}
@@ -744,7 +918,9 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
             <ExternalLink className="h-[13px] w-[13px]" strokeWidth={1.8} style={{ color: "var(--studio-doc)" }} />
             <span className="hidden sm:inline">Open in Word</span>
           </button>
+          )}
 
+          {!isNarrowHeader && (
           <div className="relative" ref={exportMenuRef}>
             <button
               type="button"
@@ -821,6 +997,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
               </div>
             )}
           </div>
+          )}
 
           <button
             type="button"
@@ -855,6 +1032,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
             )}
           </button>
 
+          {!isNarrowHeader && (
           <button
             type="button"
             onClick={() => setRightDrawer((d) => (d === "versions" ? "none" : "versions"))}
@@ -865,6 +1043,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
           >
             <History className="h-4 w-4" strokeWidth={1.75} />
           </button>
+          )}
 
           <span
             className="mx-[4px] h-[16px] w-px"
@@ -1006,11 +1185,12 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
             onClick={() => setPaperMode((p) => !p)}
             aria-pressed={paperMode}
             data-testid="docs-paper-toggle"
-            title={paperMode ? "Match current app theme" : "Preview as print paper"}
+            title={paperMode ? "Switch to the dark sheet matched to your app theme" : "Switch to light print paper"}
+            aria-label={paperMode ? "Preview: Paper. Switch to dark sheet" : "Preview: Dark sheet. Switch to paper"}
             className="kt-btn-secondary flex h-[28px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium"
             style={{ border: "1px solid var(--border)" }}
           >
-            <span>{paperMode ? "Theme page" : "Paper page"}</span>
+            <span>{paperMode ? "Paper" : "Dark sheet"}</span>
           </button>
 
           <button

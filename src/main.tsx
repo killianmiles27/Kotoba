@@ -1,5 +1,10 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
+// Offline variable fonts (bundled woff2, no network fetch): Plus Jakarta
+// Sans for UI, Source Serif 4 for Docs/long-form, JetBrains Mono for code.
+import "@fontsource-variable/plus-jakarta-sans";
+import "@fontsource-variable/source-serif-4";
+import "@fontsource-variable/jetbrains-mono";
 import "./index.css";
 import App from "./App";
 

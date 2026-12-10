@@ -5,6 +5,7 @@
  */
 import { listen as tauriListen } from "@tauri-apps/api/event";
 import type {
+  CompactConversationResult,
   Conversation,
   CreateConversationInput,
   HumanHelpRequest,
@@ -171,6 +172,31 @@ export async function sendChatMessage(input: SendMessageInput): Promise<SendMess
 export async function cancelChatStream(conversation_id: string): Promise<void> {
   if (!isTauri()) return;
   return invoke<void>("cancel_chat_stream", { conversationId: conversation_id });
+}
+
+/**
+ * Manually compact a conversation's context on the backend
+ * (`compact_conversation`), returning the post-compaction telemetry mirror
+ * (`tokens_used` / `context_window` / `compacted` / `messages_compacted`).
+ * Browser fallback estimates tokens from the mock transcript (chars / 4)
+ * so the context ring can be exercised without the desktop backend.
+ */
+export async function compactConversation(
+  conversationId: string,
+): Promise<CompactConversationResult> {
+  if (!isTauri()) {
+    const chars = (mockMessages.get(conversationId) ?? []).reduce(
+      (sum, m) => sum + (m.content?.length ?? 0) + (m.thinking?.length ?? 0),
+      0,
+    );
+    return {
+      tokens_used: Math.ceil(chars / 4),
+      context_window: 128000,
+      compacted: true,
+      messages_compacted: 0,
+    };
+  }
+  return invoke<CompactConversationResult>("compact_conversation", { conversationId });
 }
 
 export async function searchWorkspace(query: string): Promise<SearchHit[]> {

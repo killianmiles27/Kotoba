@@ -17,7 +17,7 @@ import {
   Lock,
   Zap,
 } from "lucide-react";
-import { useKotobaStore } from "../../lib/store";
+import { useKotobaStore, waitForBrowserReset } from "../../lib/store";
 import {
   browserOpen,
   browserSetBounds,
@@ -237,7 +237,8 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
       const w = Math.round(r.width);
       const h = Math.round(r.height);
       if (openFirst) {
-        void browserOpen(activeUrl, x, y, w, h)
+        void waitForBrowserReset()
+          .then(() => (cancelled ? undefined : browserOpen(activeUrl, x, y, w, h)))
           .then(() => {
             if (cancelled) return;
             openedRef.current = true;
@@ -322,25 +323,32 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
         document.documentElement.appendChild(chip);
       }
       chip.children[1].textContent = 'REC · ${safeLabel}';
-      let ret = document.getElementById('__apsis_reticle__');
-      if (!ret) {
-        ret = document.createElement('div');
-        ret.id = '__apsis_reticle__';
-        ret.style.cssText = 'position:fixed;inset:10px;z-index:2147483646;pointer-events:none;';
-        const mk = (pos) => {
-          const c = document.createElement('div');
-          c.style.cssText = 'position:absolute;width:18px;height:18px;border:2px solid #B982F6;filter:drop-shadow(0 0 6px rgba(185,130,246,0.65));' + pos;
-          ret.appendChild(c);
-        };
-        mk('top:0;left:0;border-right:none;border-bottom:none;border-top-left-radius:6px;');
-        mk('top:0;right:0;border-left:none;border-bottom:none;border-top-right-radius:6px;');
-        mk('bottom:0;left:0;border-right:none;border-top:none;border-bottom-left-radius:6px;');
-        mk('bottom:0;right:0;border-left:none;border-top:none;border-bottom-right-radius:6px;');
-        document.documentElement.appendChild(ret);
-      }
+      document.getElementById('__apsis_reticle__')?.remove();
     })();`;
     void browserEval(script).catch(() => {});
   }, [activeBrowserLabel, isDemoPage, obscuredByModal]);
+
+  /**
+   * Close the browser pane cleanly: hide the native child WebView, ask the
+   * backend to reset its browser session, then hand control back to the
+   * store (which flips `browserOpen` off). Hide first so the child never
+   * flashes over the incoming studio; the invoke is Tauri-guarded and
+   * failure-swallowed so a missing backend command cannot strand the pane.
+   */
+  const handleClosePane = () => {
+    onClose();
+  };
+
+  /**
+   * Close one tab. The store removes the tab, re-activates a neighbour (or
+   * empties `browserTabs` and closes the pane when the last tab goes), and
+   * hides the child WebView when the set empties — so no orphan tab or
+   * floating WebView survives. The live child follows the new active tab via
+   * the bounds/navigation effect above.
+   */
+  const handleCloseTab = (tabId: string) => {
+    closeBrowserTab(tabId);
+  };
 
   const handleGo = (e: React.FormEvent) => {
     e.preventDefault();
@@ -521,7 +529,7 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
                   {browserTabs.length > 1 && (
                     <button
                       type="button"
-                      onClick={() => closeBrowserTab(tab.id)}
+                      onClick={() => handleCloseTab(tab.id)}
                       aria-label={`Close tab ${tab.title}`}
                       className="kt-btn-icon flex h-[20px] w-[20px] shrink-0 items-center justify-center"
                     >
@@ -632,10 +640,7 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => {
-              void browserHide();
-              onClose();
-            }}
+            onClick={handleClosePane}
             aria-label="Close browser pane"
             title="Close"
             className="kt-btn-icon flex h-[28px] w-[28px] items-center justify-center"

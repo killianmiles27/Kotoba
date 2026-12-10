@@ -59,9 +59,7 @@ const MemoSidebar = React.memo(Sidebar);
 const MemoTitlebar = React.memo(Titlebar);
 // Shell modals are code-split and mounted only while open, so their chunks
 // (and everything they pull in) stay out of the cold-start graph.
-const loadCommandPalette = () =>
-  import("./app/CommandPalette").then((m) => ({ default: m.CommandPalette }));
-const CommandPalette = lazy(loadCommandPalette);
+import { CommandPalette } from "./app/CommandPalette";
 const OnboardingModal = lazy(() =>
   import("./features/onboarding/OnboardingModal").then((m) => ({ default: m.OnboardingModal })),
 );
@@ -77,10 +75,10 @@ const ProviderSettingsModal = lazy(loadProviderSettingsModal);
 // here warms its chunk so the first Projects/Artifacts nav paints instantly.
 const loadWorkspaceViews = () => import("./features/workspace/WorkspaceViews");
 // Studios + browser pane are code-split so initial startup stays lean;
-// they load on first open behind the Kotoba mono Suspense fallback.
-const DocsStudio = lazy(() =>
-  import("./features/studios/docs/DocsStudio").then((m) => ({ default: m.DocsStudio })),
-);
+// they warm shortly after first paint so first studio click feels instant.
+const loadDocsStudio = () =>
+  import("./features/studios/docs/DocsStudio").then((m) => ({ default: m.DocsStudio }));
+const DocsStudio = lazy(loadDocsStudio);
 const SlidesStudio = lazy(() =>
   import("./features/studios/slides/SlidesStudio").then((m) => ({ default: m.SlidesStudio })),
 );
@@ -95,9 +93,9 @@ const WhiteboardStudio = lazy(() =>
     default: m.WhiteboardStudio,
   })),
 );
-const BrowserPane = lazy(() =>
-  import("./features/browser-pane/BrowserPane").then((m) => ({ default: m.BrowserPane })),
-);
+const loadBrowserPane = () =>
+  import("./features/browser-pane/BrowserPane").then((m) => ({ default: m.BrowserPane }));
+const BrowserPane = lazy(loadBrowserPane);
 const loadPdfStudio = () => import("./features/studios/pdf/PdfStudio");
 const PdfStudio = lazy(() =>
   import("./features/studios/pdf/PdfStudio").then((m) => ({ default: m.PdfStudio })),
@@ -370,31 +368,20 @@ export default function App() {
     return () => window.removeEventListener("resize", onResize);
   }, [setSidebarOpen]);
 
-  // Idle-prefetch the first-click chunks (Settings, Command Palette,
-  // workspace views) once the shell has mounted. Cold launch never waits
-  // on them, but the first click no longer pays the chunk fetch/parse.
+  // Warm the highest-frequency first-click chunks shortly after first paint
+  // (120ms) so cold launch stays lean while Settings, Docs, Browser, and
+  // Workspace views open instantaneously on first click.
   useEffect(() => {
     let cancelled = false;
-    const prefetch = () => {
+    const handle = window.setTimeout(() => {
       if (cancelled) return;
       void loadProviderSettingsModal().catch(() => {});
-      void loadCommandPalette().catch(() => {});
       void loadWorkspaceViews().catch(() => {});
       void loadRightPaneSwitcher().catch(() => {});
+      void loadBrowserPane().catch(() => {});
+      void loadDocsStudio().catch(() => {});
       void loadPdfStudio().catch(() => {});
-    };
-    const idleWindow = window as typeof window & {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
-      cancelIdleCallback?: (handle: number) => void;
-    };
-    if (typeof idleWindow.requestIdleCallback === "function") {
-      const handle = idleWindow.requestIdleCallback(prefetch, { timeout: 1200 });
-      return () => {
-        cancelled = true;
-        idleWindow.cancelIdleCallback?.(handle);
-      };
-    }
-    const handle = window.setTimeout(prefetch, 180);
+    }, 120);
     return () => {
       cancelled = true;
       window.clearTimeout(handle);
@@ -409,6 +396,57 @@ export default function App() {
       }
     }
   }, [bootstrap]);
+
+  const activeStudioKind: StudioTabId | "whiteboard" = openArtifact
+    ? (openArtifact.kind as StudioTabId | "whiteboard")
+    : activeRightPane === "browser"
+      ? "browser"
+      : "chat";
+
+  const handleSelectStudioChat = useCallback(() => {
+    setActiveSection("home");
+    closeArtifact();
+    closeBrowserPane();
+    closePdfPane();
+  }, [closeArtifact, closeBrowserPane, closePdfPane]);
+
+  const handleSelectStudioKind = useCallback(
+    async (kind: ArtifactKind) => {
+      const state = useKotobaStore.getState();
+      // Studio tabs are per chat: an artifact is only ever reused when it
+      // belongs to the conversation that is open right now. On Home (no
+      // conversation) every tab creates a fresh, unscoped artifact instead of
+      // hijacking another chat's document.
+      const conversationId = state.activeConversationId;
+      const existing = conversationId
+        ? state.artifacts.find(
+            (a) => a.kind === kind && a.conversation_id === conversationId,
+          )
+        : undefined;
+      if (existing) {
+        openArtifactById(existing.id);
+        return;
+      }
+      const titles: Record<ArtifactKind, string> = {
+        doc: "Untitled Document",
+        slides: "Untitled Deck",
+        sheet: "Untitled Sheet",
+        design: "Untitled Design",
+        whiteboard: "Untitled Board",
+      };
+      try {
+        const created = await createNewArtifact({
+          kind,
+          title: titles[kind],
+          conversation_id: conversationId ?? undefined,
+        });
+        openArtifactById(created.id);
+      } catch {
+        // Offline/mock mode: ignore gracefully
+      }
+    },
+    [createNewArtifact, openArtifactById],
+  );
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -461,11 +499,12 @@ export default function App() {
         else if (e.key === "4") { e.preventDefault(); void handleSelectStudioKind("sheet"); }
         else if (e.key === "5") { e.preventDefault(); void handleSelectStudioKind("design"); }
         else if (e.key === "6") { e.preventDefault(); openBrowserPane(); }
+        else if (e.key === "7") { e.preventDefault(); void handleSelectStudioKind("whiteboard"); }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleNewChat, toggleSidebar, toggleFocusMode, anyModalOpen, harnessOpen, paletteOpen, openPalette, openHarness, openBrowserPane]);
+  }, [handleNewChat, toggleSidebar, toggleFocusMode, anyModalOpen, harnessOpen, paletteOpen, openPalette, openHarness, openBrowserPane, handleSelectStudioChat, handleSelectStudioKind]);
 
   // "Ask about this PDF" from the PDF Studio companion. If Home has no
   // active conversation yet (fresh launch, onboarding finished, PDF opened
@@ -511,47 +550,6 @@ export default function App() {
     prevAnyModalOpenRef.current = anyModalOpen;
   }, [anyModalOpen]);
 
-  const activeStudioKind: StudioTabId | "whiteboard" = openArtifact
-    ? (openArtifact.kind as StudioTabId | "whiteboard")
-    : activeRightPane === "browser"
-      ? "browser"
-      : "chat";
-
-  const handleSelectStudioChat = useCallback(() => {
-    setActiveSection("home");
-    closeArtifact();
-    closeBrowserPane();
-    closePdfPane();
-  }, [closeArtifact, closeBrowserPane, closePdfPane]);
-
-  const handleSelectStudioKind = useCallback(
-    async (kind: ArtifactKind) => {
-      const state = useKotobaStore.getState();
-      const existing = state.artifacts.find((a) => a.kind === kind);
-      if (existing) {
-        openArtifactById(existing.id);
-        return;
-      }
-      const titles: Record<ArtifactKind, string> = {
-        doc: "Untitled Document",
-        slides: "Untitled Deck",
-        sheet: "Untitled Sheet",
-        design: "Untitled Design",
-        whiteboard: "Untitled Board",
-      };
-      try {
-        const created = await createNewArtifact({
-          kind,
-          title: titles[kind],
-          conversation_id: state.activeConversationId ?? undefined,
-        });
-        openArtifactById(created.id);
-      } catch {
-        // Offline/mock mode: ignore gracefully
-      }
-    },
-    [createNewArtifact, openArtifactById],
-  );
 
   const homePane = (
     <MemoHomeView

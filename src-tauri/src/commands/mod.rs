@@ -1046,6 +1046,360 @@ fn messages_char_weight(messages: &[UnifiedMessage]) -> usize {
     messages.iter().map(message_char_weight).sum()
 }
 
+// ---------------------------------------------------------------------------
+// Model-aware auto-compaction + context telemetry
+// ---------------------------------------------------------------------------
+
+/// Fraction (percent) of the model's context window at which a turn compacts
+/// its own prompt. 78% leaves headroom for the next tool round's output while
+/// still using most of a small local window instead of one fixed character
+/// budget (which either blew up 32k local engines or wasted 200k cloud models).
+const COMPACTION_TRIGGER_PERCENT: u64 = 78;
+
+/// Fallback window for local engines (`local_ai`, `strata`, `ollama`) when the
+/// model row carries no `context_window`.
+const LOCAL_CONTEXT_WINDOW_FALLBACK: u64 = 65_536;
+
+/// Fallback window for hosted APIs when the model row carries no
+/// `context_window`.
+const CLOUD_CONTEXT_WINDOW_FALLBACK: u64 = 128_000;
+
+/// Tool outputs at least this long are “bulky” and are the first thing
+/// compaction trims (they are the biggest and least reusable part of a long
+/// research prompt).
+const BULKY_TOOL_OUTPUT_CHARS: usize = 2_000;
+
+/// Most recent tool rounds whose outputs are never trimmed.
+const KEEP_RECENT_TOOL_ROUNDS: usize = 2;
+
+/// How much of a trimmed tool output is kept (a recognisable head).
+const TRIMMED_TOOL_HEAD_CHARS: usize = 600;
+
+/// Note stored in place of a trimmed tool output.
+const TRIMMED_TOOL_OUTPUT_NOTE: &str = "This tool output was trimmed by Kotoba context compaction to stay within the model context window";
+
+/// Effective context window for compaction decisions.
+///
+/// Prefers the stored `Model.context_window`; falls back to a conservative
+/// local (64k) or cloud (128k) window when the row has none. Local engines are
+/// served with small windows (see `local_ai::served_context_window`), so
+/// treating them as cloud-sized is what silently overflowed them.
+pub(crate) fn effective_context_window(model: &Model, provider_kind: &str) -> u64 {
+    if let Some(window) = model.context_window.filter(|window| *window > 0) {
+        return window as u64;
+    }
+    match provider_kind {
+        crate::local_ai::LOCAL_AI_PROVIDER_KIND | providers::KIND_STRATA | providers::KIND_OLLAMA => {
+            LOCAL_CONTEXT_WINDOW_FALLBACK
+        }
+        _ => CLOUD_CONTEXT_WINDOW_FALLBACK,
+    }
+}
+
+/// Tokens at which compaction kicks in for `context_window`.
+fn compaction_trigger_tokens(context_window: u64) -> u64 {
+    context_window.max(1) * COMPACTION_TRIGGER_PERCENT / 100
+}
+
+/// chars/4 token estimate, used only for compaction decisions and telemetry
+/// (never billed, never persisted as usage).
+fn estimate_tokens_from_chars(chars: usize) -> u64 {
+    ((chars as u64) + 3) / 4
+}
+
+fn estimate_prompt_tokens(messages: &[UnifiedMessage], system_chars: usize) -> u64 {
+    estimate_tokens_from_chars(messages_char_weight(messages) + system_chars)
+}
+
+/// Compacted stand-in for one bulky tool output: valid JSON so providers that
+/// care about tool-message shape keep working, with the original head kept for
+/// recognisability.
+fn trimmed_tool_output(content: &str) -> String {
+    let head: String = content.chars().take(TRIMMED_TOOL_HEAD_CHARS).collect();
+    let dropped = content.chars().count().saturating_sub(head.chars().count());
+    let note = format!(
+        "{TRIMMED_TOOL_OUTPUT_NOTE} ({dropped} more chars were dropped) — re-run the tool if the full result is still needed."
+    );
+    if serde_json::from_str::<serde_json::Value>(content).is_ok() {
+        serde_json::json!({
+            "ok": true,
+            "compacted": true,
+            "note": note,
+            "truncated_output": head,
+        })
+        .to_string()
+    } else {
+        format!("{head}\n[{note}]")
+    }
+}
+
+/// Index of the live “visual inspection” message carrying the newest browser
+/// screenshot, re-derived by marker so a compaction that rewrites the front of
+/// the prompt can never leave a stale index behind.
+const VISION_INSPECTION_PREFIX: &str = "Visual inspection of your live browser screenshot";
+
+fn find_vision_inspection_index(messages: &[UnifiedMessage]) -> Option<usize> {
+    messages
+        .iter()
+        .rposition(|message| message.content.starts_with(VISION_INSPECTION_PREFIX))
+}
+
+/// Trim bulky `role == "tool"` outputs from rounds older than the
+/// `keep_recent_tool_rounds` most recent ones, returning how many were trimmed.
+///
+/// A “round” is one contiguous run of tool messages: the batch produced by one
+/// assistant tool-call round (`tool_exchange` emits exactly that shape).
+fn trim_bulky_old_tool_outputs(
+    messages: &mut [UnifiedMessage],
+    keep_recent_tool_rounds: usize,
+) -> usize {
+    let mut round_of: Vec<Option<usize>> = vec![None; messages.len()];
+    let mut rounds = 0usize;
+    let mut in_tool_run = false;
+    for (index, message) in messages.iter().enumerate() {
+        if message.role == "tool" {
+            if !in_tool_run {
+                in_tool_run = true;
+                rounds += 1;
+            }
+            round_of[index] = Some(rounds - 1);
+        } else if in_tool_run {
+            in_tool_run = false;
+        }
+    }
+    let keep_from = rounds.saturating_sub(keep_recent_tool_rounds);
+    let mut trimmed = 0usize;
+    for (index, message) in messages.iter_mut().enumerate() {
+        match round_of[index] {
+            Some(round) if round < keep_from => {}
+            _ => continue,
+        }
+        if message.content.chars().count() <= BULKY_TOOL_OUTPUT_CHARS {
+            continue;
+        }
+        message.content = trimmed_tool_output(&message.content);
+        trimmed += 1;
+    }
+    trimmed
+}
+
+/// Replace the oldest half of the prompt with one summary turn, keeping the
+/// tail (including the current turn) intact. Returns whether it compacted.
+/// The tail never starts on an orphaned `tool` message, which some providers
+/// reject.
+fn summarize_older_turns(messages: &mut Vec<UnifiedMessage>) -> bool {
+    if messages.len() < 4 {
+        return false;
+    }
+    let mut split = messages.len() / 2;
+    while split < messages.len() && messages[split].role == "tool" {
+        split += 1;
+    }
+    if split == 0 || split >= messages.len() {
+        return false;
+    }
+    // Preserve the active turn's user request (and any attached images) if
+    // mid-turn tool rounds pushed it into the prefix being summarized.
+    let active_user_idx = messages[..split]
+        .iter()
+        .rposition(|m| m.role == "user" && !m.content.starts_with("[Earlier conversation summary:"));
+    let preserved_active_user = if messages[split..].iter().all(|m| m.role != "user") {
+        active_user_idx.map(|idx| messages[idx].clone())
+    } else {
+        None
+    };
+
+    let mut summary_parts: Vec<String> = Vec::new();
+    let mut joined_len = 0usize;
+    for (idx, message) in messages[..split].iter().enumerate() {
+        if preserved_active_user.is_some() && Some(idx) == active_user_idx {
+            continue;
+        }
+        let content = message.content.trim();
+        if content.is_empty() {
+            continue;
+        }
+        let line = format!("{}: {}", message.role, content);
+        joined_len += line.chars().count();
+        summary_parts.push(line);
+        if joined_len > 4_000 {
+            break;
+        }
+    }
+    let mut summary = summary_parts.join("\n");
+    if summary.trim().is_empty() && preserved_active_user.is_none() {
+        return false;
+    }
+    if summary.chars().count() > 4_000 {
+        summary = summary.chars().take(4_000).collect();
+    }
+    let tail = messages.split_off(split);
+    messages.clear();
+    if !summary.trim().is_empty() {
+        messages.push(UnifiedMessage::text(
+            "user",
+            format!("[Earlier conversation summary: {summary}]"),
+        ));
+    }
+    if let Some(active_user) = preserved_active_user {
+        messages.push(active_user);
+    }
+    messages.extend(tail);
+    true
+}
+
+/// Model-aware auto-compaction of the live prompt.
+///
+/// Compacts when the prompt reaches [`COMPACTION_TRIGGER_PERCENT`] of
+/// `context_window` (provider-reported prompt tokens when higher than the
+/// chars/4 estimate): first bulky old tool outputs, then older user/assistant
+/// turns. Returns `(tokens_used, compacted)`: the post-compaction prompt
+/// estimate and whether anything was rewritten. Safe to call every round — it
+/// is a no-op below the trigger and idempotent above it.
+pub(crate) fn compact_messages_if_needed(
+    messages: &mut Vec<UnifiedMessage>,
+    system_chars: usize,
+    context_window: u64,
+    last_reported_tokens_in: u64,
+) -> (u64, bool) {
+    let trigger = compaction_trigger_tokens(context_window);
+    let tokens_used = estimate_prompt_tokens(messages, system_chars).max(last_reported_tokens_in);
+    if tokens_used < trigger {
+        return (tokens_used, false);
+    }
+    let mut compacted = trim_bulky_old_tool_outputs(messages, KEEP_RECENT_TOOL_ROUNDS) > 0;
+    let mut tokens_used = estimate_prompt_tokens(messages, system_chars);
+    if tokens_used >= trigger && summarize_older_turns(messages) {
+        compacted = true;
+        tokens_used = estimate_prompt_tokens(messages, system_chars);
+    }
+    (tokens_used, compacted)
+}
+
+/// Aggressive single-shot compaction for a provider-reported context overflow:
+/// trim every old tool round (keeping only the newest) and summarize the older
+/// turns, repeatedly, until the prompt is back under the trigger.
+fn aggressive_compact_messages(
+    messages: &mut Vec<UnifiedMessage>,
+    system_chars: usize,
+    context_window: u64,
+) -> (u64, bool) {
+    let trigger = compaction_trigger_tokens(context_window);
+    let mut compacted = trim_bulky_old_tool_outputs(messages, 1) > 0;
+    for _ in 0..3 {
+        if estimate_prompt_tokens(messages, system_chars) < trigger {
+            break;
+        }
+        if !summarize_older_turns(messages) {
+            break;
+        }
+        compacted = true;
+    }
+    (estimate_prompt_tokens(messages, system_chars), compacted)
+}
+
+/// Note appended to the visual-inspection turn when the provider rejected the
+/// screenshot payload (typically a local vision engine answering a base64 PNG
+/// it cannot decode with a bare `protocol error: bad request`).
+const VISION_REJECTED_NOTE: &str = "[Visual inspection screenshot was rejected by the local vision engine; continue using DOM/text browser tools without taking another screenshot]";
+
+/// Drop image payloads after a vision rejection: the live visual-inspection
+/// message first, then (when it was not the only carrier) every message still
+/// holding an image. Appends [`VISION_REJECTED_NOTE`] to the stripped
+/// inspection message and returns how many images were removed.
+fn strip_images_for_rejected_vision(
+    messages: &mut [UnifiedMessage],
+    vision_index: Option<usize>,
+) -> usize {
+    let mut stripped = 0usize;
+    let mut note_target: Option<usize> = None;
+    if let Some(index) = vision_index.filter(|index| *index < messages.len()) {
+        if !messages[index].images.is_empty() {
+            stripped += messages[index].images.len();
+            messages[index].images.clear();
+            note_target = Some(index);
+        }
+    }
+    // Remaining carriers (the turn's attachment images): the engine rejected
+    // the payload, so drop every image rather than aborting the turn.
+    let mut fallback: Option<usize> = None;
+    for (index, message) in messages.iter_mut().enumerate() {
+        if message.images.is_empty() {
+            continue;
+        }
+        stripped += message.images.len();
+        message.images.clear();
+        fallback = Some(index);
+    }
+    if let Some(index) = note_target.or(fallback) {
+        let message = &mut messages[index];
+        if !message.content.contains(VISION_REJECTED_NOTE) {
+            if !message.content.is_empty() && !message.content.ends_with('\n') {
+                message.content.push('\n');
+            }
+            message.content.push_str(VISION_REJECTED_NOTE);
+        }
+    }
+    stripped
+}
+
+/// True when a failed provider round looks like a malformed-request rejection:
+/// a `Protocol` error (local engines surface `protocol error: bad request`
+/// there), an HTTP 400, or a streamed error mentioning “bad request”.
+fn is_bad_request_error(
+    provider_error: Option<&providers::ProviderError>,
+    stream_error: Option<&str>,
+) -> bool {
+    let protocol = matches!(provider_error, Some(providers::ProviderError::Protocol(_)));
+    let http_bad_request = matches!(
+        provider_error,
+        Some(providers::ProviderError::Http { status: 400, .. })
+    );
+    let streamed = stream_error
+        .map(|error| error.to_ascii_lowercase().contains("bad request"))
+        .unwrap_or(false);
+    protocol || http_bad_request || streamed
+}
+
+/// True when a failure message says the prompt overflowed the model's context
+/// window (every provider family words it differently).
+fn is_context_length_error(message: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "context length",
+        "context_length",
+        "context window",
+        "context size",
+        "maximum context",
+        "max context",
+        "too many tokens",
+        "token limit",
+        "exceeds the maximum",
+        "input is too long",
+        "prompt is too long",
+        "request too large",
+        "reduce the length",
+        "string too long",
+    ];
+    let haystack = message.to_ascii_lowercase();
+    NEEDLES.iter().any(|needle| haystack.contains(needle))
+}
+
+fn is_context_length_failure(
+    provider_error: Option<&providers::ProviderError>,
+    stream_error: Option<&str>,
+) -> bool {
+    let from_provider = provider_error
+        .map(|error| {
+            matches!(error, providers::ProviderError::Http { status: 413, .. })
+                || is_context_length_error(&error.to_string())
+        })
+        .unwrap_or(false);
+    from_provider
+        || stream_error
+            .map(is_context_length_error)
+            .unwrap_or(false)
+}
+
 /// Strip `images` from every message when the model explicitly lacks
 /// `vision`, appending `VISION_UNSUPPORTED_NOTE` to each stripped message
 /// (once). Returns whether anything was stripped. No-op (and images kept)
@@ -1488,6 +1842,11 @@ pub async fn send_chat_message(
     };
     let llm = providers::build_provider(provider, api_key).map_err(|e| e.to_string())?;
     let is_mock = llm.kind() == providers::KIND_MOCK_STUDIO;
+    // Model-aware compaction budget for this turn: the model row's context
+    // window when known, otherwise a conservative local (64k) / cloud (128k)
+    // fallback chosen from the provider kind actually in use.
+    let provider_kind = llm.kind().to_string();
+    let context_window = effective_context_window(&model, &provider_kind);
     let streams = state.streams.clone();
     let pending_approvals = state.pending_approvals.clone();
     let pending_human_help = state.pending_human_help.clone();
@@ -1634,40 +1993,19 @@ pub async fn send_chat_message(
         // Vision capability gating: never send images to a model that
         // explicitly lacks `vision` (unknown/empty capabilities keep them).
         strip_images_for_vision_unsupported(&mut messages, &model.capabilities);
-        // #7: Context compaction — keep long sessions under model limits.
-        // Image payloads count at base64.len()/4 so image-heavy turns
-        // trigger compaction instead of silently blowing the context window.
-        let total_chars: usize = messages_char_weight(&messages);
-        if total_chars > 180_000 && messages.len() > 10 {
-            let split = messages.len() / 2;
-            let oldest = &messages[..split];
-            let mut summary_parts: Vec<String> = Vec::new();
-            let mut joined_len = 0usize;
-            for message in oldest.iter() {
-                let content = message.content.trim();
-                if content.is_empty() {
-                    continue;
-                }
-                let line = format!("{}: {}", message.role, content);
-                joined_len += line.len();
-                summary_parts.push(line);
-                if joined_len > 4_000 {
-                    break;
-                }
-            }
-            let mut summary = summary_parts.join("\n");
-            if summary.chars().count() > 4_000 {
-                summary = summary.chars().take(4_000).collect();
-            }
-            let summary_message = UnifiedMessage::text(
-                "user",
-                format!("[Earlier conversation summary: {}]", summary),
-            );
-            let tail = messages.split_off(split);
-            messages = Vec::new();
-            messages.push(summary_message);
-            messages.extend(tail);
-        }
+        // #7: Model-aware context compaction — keep long sessions under the
+        // model's own context window instead of one hardcoded character
+        // budget (which overflowed 32k local engines and wasted 200k cloud
+        // models). Image payloads count at base64.len()/4 so image-heavy
+        // turns compact instead of silently blowing the window. The round
+        // loop re-checks this at the start of every round, because tool
+        // results grow the prompt mid-turn.
+        let _ = compact_messages_if_needed(
+            &mut messages,
+            system_prompt.chars().count(),
+            context_window,
+            0,
+        );
         let request = UnifiedChatRequest {
             messages,
             model_id: model.model_id.clone(),
@@ -1710,6 +2048,16 @@ pub async fn send_chat_message(
         let mut first_token_at: Option<std::time::Instant> = None;
         let mut streamed_chars: usize = 0;
         let mut reported_output_tokens: u64 = 0;
+        // Prompt tokens reported by the provider for the last round: the
+        // compaction trigger and the `context_usage` telemetry use the higher
+        // of this and the chars/4 estimate.
+        let mut reported_input_tokens: u64 = 0;
+        // System-prompt weight counts toward the prompt size (it is sent with
+        // every round and is never compacted), so it must be part of budget.
+        let system_chars = request
+            .system_prompt
+            .as_ref()
+            .map_or(0, |prompt| prompt.chars().count());
         let persist = |content: &str, thinking: &str, records: &[StoredToolCall]| {
             let json = (!records.is_empty())
                 .then(|| serde_json::to_string(records))
@@ -1725,6 +2073,28 @@ pub async fn send_chat_message(
         };
         let result: Result<(), String> = async {
             for round in 0..MAX_ROUNDS {
+                // Model-aware auto-compaction, re-checked at the start of every
+                // round: tool results grow the prompt mid-turn, so a pre-loop
+                // check alone lets round 3+ overflow a small local window.
+                let (tokens_used, compacted) = compact_messages_if_needed(
+                    &mut request.messages,
+                    system_chars,
+                    context_window,
+                    reported_input_tokens,
+                );
+                // Compaction rewrites the front of the prompt, so the index of
+                // the live screenshot message is re-derived by marker.
+                vision_inspection_index = find_vision_inspection_index(&request.messages);
+                if compacted {
+                    let (conversation_id, message_id) = ids();
+                    emit(StreamEvent::ContextUsage {
+                        conversation_id,
+                        message_id,
+                        tokens_used,
+                        context_window,
+                        compacted: true,
+                    });
+                }
                 // Defense in depth: strip images before every `stream_chat`
                 // call when the model explicitly lacks `vision` (both user
                 // attachments and `browser_screenshot` visual-inspection
@@ -1739,10 +2109,20 @@ pub async fn send_chat_message(
                         "3 tool rounds remaining — finish gathering and create any requested artifacts/final response now.",
                     ));
                 }
+                // One provider round, retried at most once for a rejected
+                // vision payload and once for a context-length overflow, so a
+                // recoverable rejection never destroys the whole turn.
+                let mut retried_without_vision = false;
+                let mut retried_after_overflow = false;
+                let (assistant, calls) = loop {
                 let (tx, mut rx) = tokio::sync::mpsc::channel(64);
                 let mut assistant = UnifiedMessage::text("assistant", "");
                 let mut calls: Vec<StoredToolCall> = Vec::new();
                 let mut stream_error = None;
+                // Marks for rolling back text streamed by an attempt that is
+                // about to be retried (the provider rejected it).
+                let content_mark = full_content.len();
+                let thinking_mark = full_thinking.len();
                 let (provider_result, ()) = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err("cancelled".into()),
@@ -1786,6 +2166,7 @@ pub async fn send_chat_message(
                                         }
                                         StreamEvent::Error { error, .. } => stream_error = Some(error),
                                         StreamEvent::Usage { tokens_in, tokens_out, .. } => {
+                                            reported_input_tokens = tokens_in;
                                             reported_output_tokens = tokens_out;
                                             let _ = db.record_usage(&conv_id, &model.model_id, tokens_in as i64, tokens_out as i64);
                                         }
@@ -1796,10 +2177,85 @@ pub async fn send_chat_message(
                         )
                     } => result,
                 };
+                // Local vision engines (llama.cpp / Qwen-VL behind the Local
+                // AI provider) answer a base64 screenshot they cannot decode
+                // with a bare `protocol error: bad request`. Instead of
+                // aborting the whole turn, drop the images, tell the model to
+                // stay on DOM/text tools, and retry this round ONCE.
+                let has_vision_payload = vision_inspection_index.is_some()
+                    || request
+                        .messages
+                        .iter()
+                        .any(|message| !message.images.is_empty());
+                if !retried_without_vision
+                    && has_vision_payload
+                    && is_bad_request_error(provider_result.as_ref().err(), stream_error.as_deref())
+                {
+                    retried_without_vision = true;
+                    let stripped = strip_images_for_rejected_vision(
+                        &mut request.messages,
+                        vision_inspection_index,
+                    );
+                    vision_inspection_index = None;
+                    // Roll back anything this rejected attempt streamed before
+                    // it failed so the retry does not duplicate it.
+                    full_content.truncate(content_mark);
+                    full_thinking.truncate(thinking_mark);
+                    tracing::warn!(
+                        round,
+                        stripped,
+                        "provider rejected the image payload; retrying this round without vision"
+                    );
+                    let _ = app.emit("agent://ui", serde_json::json!({"type": "status", "message": "Screenshot rejected by the vision engine — continuing with DOM/text browser tools", "status": ""}));
+                    continue;
+                }
+                // Mid-turn context overflow: compact aggressively once and
+                // retry the same round instead of failing the whole turn.
+                if !retried_after_overflow
+                    && is_context_length_failure(provider_result.as_ref().err(), stream_error.as_deref())
+                {
+                    retried_after_overflow = true;
+                    let (tokens_used, compacted) =
+                        aggressive_compact_messages(&mut request.messages, system_chars, context_window);
+                    vision_inspection_index = find_vision_inspection_index(&request.messages);
+                    full_content.truncate(content_mark);
+                    full_thinking.truncate(thinking_mark);
+                    tracing::warn!(
+                        round,
+                        tokens_used,
+                        compacted,
+                        "provider reported a context-length overflow; compacted and retrying this round"
+                    );
+                    let (conversation_id, message_id) = ids();
+                    emit(StreamEvent::ContextUsage {
+                        conversation_id,
+                        message_id,
+                        tokens_used,
+                        context_window,
+                        compacted,
+                    });
+                    continue;
+                }
                 if let Some(error) = stream_error {
                     return Err(error);
                 }
                 provider_result.map_err(|e| e.to_string())?;
+                break (assistant, calls);
+                };
+                // Live context telemetry after every round so the UI can show a
+                // real gauge instead of guessing.
+                {
+                    let (conversation_id, message_id) = ids();
+                    let tokens_used = estimate_prompt_tokens(&request.messages, system_chars)
+                        .max(reported_input_tokens);
+                    emit(StreamEvent::ContextUsage {
+                        conversation_id,
+                        message_id,
+                        tokens_used,
+                        context_window,
+                        compacted: false,
+                    });
+                }
                 if is_mock || calls.is_empty() {
                     records.extend(calls);
                     // Invisible independent reviewer pass: runs AT MOST ONCE
@@ -2044,7 +2500,7 @@ pub async fn send_chat_message(
                     let mut vision_msg = UnifiedMessage::text(
                         "user",
                         format!(
-                            "Visual inspection of your live browser screenshot ({}). Read any visual content shown (canvases, charts, maps, iframes, layouts, availability grids, dialogs). If you need to click a visual element, pass CSS viewport coordinates (0..viewport_width, 0..viewport_height) to browser_click_at(x, y). If anything is incomplete or obstructed, continue interacting before answering or embedding.",
+                            "{VISION_INSPECTION_PREFIX} ({}). Read any visual content shown (canvases, charts, maps, iframes, layouts, availability grids, dialogs). If you need to click a visual element, pass CSS viewport coordinates (0..viewport_width, 0..viewport_height) to browser_click_at(x, y). If anything is incomplete or obstructed, continue interacting before answering or embedding.",
                             screenshot_notes.join("; ")
                         ),
                     );
@@ -2115,6 +2571,19 @@ pub async fn send_chat_message(
             Ok(())
         }.await;
         let result = result.and(persist(&full_content, &full_thinking, &records));
+        // Browser hygiene: a multi-tab research turn leaves background tabs
+        // behind in the registry (URLs, titles, stale refs). Keep only the tab
+        // the user is actually looking at and drop the rest before the next
+        // turn starts. Best-effort: never fails the turn.
+        if records
+            .iter()
+            .any(|record| record.name == "browser_open_tab")
+        {
+            let closed = crate::browser::close_background_tabs();
+            if closed > 0 {
+                tracing::debug!(closed, "closed background browser tabs after a multi-tab turn");
+            }
+        }
         // Free the conversation BEFORE the terminal event so a client that
         // sends the next message on `done` is never rejected as "busy".
         stream_guard.release();
@@ -2189,6 +2658,8 @@ pub async fn run_chat_turn_headless(
     };
     let llm = providers::build_provider(provider, api_key).map_err(|e| e.to_string())?;
     let is_mock = llm.kind() == providers::KIND_MOCK_STUDIO;
+    // Same model-aware compaction budget as the interactive turn.
+    let context_window = effective_context_window(&model, &llm.kind().to_string());
     // Tool definitions (built-in + enabled MCP) fetched before taking
     // the streams lock so the lock is never held across an await.
     let tool_definitions = if is_mock {
@@ -2282,6 +2753,7 @@ pub async fn run_chat_turn_headless(
     let cancel = stream_guard.token_cloned();
     let _pending_approvals = state.pending_approvals.clone();
     let model = model.clone();
+    let system_chars = request.system_prompt.as_ref().map_or(0, |prompt| prompt.chars().count());
     const MAX_ROUNDS: usize = 28;
     let mut full_content = String::new();
     let mut full_thinking = String::new();
@@ -2305,6 +2777,15 @@ pub async fn run_chat_turn_headless(
     };
     let run_result: Result<(), String> = async {
         for round in 0..MAX_ROUNDS {
+            // Same model-aware auto-compaction as the interactive loop, before
+            // every round (scheduled research runs can grow past a local
+            // window just as easily).
+            let _ = compact_messages_if_needed(
+                &mut request.messages,
+                system_chars,
+                context_window,
+                0,
+            );
             strip_images_for_vision_unsupported(&mut request.messages, &model.capabilities);
             if round == MAX_ROUNDS - 3 {
                 request.messages.push(UnifiedMessage::text("user", "3 tool rounds remaining — finish gathering and create any requested artifacts/final response now."));
@@ -4185,6 +4666,15 @@ pub async fn browser_close(app: tauri::AppHandle) -> Result<(), String> {
     browser::close_browser(&app)
 }
 
+/// Reset the live browser session: drop every tracked tab, point the native
+/// view at `about:blank`, and prune stale ephemeral captures.
+#[tauri::command]
+pub async fn reset_browser_session(
+    app: tauri::AppHandle,
+) -> Result<browser::BrowserSessionReset, String> {
+    browser::reset_browser_session(&app)
+}
+
 /// Reader fetch: extract title, excerpt, and top links from a page.
 #[tauri::command]
 pub async fn browser_fetch_markdown(url: String) -> Result<browser::PageSnapshot, String> {
@@ -4961,6 +5451,142 @@ pub async fn get_conversation_usage(
         .db
         .get_conversation_usage(&conversation_id)
         .map_err(|e| e.to_string())
+}
+
+/// Result of an on-demand conversation compaction (see
+/// [`compact_conversation`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactConversationResult {
+    /// Prompt-token estimate after compaction (the next turn's starting size).
+    pub tokens_used: u64,
+    /// Effective context window the decision was made against.
+    pub context_window: u64,
+    /// Whether this call rewrote anything.
+    pub compacted: bool,
+    /// How many persisted messages were affected (trimmed tool records plus
+    /// turns folded into the summary).
+    pub messages_compacted: usize,
+}
+
+/// Compact one conversation's persisted history on demand.
+///
+/// Runs the same model-aware compaction the agent loop applies every round
+/// (see [`compact_messages_if_needed`]) against the history that is replayed
+/// into the prompt, and persists the mechanical half of it: bulky `output`
+/// payloads of old tool rounds are rewritten inside `tool_calls_json`.
+///
+/// User and assistant text is never rewritten — replacing stored messages with
+/// a digest would lose the user's history. Summarising older turns stays a
+/// per-turn projection step, so this command reports exactly what the next
+/// turn will send.
+#[tauri::command]
+pub async fn compact_conversation(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<CompactConversationResult, String> {
+    let db = state.db.clone();
+    let context_window = conversation_context_window(&db, &conversation_id);
+    // 1) Persisted trim of old tool outputs (idempotent, text untouched).
+    let persisted = persist_tool_output_trim(&db, &conversation_id)?;
+    // 2) The projection the next turn builds its prompt from.
+    let history = db.list_messages(&conversation_id).map_err(|e| e.to_string())?;
+    let mut messages = chat_history(history, "", true);
+    let before_len = messages.len();
+    let (tokens_used, compacted) = compact_messages_if_needed(&mut messages, 0, context_window, 0);
+    let summarized = before_len.saturating_sub(messages.len());
+    Ok(CompactConversationResult {
+        tokens_used,
+        context_window,
+        compacted: compacted || persisted > 0,
+        messages_compacted: persisted + summarized,
+    })
+}
+
+/// Effective context window for one conversation: its selected model when set,
+/// otherwise the default model, otherwise the cloud fallback.
+fn conversation_context_window(db: &crate::storage::Database, conversation_id: &str) -> u64 {
+    let selected = db
+        .list_conversations()
+        .ok()
+        .and_then(|conversations| {
+            conversations
+                .into_iter()
+                .find(|conversation| conversation.id == conversation_id)
+        })
+        .and_then(|conversation| conversation.model_id);
+    let models = db.list_models().unwrap_or_default();
+    let providers_list = db.list_providers().unwrap_or_default();
+    match resolve_chat_model(&models, &providers_list, selected.as_deref()) {
+        Ok((model, provider)) => effective_context_window(&model, &provider.kind),
+        Err(_) => CLOUD_CONTEXT_WINDOW_FALLBACK,
+    }
+}
+
+/// Rewrite bulky tool outputs stored in `tool_calls_json` for every assistant
+/// row except the `keep_recent` most recent ones that carry tool records.
+/// Returns how many rows were updated.
+///
+/// Idempotent: a trimmed payload is far below [`BULKY_TOOL_OUTPUT_CHARS`], so a
+/// second call rewrites nothing. Tool records are replay material for the next
+/// prompt; user/assistant text is never touched.
+fn persist_tool_output_trim(
+    db: &crate::storage::Database,
+    conversation_id: &str,
+) -> Result<usize, String> {
+    let history = db.list_messages(conversation_id).map_err(|e| e.to_string())?;
+    let tool_rows: Vec<&Message> = history
+        .iter()
+        .filter(|message| {
+            message.role == "assistant"
+                && message
+                    .tool_calls_json
+                    .as_deref()
+                    .map(|json| !json.trim().is_empty())
+                    .unwrap_or(false)
+        })
+        .collect();
+    let keep_from = tool_rows.len().saturating_sub(KEEP_RECENT_TOOL_ROUNDS);
+    let mut updated = 0usize;
+    for row in tool_rows.iter().take(keep_from) {
+        let Some(json) = row.tool_calls_json.as_deref() else {
+            continue;
+        };
+        let Ok(mut records) = serde_json::from_str::<Vec<StoredToolCall>>(json) else {
+            continue;
+        };
+        let mut changed = false;
+        for record in records.iter_mut() {
+            let Some(output) = record.output.as_ref() else {
+                continue;
+            };
+            let rendered = output.to_string();
+            if rendered.chars().count() <= BULKY_TOOL_OUTPUT_CHARS {
+                continue;
+            }
+            let head: String = rendered.chars().take(TRIMMED_TOOL_HEAD_CHARS).collect();
+            let dropped = rendered.chars().count().saturating_sub(head.chars().count());
+            record.output = Some(serde_json::json!({
+                "ok": true,
+                "compacted": true,
+                "note": format!("{TRIMMED_TOOL_OUTPUT_NOTE} ({dropped} more chars were dropped) — re-run the tool if the full result is still needed."),
+                "truncated_output": head,
+            }));
+            changed = true;
+        }
+        if !changed {
+            continue;
+        }
+        let encoded = serde_json::to_string(&records).map_err(|e| e.to_string())?;
+        db.update_message_content(
+            &row.id,
+            &row.content,
+            row.thinking.as_deref(),
+            Some(&encoded),
+        )
+        .map_err(|e| e.to_string())?;
+        updated += 1;
+    }
+    Ok(updated)
 }
 
 // ---------------------------------------------------------------------------

@@ -408,6 +408,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const pinned = useMemo(() => visibleConversations.filter((c) => c.pinned), [visibleConversations]);
   const recents = useMemo(() => visibleConversations.filter((c) => !c.pinned), [visibleConversations]);
   const enabledProviders = useMemo(() => providers.filter((p) => p.enabled), [providers]);
+  const isAiConnected = enabledProviders.length > 0;
+  // A green activity dot must never imply "AI connected" while the row still
+  // reads "Connect an AI" — gate the gear badge on a live provider.
+  const showSettingsActivity = isAiConnected && hasActiveSettings;
   const isLarge = visibleConversations.length > WINDOW_THRESHOLD;
   const primaryProviderLabel =
     enabledProviders.length === 0
@@ -874,10 +878,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
           className="kt-rail-btn flex h-[42px] w-full min-w-0 items-center gap-[8px] px-[8px] text-left"
         >
           <span
+            data-testid="sidebar-ai-status-dot"
+            data-connected={isAiConnected ? "true" : "false"}
             className="h-[7px] w-[7px] shrink-0 rounded-full"
-            style={{
-              backgroundColor: enabledProviders.length > 0 ? "var(--presence-mint)" : "var(--rail-muted)",
-            }}
+            style={
+              isAiConnected
+                ? { backgroundColor: "var(--presence-mint)" }
+                : { border: "1px solid var(--rail-muted)", backgroundColor: "transparent" }
+            }
             aria-hidden="true"
           />
           <span
@@ -894,7 +902,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </span>
           <span className="relative flex h-[30px] w-[30px] shrink-0 items-center justify-center">
             <Settings className="h-[15px] w-[15px]" strokeWidth={1.65} aria-hidden="true" />
-            {hasActiveSettings && (
+            {showSettingsActivity && (
               <span
                 data-testid="settings-activity-badge"
                 aria-hidden="true"

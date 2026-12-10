@@ -263,7 +263,7 @@ try {
   await page.waitForTimeout(300);
 
   // Dismiss onboarding if auto-opened
-  const skipBtn = page.locator('button[aria-label="Close onboarding"], button:has-text("Skip for now")').first();
+  const skipBtn = page.locator('[data-testid="onboarding-modal"] button:has-text("Skip"), button[aria-label="Close onboarding"]').first();
   if (await skipBtn.isVisible().catch(() => false)) {
     await skipBtn.click();
     await page.waitForTimeout(150);

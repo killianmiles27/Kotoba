@@ -2,7 +2,7 @@
 name = "kotoba"
 default-run = "kotoba"
 autobins = false
-version = "1.0.0"
+version = "1.0.1"
 license = "AGPL-3.0-only"
 description = "Kotoba — BYOK AI Cowork desktop app (Tauri v2)"
 authors = ["Kotoba"]

@@ -726,12 +726,18 @@ pub(crate) async fn viewport_metrics(app: &AppHandle) -> Option<(u32, u32, f64)>
 
 /// Maximum number of files retained in the captures directory. Saving a
 /// new capture prunes the oldest files beyond this count (see
-/// [`prune_capture_dir`]) so `captures/` never grows unbounded.
-pub const MAX_CAPTURE_FILES: usize = 100;
+/// [`prune_capture_dir`]) so `captures/` never grows unbounded. Tightened
+/// from 100: a long browsing session produces dozens of screenshots that the
+/// next session never re-reads.
+pub const MAX_CAPTURE_FILES: usize = 30;
 
-/// Maximum total size retained in the captures directory (128 MiB). Saving
+/// Maximum total size retained in the captures directory (32 MiB). Saving
 /// a new capture prunes oldest-first until the total is within this budget.
-pub const MAX_CAPTURE_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_CAPTURE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Maximum age of an ephemeral capture before [`cleanup_stale_captures`]
+/// deletes it (24 h). Screenshots are live inspection aids, not documents.
+pub const MAX_CAPTURE_AGE_SECS: u64 = 24 * 60 * 60;
 
 /// Maximum size of a capture PNG returned by [`load_capture_png`] (16 MiB).
 /// Larger files are rejected without being read into memory.
@@ -819,6 +825,71 @@ pub(crate) fn prune_capture_dir(
         }
     }
     Ok(removed)
+}
+
+/// Delete capture files in `dir` whose modification time is older than
+/// `max_age_secs`, returning how many were removed.
+///
+/// Only regular files directly inside `dir` are considered (subdirectories are
+/// left alone, matching [`prune_capture_dir`]). A missing directory is a no-op
+/// (`Ok(0)`): nothing has ever been captured. Best-effort by design — callers
+/// use it on app exit and on session reset, where a failure must never block.
+pub(crate) fn cleanup_stale_captures_in_dir(
+    dir: &Path,
+    max_age_secs: u64,
+) -> Result<usize, String> {
+    let now = std::time::SystemTime::now();
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(read_dir) => read_dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(format!(
+                "Failed to list captures dir {}: {e}",
+                dir.display()
+            ))
+        }
+    };
+    let mut removed = 0usize;
+    for entry in read_dir {
+        let entry =
+            entry.map_err(|e| format!("Failed to read captures dir {}: {e}", dir.display()))?;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            // Raced with another cleanup: nothing left to age-check.
+            Err(_) => continue,
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let age = now.duration_since(modified).unwrap_or_default();
+        if age.as_secs() < max_age_secs {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Failed to remove stale capture {}: {e}",
+                    entry.path().display()
+                ))
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Delete ephemeral captures older than `max_age_secs` from the app's
+/// `captures/` directory (callers pass [`MAX_CAPTURE_AGE_SECS`]). Returns how
+/// many files were removed.
+pub fn cleanup_stale_captures(app: &AppHandle, max_age_secs: u64) -> Result<usize, String> {
+    let captures_dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("captures");
+    cleanup_stale_captures_in_dir(&captures_dir, max_age_secs)
 }
 
 /// Capture the live browser WebView as a PNG screenshot.
@@ -1042,7 +1113,7 @@ pub(crate) async fn capture_screenshot(
     }
     std::fs::write(&file_path, &png)
         .map_err(|e| format!("Failed to save screenshot to {}: {e}", file_path.display()))?;
-    // Bound captures/ retention (100 files / 128 MiB). Best-effort: a
+    // Bound captures/ retention (30 files / 32 MiB). Best-effort: a
     // failed prune never fails a capture that was just saved.
     let _ = prune_capture_dir(&captures_dir, MAX_CAPTURE_FILES, MAX_CAPTURE_TOTAL_BYTES);
     Ok((
@@ -1259,7 +1330,7 @@ pub async fn fetch_image_asset(app: &AppHandle, url: &str) -> Result<FetchedImag
             file_path.display()
         )
     })?;
-    // Bound captures/ retention (100 files / 128 MiB). Best-effort: a
+    // Bound captures/ retention (30 files / 32 MiB). Best-effort: a
     // failed prune never fails an image that was just saved.
     let _ = prune_capture_dir(&captures_dir, MAX_CAPTURE_FILES, MAX_CAPTURE_TOTAL_BYTES);
     let embed_hint = format!(r#"<img src="capture://{capture_id}" alt="Fetched image">"#);
@@ -1655,6 +1726,77 @@ pub fn close_browser(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Close every tracked tab except the active one, returning how many
+/// background tabs were closed.
+///
+/// The native pane is a single child WebView that only ever shows the active
+/// tab, so anything else in the registry is bookkeeping for a page nobody is
+/// looking at. Dropping it at the end of a multi-tab agent turn keeps stale
+/// URLs/titles out of the next turn and stops the registry (and any
+/// `browser_switch_tab` index the model remembered) from leaking across
+/// conversations. No-op (`0`) when nothing or only the active tab is tracked.
+pub fn close_background_tabs() -> usize {
+    let mut tabs = browser_tabs().lock().unwrap_or_else(|e| e.into_inner());
+    if tabs.is_empty() {
+        return 0;
+    }
+    let keep = tabs
+        .iter()
+        .position(|tab| tab.active)
+        .unwrap_or(0);
+    let mut kept = tabs.remove(keep);
+    kept.active = true;
+    let closed = tabs.len();
+    tabs.clear();
+    tabs.push(kept);
+    closed
+}
+
+/// Outcome of a [`reset_browser_session`] call (also returned by the
+/// `reset_browser_session` Tauri command).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BrowserSessionReset {
+    /// Tracked tabs dropped from the registry.
+    pub tabs_closed: usize,
+    /// Whether the native view was pointed at `about:blank`.
+    pub navigated_to_blank: bool,
+    /// Ephemeral captures deleted (stale by age, or over the retention budget).
+    pub captures_removed: usize,
+}
+
+/// Reset the live browser session: drop every tracked tab, point the native
+/// view at `about:blank`, and prune the captures directory (stale files by
+/// [`MAX_CAPTURE_AGE_SECS`], then the [`MAX_CAPTURE_FILES`] /
+/// [`MAX_CAPTURE_TOTAL_BYTES`] budget).
+///
+/// Best-effort: an absent browser is not an error (a fresh app has no webview),
+/// and every step reports rather than fails so app exit can call it
+/// unconditionally. Cookies/session data in the isolated profile are left
+/// alone deliberately — that profile is the user's browser session.
+pub fn reset_browser_session(app: &AppHandle) -> Result<BrowserSessionReset, String> {
+    let mut summary = BrowserSessionReset::default();
+    {
+        let mut tabs = browser_tabs().lock().unwrap_or_else(|e| e.into_inner());
+        summary.tabs_closed = tabs.len();
+        tabs.clear();
+    }
+    if app.get_webview(AGENT_BROWSER_LABEL).is_some() {
+        summary.navigated_to_blank = navigate(app, "about:blank").is_ok();
+        let _ = hide_browser(app);
+    }
+    summary.captures_removed = cleanup_stale_captures(app, MAX_CAPTURE_AGE_SECS).unwrap_or(0);
+    if let Ok(dir) = app.path().app_local_data_dir() {
+        let captures_dir = dir.join("captures");
+        summary.captures_removed += prune_capture_dir(
+            &captures_dir,
+            MAX_CAPTURE_FILES,
+            MAX_CAPTURE_TOTAL_BYTES,
+        )
+        .unwrap_or(0);
+    }
+    Ok(summary)
+}
+
 /// Reader fetch: return a [`PageSnapshot`] for `url`.
 ///
 /// - `kotoba://demo/sleep-study` returns a deterministic offline snapshot
@@ -1939,8 +2081,8 @@ mod tab_capture_rollback_tests {
 
         let missing = dir.0.join("does-not-exist");
         assert_eq!(prune_capture_dir(&missing, 1, 1), Ok(0));
-        assert_eq!(MAX_CAPTURE_FILES, 100);
-        assert_eq!(MAX_CAPTURE_TOTAL_BYTES, 128 * 1024 * 1024);
+        assert_eq!(MAX_CAPTURE_FILES, 30);
+        assert_eq!(MAX_CAPTURE_TOTAL_BYTES, 32 * 1024 * 1024);
     }
 
     #[test]

@@ -768,8 +768,11 @@ const LocalAiCard: React.FC = () => {
   );
 };
 
-/** Version shipped in package.json — shown when the backend has no real build info. */
-const APP_VERSION_FALLBACK = "0.1.0";
+/** Version injected by Vite from package.json; falls back gracefully if the
+ *  define was not applied (e.g. a bare tsx/test runner without the Vite build). */
+declare const __APP_VERSION__: string;
+const APP_VERSION_INJECTED =
+  typeof __APP_VERSION__ !== "undefined" && __APP_VERSION__ ? __APP_VERSION__ : "1.0.0";
 
 /** Strip a leading "v" and treat empty / all-zero placeholder builds as unknown. */
 function normalizeAppVersion(raw: string | null | undefined): string | null {
@@ -778,11 +781,11 @@ function normalizeAppVersion(raw: string | null | undefined): string | null {
   return trimmed;
 }
 
-/** `v0.1.0` on its own until a real, newer release is actually known. */
+/** `v<current>` on its own until a real, newer release is actually known. */
 function appVersionCaption(
   info: { current_version?: string | null; latest_version?: string | null } | null,
 ): string {
-  const current = normalizeAppVersion(info?.current_version) ?? APP_VERSION_FALLBACK;
+  const current = normalizeAppVersion(info?.current_version) ?? normalizeAppVersion(APP_VERSION_INJECTED) ?? APP_VERSION_INJECTED;
   const latest = normalizeAppVersion(info?.latest_version);
   return latest && latest !== current ? `v${current} · latest v${latest}` : `v${current}`;
 }
@@ -1464,7 +1467,7 @@ const GeneralPanel: React.FC = () => {
               void setSetting("custom_instructions", customInstructions).catch((error: unknown) => setInstructionsError(errMsg(error)));
             }}
             rows={3}
-            className="mt-[8px] w-full resize-y rounded-[var(--radius-control)] p-[10px] text-[13px]"
+            className="mt-[8px] w-full resize-none rounded-[var(--radius-control)] p-[10px] text-[13px]"
             style={{ backgroundColor: "var(--surface-solid)", border: "1px solid var(--border-strong)", color: "var(--ink)" }}
           />
           {instructionsError && <p role="alert" className="mt-[4px] flex items-start gap-[6px] text-[12px]" style={{ color: "var(--danger)" }}>{instructionsError}</p>}
@@ -1827,20 +1830,18 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
             <div
               ref={panelRef}
               tabIndex={-1}
-              className="relative z-[61] flex h-[min(640px,calc(100vh-48px))] w-full max-w-[900px] flex-col overflow-hidden rounded-[var(--radius-modal)]"
+              className="relative z-[61] flex h-[min(640px,calc(100vh-88px))] min-[900px]:h-[min(640px,calc(100vh-48px))] w-full max-w-[900px] flex-col overflow-hidden rounded-[var(--radius-modal)]"
               style={{
                 backgroundColor: "var(--surface-solid)",
                 border: "1px solid var(--border-strong)",
-                boxShadow: "var(--shadow-floating)",
+                // Subtle top highlight in dark mode so the panel reads as a
+                // lifted sheet instead of a flat slab; light mode keeps the
+                // plain floating shadow and gains no extra rim.
+                boxShadow:
+                  "var(--shadow-floating), inset 0 1px 0 0 color-mix(in srgb, var(--ink) 10%, transparent)",
                 fontSize: "13px",
               }}
             >
-              {/* Binder rim tick — the same 2px accent used by every shell dialog */}
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute top-0 left-[20px] h-[2px] w-[30px]"
-                style={{ backgroundColor: "var(--accent)" }}
-              />
 
               {/* Single 50px modal header */}
               <div
@@ -2701,23 +2702,6 @@ const ProviderSettingsModalInner: React.FC<ProviderSettingsModalProps> = ({
                   )}
                 </span>
                 <span className="flex shrink-0 items-center gap-[10px]">
-                  <span
-                    className="font-mono-code hidden shrink-0 items-center gap-[4px] text-[9.5px] leading-[13px] tracking-[0.1em] whitespace-nowrap uppercase sm:flex"
-                    style={{ color: "var(--muted)" }}
-                  >
-                    <span
-                      className="font-mono-code rounded-[3px] px-[4px] py-[1px] text-[9px] leading-[12px] normal-case"
-                      style={{
-                        backgroundColor: "var(--surface-2)",
-                        border: "1px solid var(--border)",
-                        borderBottomWidth: 2,
-                        color: "var(--ink-secondary)",
-                      }}
-                    >
-                      esc
-                    </span>
-                    close
-                  </span>
                   <button
                     type="button"
                     onClick={onClose}

@@ -312,6 +312,27 @@ export async function browserClose(): Promise<void> {
 }
 
 /**
+ * Reset the live-browser session (`reset_browser_session`): close every
+ * open tab and park the native WebView on `about:blank`. Called when the
+ * browser pane closes or the user switches chats, so one chat's browsing
+ * session never bleeds into the next. Best-effort by contract: browser
+ * preview no-ops, and an older backend without the command falls back to
+ * destroying the WebView (and still never throws to the caller).
+ */
+export async function resetBrowserSession(): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await invoke<void>("reset_browser_session");
+  } catch {
+    try {
+      await invoke<void>("browser_close");
+    } catch {
+      // Best-effort cleanup: a missing backend command must not surface.
+    }
+  }
+}
+
+/**
  * Reader fetch: extract title, excerpt, and top links from a page.
  * In browser fallback mode only the deterministic offline demo page is
  * answered; other URLs return an empty snapshot.

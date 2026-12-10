@@ -483,7 +483,9 @@ pub fn run() {
             commands::list_project_knowledge_files,
             commands::delete_project_knowledge_file,
             commands::browser_capture_screenshot,
+            commands::reset_browser_session,
             commands::get_conversation_usage,
+            commands::compact_conversation,
             commands::get_web_search_config,
             commands::set_web_search_provider,
             commands::test_web_search,
@@ -536,9 +538,16 @@ pub fn run() {
             eprintln!("error while building Kotoba: {e}");
             std::process::exit(1);
         })
-        .run(move |_app_handle, event| {
+        .run(move |app_handle, event| {
             if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
                 local_ai_for_exit.stop_sync();
+            }
+            // App exit: ephemeral captures and the live browser session must
+            // never outlive the process. Both calls are best-effort and
+            // report instead of failing.
+            if matches!(event, tauri::RunEvent::Exit) {
+                let _ = browser::cleanup_stale_captures(app_handle, browser::MAX_CAPTURE_AGE_SECS);
+                let _ = browser::reset_browser_session(app_handle);
             }
         });
 }

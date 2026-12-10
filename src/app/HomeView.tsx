@@ -42,6 +42,7 @@ import { getDeploymentProfile } from "../lib/harnessIpc";
 import type { DeploymentProfile } from "../lib/harnessTypes";
 import { useActiveTheme } from "../theme/useActiveTheme";
 import { ComposerWren } from "../theme/ComposerWren";
+import { ContextRing } from "../components/ContextRing";
 import { ModelPickerPopover } from "../features/chat/ModelPickerPopover";
 import { ArtifactPreviewCard } from "../features/home/ArtifactPreviewCard";
 // Chat (react-markdown / KaTeX / mermaid) and workspace views are lazy, so
@@ -1105,6 +1106,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
     // Snapshot everything the optimistic clear removes, so a failed send can
     // put it all back exactly where the user left it.
     const previousDraft = draft;
+    const previousDeepResearch = deepResearch;
+    const previousPlanMode = planMode;
     const convIdBeforeSend = activeConversationId;
     const previousAttachments = convIdBeforeSend
       ? (attachmentsByConversation[convIdBeforeSend] ?? [])
@@ -1151,9 +1154,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
       }
       await sendMessage(convId, text);
     } catch (err) {
-      // Nothing was sent: restore the draft and the chips, and say so inline
-      // rather than leaving an empty composer and a silent failure.
+      // Nothing was sent: restore the draft, the chips and the composer modes
+      // the optimistic clear took away, and say so inline rather than leaving
+      // an empty composer and a silent failure.
       setDraft(previousDraft);
+      setDeepResearch(previousDeepResearch);
+      setPlanMode(previousPlanMode);
       if (convIdBeforeSend && previousAttachments.length > 0) {
         useKotobaStore.setState((s) => ({
           attachmentsByConversation: {
@@ -1283,11 +1289,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const hasDraft = draft.trim().length > 0;
   const projectIconOnly = compact || composerWidth < 460;
   const modelNarrow = composerWidth <= 320;
-  const deepResearchIconOnly = compact || composerWidth < 460;
+  // The context ring is telemetry, not a control the user must reach: in the
+  // tightest layouts (a studio split at ~300px) the guaranteed space goes to
+  // the model picker, mic and send instead.
+  const showContextRing = composerWidth >= 340;
   // At narrow pane widths a 224px left-anchored menu overflows the pane's
   // overflow-hidden clip; centre it under its trigger instead. Wide layouts
-  // keep the original left alignment. The lane also collapses (icon-only
-  // Deep Research) so the + and Project triggers themselves stay reachable.
+  // keep the original left alignment, and the left tool group collapses to
+  // icon-only so the + and Project triggers themselves stay reachable.
   const menuNarrow = composerWidth < 420;
   const menuAlignClass = menuNarrow ? "left-1/2 -translate-x-1/2" : "left-0";
   const artifactGridCols =
@@ -1752,21 +1761,72 @@ export const HomeView: React.FC<HomeViewProps> = ({
         minHeightClass={showThread || compact ? "min-h-[48px]" : "min-h-[64px]"}
       />
 
-      {/* Subtle Plan badge when Plan Mode is active */}
-      {planMode && (
-        <div className="flex px-[12px] pb-[2px]">
-          <span
-            data-testid="plan-badge"
-            className="inline-flex items-center gap-[4px] rounded-full px-[8px] py-[2px] text-[11px] leading-[15px] font-medium"
-            style={{
-              backgroundColor: "var(--accent-soft)",
-              color: "var(--ink)",
-              border: "1px solid var(--accent)",
-            }}
-          >
-            <Target className="h-[11px] w-[11px]" strokeWidth={2} style={{ color: "var(--accent)" }} aria-hidden="true" />
-            Plan — draft first, execute on approval
-          </span>
+      {/* Active composer modes, always as one labelled, removable chip per
+          mode: no icon-only pills, and a mode can never be stuck on by
+          accident because the chip itself is the off switch. */}
+      {(deepResearch || planMode) && (
+        <div
+          data-testid="composer-mode-chips"
+          className="flex flex-wrap items-center gap-[6px] px-[12px] pb-[4px]"
+        >
+          {deepResearch && (
+            <span
+              data-testid="composer-mode-chip-research"
+              className="flex items-center gap-[6px] rounded-[999px] py-[2px] pl-[8px] pr-[3px] text-[11.5px] leading-[16px] font-medium"
+              style={{
+                backgroundColor: "var(--accent-soft)",
+                color: "var(--ink)",
+                border: "1px solid var(--accent)",
+              }}
+            >
+              <Sparkles
+                className="h-[12px] w-[12px] shrink-0"
+                strokeWidth={1.75}
+                style={{ color: "var(--accent)" }}
+                aria-hidden="true"
+              />
+              <span className="whitespace-nowrap">Research the web</span>
+              <button
+                type="button"
+                onClick={() => setDeepResearch(false)}
+                aria-label="Turn off web research"
+                title="Turn off web research"
+                data-testid="composer-mode-chip-research-remove"
+                className="kt-btn-icon flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full text-[12px] leading-[14px]"
+              >
+                ×
+              </button>
+            </span>
+          )}
+          {planMode && (
+            <span
+              data-testid="composer-mode-chip-plan"
+              className="flex items-center gap-[6px] rounded-[999px] py-[2px] pl-[8px] pr-[3px] text-[11.5px] leading-[16px] font-medium"
+              style={{
+                backgroundColor: "var(--accent-soft)",
+                color: "var(--ink)",
+                border: "1px solid var(--accent)",
+              }}
+            >
+              <Target
+                className="h-[12px] w-[12px] shrink-0"
+                strokeWidth={1.75}
+                style={{ color: "var(--accent)" }}
+                aria-hidden="true"
+              />
+              <span className="whitespace-nowrap">Make a plan first</span>
+              <button
+                type="button"
+                onClick={() => setPlanMode(false)}
+                aria-label="Turn off plan mode"
+                title="Turn off plan mode"
+                data-testid="composer-mode-chip-plan-remove"
+                className="kt-btn-icon flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full text-[12px] leading-[14px]"
+              >
+                ×
+              </button>
+            </span>
+          )}
         </div>
       )}
 
@@ -1895,97 +1955,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </div>
       )}
 
-      {/* Clean single-row tool lane */}
-      <div className="kt-composer-tools flex h-[44px] items-center justify-between gap-[8px] px-[10px]">
-        <div className="flex min-w-0 items-center gap-[4px]">
-          {/* Deep Research toggle pill (tool lane) */}
-          <button
-            type="button"
-            onClick={() => setDeepResearch((on) => !on)}
-            aria-pressed={deepResearch}
-            aria-label="Deep Research"
-            title="Deep Research: looks things up across the web, checks the sources, and writes a cited summary"
-            data-testid="deep-research-toggle"
-            className={`kt-transition flex h-[32px] items-center gap-[6px] rounded-[999px] text-[12px] leading-[16px] font-medium ${
-              deepResearchIconOnly
-                ? "w-[32px] shrink-0 justify-center px-0"
-                : "min-w-0 max-w-[180px] px-[10px]"
-            }`}
-            style={
-              deepResearch
-                ? {
-                    borderRadius: "var(--radius-pill, 999px)",
-                    backgroundColor: "var(--accent-soft)",
-                    color: "var(--ink)",
-                    border: "1px solid var(--accent)",
-                  }
-                : {
-                    borderRadius: "var(--radius-pill, 999px)",
-                    backgroundColor: "var(--surface-2)",
-                    color: "var(--muted)",
-                    border: "1px solid var(--border)",
-                  }
-            }
-          >
-            <Sparkles
-              className="h-[14px] w-[14px] shrink-0"
-              strokeWidth={1.75}
-              style={deepResearch ? { color: "var(--accent)" } : undefined}
-              aria-hidden="true"
-            />
-            {!deepResearchIconOnly && (
-              <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">
-                Deep Research
-              </span>
-            )}
-            {deepResearch && !deepResearchIconOnly && (
-              <Check className="h-[13px] w-[13px] shrink-0" strokeWidth={2} style={{ color: "var(--accent)" }} aria-hidden="true" />
-            )}
-          </button>
-          {/* Plan Mode toggle pill (tool lane) */}
-          <button
-            type="button"
-            onClick={() => setPlanMode((on) => !on)}
-            aria-pressed={planMode}
-            aria-label="Plan Mode"
-            title="Plan: Kotoba drafts a plan first — you approve it before anything runs"
-            data-testid="plan-mode-toggle"
-            className={`kt-transition flex h-[32px] items-center gap-[6px] rounded-[999px] text-[12px] leading-[16px] font-medium ${
-              deepResearchIconOnly
-                ? "w-[32px] shrink-0 justify-center px-0"
-                : "min-w-0 max-w-[140px] px-[10px]"
-            }`}
-            style={
-              planMode
-                ? {
-                    borderRadius: "var(--radius-pill, 999px)",
-                    backgroundColor: "var(--accent-soft)",
-                    color: "var(--ink)",
-                    border: "1px solid var(--accent)",
-                  }
-                : {
-                    borderRadius: "var(--radius-pill, 999px)",
-                    backgroundColor: "var(--surface-2)",
-                    color: "var(--muted)",
-                    border: "1px solid var(--border)",
-                  }
-            }
-          >
-            <Target
-              className="h-[14px] w-[14px] shrink-0"
-              strokeWidth={1.75}
-              style={planMode ? { color: "var(--accent)" } : undefined}
-              aria-hidden="true"
-            />
-            {!deepResearchIconOnly && (
-              <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">
-                Plan
-              </span>
-            )}
-            {planMode && !deepResearchIconOnly && (
-              <Check className="h-[13px] w-[13px] shrink-0" strokeWidth={2} style={{ color: "var(--accent)" }} aria-hidden="true" />
-            )}
-          </button>
+      {/* Clean single-row tool lane. Two groups only: compose tools on the
+          left, model + voice + send on the right. `min-w-0` on both and
+          `shrink-0` on the right group means the left group gives up its
+          labels first, so the model picker, mic and send never collide
+          with the + / Project triggers at 800x700 or 600x540. */}
+      <div className="kt-composer-tools flex h-[44px] min-w-0 items-center justify-between gap-[8px] px-[10px]">
+        <div className="flex min-w-0 flex-1 items-center gap-[4px]">
           <div className="relative shrink-0" ref={plusMenuRef} onBlur={plusMenu.onWrapperBlur}>
             <button
               ref={plusTriggerRef}
@@ -2073,6 +2049,66 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   />
                   <span>Open PDF</span>
                 </button>
+                <button
+                  {...plusMenu.getItemProps(3)}
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={deepResearch}
+                  aria-label="Research the web"
+                  data-testid="plus-research-mode"
+                  onClick={() => setDeepResearch((on) => !on)}
+                  title="Looks things up across the web, checks the sources, and writes a cited answer"
+                  className="kt-transition flex h-[32px] w-full items-center justify-between gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] leading-[18px] font-medium hover:bg-[var(--surface-hover)]"
+                  style={{ color: "var(--ink)" }}
+                >
+                  <span className="flex min-w-0 items-center gap-[8px]">
+                    <Sparkles
+                      className="h-4 w-4 shrink-0"
+                      strokeWidth={1.75}
+                      style={{ color: deepResearch ? "var(--accent)" : "var(--muted)" }}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">Research the web</span>
+                  </span>
+                  {deepResearch && (
+                    <Check
+                      className="h-[14px] w-[14px] shrink-0"
+                      strokeWidth={2}
+                      style={{ color: "var(--accent)" }}
+                      aria-hidden="true"
+                    />
+                  )}
+                </button>
+                <button
+                  {...plusMenu.getItemProps(4)}
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={planMode}
+                  aria-label="Make a plan first"
+                  data-testid="plus-plan-mode"
+                  onClick={() => setPlanMode((on) => !on)}
+                  title="Kotoba drafts a plan first — you approve it before anything runs"
+                  className="kt-transition flex h-[32px] w-full items-center justify-between gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] leading-[18px] font-medium hover:bg-[var(--surface-hover)]"
+                  style={{ color: "var(--ink)" }}
+                >
+                  <span className="flex min-w-0 items-center gap-[8px]">
+                    <Target
+                      className="h-4 w-4 shrink-0"
+                      strokeWidth={1.75}
+                      style={{ color: planMode ? "var(--accent)" : "var(--muted)" }}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">Make a plan first</span>
+                  </span>
+                  {planMode && (
+                    <Check
+                      className="h-[14px] w-[14px] shrink-0"
+                      strokeWidth={2}
+                      style={{ color: "var(--accent)" }}
+                      aria-hidden="true"
+                    />
+                  )}
+                </button>
                 <div
                   role="separator"
                   aria-orientation="horizontal"
@@ -2082,7 +2118,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 {studioMenuItems.map((item, studioIndex) => (
                   <button
                     key={item.kind}
-                    {...plusMenu.getItemProps(studioIndex + 3)}
+                    {...plusMenu.getItemProps(studioIndex + 5)}
                     type="button"
                     role="menuitem"
                     onClick={() => {
@@ -2214,7 +2250,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-[4px]">
+        <div className="flex min-w-0 shrink-0 items-center justify-end gap-[4px]">
+          {showContextRing && <ContextRing />}
           <ComposerTpsPill />
           <MemoModelPickerPopover
             onOpenProviders={onOpenProviders}
@@ -2306,6 +2343,23 @@ export const HomeView: React.FC<HomeViewProps> = ({
     </div>
   );
 
+  // Subtle elevation: the composer reads as a raised sheet above the paper
+  // background. The shadow lives on a wrapper rather than on
+  // `.ap-composer-port`, because that class owns its own focus-within ring in
+  // index.css and an inline shadow would override it.
+  const composerShell = (
+    <div
+      data-testid="composer-shell"
+      className="w-full rounded-[var(--radius-card,11px)]"
+      style={{
+        boxShadow:
+          "0 1px 2px color-mix(in srgb, var(--ink) 7%, transparent), 0 20px 42px -28px color-mix(in srgb, var(--ink) 30%, transparent)",
+      }}
+    >
+      {composerBlock}
+    </div>
+  );
+
   return (
     <main
       aria-label="Main workspace"
@@ -2365,7 +2419,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 compact ? "px-[14px] pb-[14px]" : "px-[28px] pb-[20px]"
               }`}
             >
-              {composerBlock}
+              {composerShell}
             </div>
           </>
         ) : compact ? (
@@ -2402,7 +2456,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 ))}
               </div>
             </div>
-            <div className={`shrink-0 ${showComposerWren ? "mt-[38px]" : "mt-[16px]"}`}>{composerBlock}</div>
+            <div className={`shrink-0 ${showComposerWren ? "mt-[38px]" : "mt-[16px]"}`}>{composerShell}</div>
           </div>
         ) : activeConversationId && messagesError ? (
           /* The transcript failed to load. Saying so (with a retry) is the
@@ -2473,7 +2527,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <div className="min-h-0 flex-1 overflow-y-auto">
             <div className="mx-auto flex w-full max-w-[740px] flex-col px-[28px] pb-[44px] pt-[64px]">
               <h1
-                className="inline-flex items-baseline gap-[5px] text-[34px] leading-[40px] font-bold tracking-[-0.03em]"
+                className="inline-flex items-baseline gap-[5px] text-[34px] leading-[40px] font-semibold tracking-[-0.025em]"
                 style={{ color: "var(--ink)" }}
               >
                 <span>{activeTheme.identity?.homeGreeting ?? "What can I help with?"}</span>
@@ -2625,7 +2679,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 </div>
               </div>
 
-              {composerBlock}
+              {composerShell}
 
               {/* Real-Content Artifact Folios */}
               {showArtifactsRow && (

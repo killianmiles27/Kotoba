@@ -65,7 +65,8 @@ export interface UseMenuKeyboardResult {
   closeWithFocusReturn: () => void;
 }
 
-const ITEM_SELECTOR = 'button[role="menuitem"], button[role="menuitemradio"]';
+const ITEM_SELECTOR =
+  'button[role="menuitem"], button[role="menuitemradio"], button[role="menuitemcheckbox"]';
 const PANEL_SELECTOR = '[role="menu"], [role="menubar"]';
 
 /**
