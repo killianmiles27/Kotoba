@@ -35,6 +35,13 @@ export interface StreamToolCall {
   result_summary: string | null;
 }
 
+/** Latest backend context-window telemetry reported for a turn. */
+export interface StreamContextUsage {
+  tokensUsed: number;
+  contextWindow: number;
+  compacted: boolean;
+}
+
 /** Authoritative turn-scoped state. Immutable: every reduce returns a new object when it changes. */
 export interface StreamTurnState {
   phase: StreamPhase;
@@ -47,6 +54,8 @@ export interface StreamTurnState {
   messageId: string | null;
   /** Backend-reported tokens/second on `done`, when provided. */
   tps: number | null;
+  /** Latest `context_usage` telemetry for this turn, when reported. */
+  contextUsage: StreamContextUsage | null;
 }
 
 /**
@@ -86,6 +95,13 @@ export type StreamReducerEvent =
     }
   | { type: "done"; tps?: number | null; messageId?: string | null }
   | { type: "error"; error: string; messageId?: string | null }
+  | {
+      type: "context_usage";
+      tokensUsed: number;
+      contextWindow: number;
+      compacted: boolean;
+      messageId?: string | null;
+    }
   /** The user pressed Stop (or the pane was torn down on purpose). */
   | { type: "cancel" };
 
@@ -133,6 +149,7 @@ export function createStreamTurn(messageId: string | null = null): StreamTurnSta
     error: null,
     messageId,
     tps: null,
+    contextUsage: null,
   };
 }
 
@@ -163,6 +180,9 @@ export function viewToTurnState(
     error: phase === "error" ? (view.error ?? null) : null,
     messageId: null,
     tps: null,
+    // The render view carries no telemetry; the store's `contextUsageByConv`
+    // map is authoritative and survives across turns.
+    contextUsage: null,
   };
 }
 
@@ -248,6 +268,17 @@ export function reduceStreamEvent(
         i === index ? { ...tool, result_summary: event.resultSummary } : tool,
       );
       return { ...state, toolCalls, messageId: sameMessageId(state, event.messageId) };
+    }
+    case "context_usage": {
+      return {
+        ...state,
+        contextUsage: {
+          tokensUsed: Math.max(0, Math.floor(event.tokensUsed) || 0),
+          contextWindow: Math.max(0, Math.floor(event.contextWindow) || 0),
+          compacted: Boolean(event.compacted),
+        },
+        messageId: sameMessageId(state, event.messageId),
+      };
     }
     case "done": {
       return {

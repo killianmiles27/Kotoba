@@ -85,6 +85,13 @@ const reducer = await loadTsModule("src/lib/streamReducer.ts");
 const { WREN_DEFAULT_THEME } = await loadTsModule("src/theme/builtinThemes.ts");
 const indexCss = fs.readFileSync(path.join(repoRoot, "src/index.css"), "utf8");
 
+// Read a single CSS rule body by exact selector (line-anchored).
+function cssRule(selector) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = indexCss.match(new RegExp(`(?:^|\\n)${escaped} \\{([^}]*)\\}`, "m"));
+  return match ? match[1] : null;
+}
+
 console.log(`Running Kotoba Frontend Property Tests (seed=0x${seed.toString(16)})`);
 
 // Property 1: Stream reducer terminal phases are strictly absorbing & cancel never sets red error
@@ -233,6 +240,133 @@ await runTest("prop_wren_and_airgap_static_guardrails", () => {
   ]) {
     assert.equal(fs.existsSync(path.join(repoRoot, dead)), false, `Dead/off-brand file still exists: ${dead}`);
   }
+});
+
+// Property 5: Studio fore-edge tab palettes are CSS-only, mode-aware & WCAG AA.
+await runTest("prop_studio_fore_edge_tab_palettes_wcag", () => {
+  const railSource = fs.readFileSync(path.join(repoRoot, "src/app/StudioTabRail.tsx"), "utf8");
+  const tabIds = ["chat", "doc", "slides", "sheet", "design", "whiteboard", "browser"];
+
+  assert.ok(!/style=\{\{/.test(railSource), "StudioTabRail must not style tabs inline");
+  assert.ok(!/backgroundColor/.test(railSource), "StudioTabRail must not hardcode tab fills");
+  assert.ok(railSource.includes("data-tab={tab.id}"), "StudioTabRail must expose data-tab per tab");
+  assert.ok(
+    railSource.includes('id: "browser", label: "Browser", shortcut: "Alt+6"'),
+    "Browser must keep Alt+6",
+  );
+  assert.ok(
+    railSource.includes('id: "whiteboard", label: "Board", shortcut: "Alt+7"'),
+    "Whiteboard (Board) must be Alt+7",
+  );
+  for (const id of tabIds) {
+    assert.ok(railSource.includes(`id: "${id}"`), `StudioTabRail is missing the ${id} tab`);
+  }
+
+  for (const mode of ["light", "dark"]) {
+    const pageBg = WREN_DEFAULT_THEME.tokens[mode].bg;
+    for (const id of tabIds) {
+      const prefix = mode === "light" ? "" : '\\[data-color-mode="dark"\\] ';
+      const rule = indexCss.match(
+        new RegExp(`^${prefix}\\.kt-fore-edge-tab\\[data-tab="${id}"\\] \\{([^}]*)\\}`, "m"),
+      );
+      assert.ok(rule, `${mode} ${id}: missing .kt-fore-edge-tab[data-tab] palette rule`);
+      const decl = Object.fromEntries(
+        Array.from(rule[1].matchAll(/--([\w-]+):\s*([^;]+);/g), ([, name, value]) => [name, value.trim()]),
+      );
+      for (const key of ["kt-tab-fill", "kt-tab-ink", "kt-tab-accent"]) {
+        assert.ok(decl[key], `${mode} ${id}: missing --${key}`);
+        assert.match(decl[key], /^#[0-9a-f]{6}$/i, `${mode} ${id}: --${key} must be a hex color`);
+      }
+      const labelRatio = contrastRatio(decl["kt-tab-fill"], decl["kt-tab-ink"]);
+      assert.ok(
+        labelRatio >= 4.5,
+        `${mode} ${id}: fore-edge tab ink contrast ${labelRatio.toFixed(2)} < 4.5`,
+      );
+      const activeRatio = contrastRatio(pageBg, decl["kt-tab-accent"]);
+      assert.ok(
+        activeRatio >= 4.5,
+        `${mode} ${id}: active tab ink contrast ${activeRatio.toFixed(2)} < 4.5`,
+      );
+    }
+  }
+
+  // Active tab joins the workspace sheet in the sheet background color.
+  const activeJoin = cssRule('.kt-fore-edge-tab[data-active="true"]');
+  assert.ok(activeJoin, "missing active fore-edge tab rule");
+  assert.ok(/background-color:\s*var\(--bg\)/.test(activeJoin), "active tab must join the sheet via --bg");
+  assert.ok(/color:\s*var\(--kt-tab-accent/.test(activeJoin), "active tab must use studio-tinted ink");
+});
+
+// Property 6: Window chrome, drag line, scrollbars, dark Docs paper & sidebar status.
+await runTest("prop_window_chrome_drag_line_scrollbars", () => {
+  const shell = cssRule(".kt-binder-shell");
+  assert.ok(shell, "missing .kt-binder-shell rule");
+  assert.ok(!/border-top/.test(shell), ".kt-binder-shell must not use a border-top accent strip");
+
+  const accentLine = cssRule(".kt-binder-shell::before");
+  assert.ok(accentLine, "missing .kt-binder-shell::before top accent line");
+  assert.ok(/position:\s*fixed/.test(accentLine), "top accent line must be fixed");
+  assert.ok(/pointer-events:\s*none/.test(accentLine), "top accent line must not block dragging");
+  assert.ok(/height:\s*3px/.test(accentLine), "top accent line must be 3px");
+  assert.ok(/z-index:\s*90/.test(accentLine), "top accent line must sit above the chrome");
+  assert.ok(
+    /background-color:\s*var\(--binder-board\)/.test(accentLine),
+    "top accent line must paint the active studio hue",
+  );
+
+  // Calm vertical rail: neutral track + a thin 3px binder spine on the edge.
+  const spineStart = indexCss.indexOf(".kt-fore-edge-rail::after");
+  assert.ok(spineStart > 0, "missing .kt-fore-edge-rail::after binder spine");
+  const spine = indexCss.slice(spineStart, indexCss.indexOf("}", spineStart) + 1);
+  assert.ok(/width:\s*3px/.test(spine), "vertical binder spine must be 3px");
+  assert.ok(
+    /background-color:\s*var\(--binder-board\)/.test(spine),
+    "vertical binder spine must paint the active studio hue",
+  );
+  const railStart = indexCss.lastIndexOf("@media (min-width: 900px)", spineStart);
+  const verticalRail = indexCss.slice(railStart, spineStart);
+  assert.ok(
+    /background-color:\s*var\(--rail-bg\)/.test(verticalRail),
+    "vertical rail track must be calm --rail-bg, not a solid binder gutter",
+  );
+
+  const caption = indexCss.match(/\.kt-caption-btn,\s*\.kt-caption-close \{([^}]*)\}/);
+  assert.ok(caption, "missing shared Windows caption button rule");
+  assert.ok(/width:\s*46px/.test(caption[1]), "caption buttons must be 46px wide");
+  assert.ok(/height:\s*38px/.test(caption[1]), "caption buttons must be 38px tall (flush to y=0)");
+  assert.ok(/min-height:\s*38px/.test(caption[1]), "caption buttons must keep a full 38px hit area");
+
+  const titlebar = fs.readFileSync(path.join(repoRoot, "src/app/Titlebar.tsx"), "utf8");
+  assert.ok(
+    !/artifacts\.length > 0/.test(titlebar),
+    "canToggleRightPane must not scan other chats' artifacts",
+  );
+  assert.ok(/lastRightPaneInActiveConv/.test(titlebar), "lastRightPane must be scoped to the active chat");
+  assert.ok(/shapeRendering="crispEdges"/.test(titlebar), "caption glyphs must opt into crisp pixel edges");
+  assert.ok(/viewBox="0 0 10 10"/.test(titlebar), "caption glyphs must be pixel-snapped 10x10 SVGs");
+
+  const scrollbar = cssRule("::-webkit-scrollbar");
+  assert.ok(scrollbar, "missing scrollbar rule");
+  assert.ok(/width:\s*6px/.test(scrollbar) && /height:\s*6px/.test(scrollbar), "scrollbars must be 6px");
+  const thumb = cssRule("::-webkit-scrollbar-thumb");
+  assert.ok(thumb, "missing scrollbar thumb rule");
+  assert.ok(/background-color:\s*transparent/.test(thumb), "scrollbar thumb must start transparent");
+  assert.ok(indexCss.includes(":hover::-webkit-scrollbar-thumb"), "scrollbar thumb must reveal on hover");
+
+  const sidebar = fs.readFileSync(path.join(repoRoot, "src/app/Sidebar.tsx"), "utf8");
+  assert.ok(
+    /const showSettingsActivity = isAiConnected && hasActiveSettings;/.test(sidebar),
+    "settings gear badge must be gated on a connected AI",
+  );
+  assert.ok(/\{showSettingsActivity &&/.test(sidebar), "settings gear badge must use the gated flag");
+
+  const docsDark = cssRule('[data-color-mode="dark"] [data-testid="docs-sheet"]:not(.ap-doc-paper)');
+  assert.ok(docsDark, "missing dark Docs paper override");
+  assert.ok(/#1a202c/.test(docsDark), "dark Docs paper must be calm slate #1a202c");
+  assert.ok(/#e6ebf4/.test(docsDark), "dark Docs paper ink must be #e6ebf4");
+  const trueExport = cssRule('[data-color-mode="dark"] [data-preview-mode="true-export"]');
+  assert.ok(trueExport, "missing true-export light paper override");
+  assert.ok(/background-color:\s*#faf9f5/.test(trueExport), "true-export previews must stay crisp light paper");
 });
 
 console.log(`All ${passed} frontend property & guardrail suites passed.`);

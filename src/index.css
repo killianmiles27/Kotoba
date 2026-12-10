@@ -11,9 +11,9 @@
 [data-color-mode="light"] {
   color-scheme: light;
 
-  --font-ui: "Golos Text", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --font-serif: "Literata", "Newsreader", "Iowan Old Style", Georgia, "Times New Roman", serif;
-  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+  --font-ui: "Plus Jakarta Sans Variable", "Plus Jakarta Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-serif: "Source Serif 4 Variable", "Source Serif 4", "Iowan Old Style", Georgia, "Times New Roman", serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
 
   /* Geometry — Tactile Binder Sheet */
   --radius-control: 7px;
@@ -110,34 +110,36 @@
 [data-color-mode="dark"] {
   color-scheme: dark;
 
-  --rail-bg: #0e121b;
-  --rail-surface: #161c29;
-  --rail-hover: #1b2232;
-  --rail-active: #222c42;
-  --rail-border: rgba(237, 242, 250, 0.09);
+  /* Night Slate Binder — widened elevation ladder. Token values mirror
+   * src/theme/builtinThemes.ts exactly (enforced by the property suite). */
+  --rail-bg: #0d111a;
+  --rail-surface: #161d2c;
+  --rail-hover: #1d2538;
+  --rail-active: #232c41;
+  --rail-border: rgba(226, 234, 250, 0.09);
   --rail-ink: #edf2fa;
   --rail-ink-secondary: #b4c0d4;
   --rail-muted: #8a99b2;
   --rail-accent: #6ea0ff;
 
-  --bg: #131722;
-  --bg-rail: #0e121b;
-  --bg-elevated: #181e2c;
-  --surface: #181e2c;
-  --surface-solid: #181e2c;
-  --surface-2: #20283a;
-  --surface-hover: #283248;
+  --bg: #131824;
+  --bg-rail: #0d111a;
+  --bg-elevated: #1d2538;
+  --surface: #1a2132;
+  --surface-solid: #1a2132;
+  --surface-2: #232c41;
+  --surface-hover: #2b3650;
   --accent-soft: rgba(110, 160, 255, 0.16);
 
-  --preview-paper: #181e2c;
+  --preview-paper: #1a2132;
   --preview-doc: rgba(45, 212, 191, 0.14);
   --preview-slides: rgba(245, 196, 67, 0.14);
   --preview-sheet: rgba(74, 222, 128, 0.14);
   --preview-design: rgba(167, 139, 250, 0.14);
   --preview-whiteboard: rgba(217, 142, 100, 0.14);
 
-  --border: #273042;
-  --border-strong: #3b4861;
+  --border: rgba(226, 234, 250, 0.09);
+  --border-strong: rgba(226, 234, 250, 0.17);
 
   --ink: #edf2fa;
   --ink-secondary: #b4c0d4;
@@ -155,38 +157,39 @@
   --presence-cyan: #2dd4bf;
   --presence-mint: #4ade80;
   --presence-soft: rgba(110, 160, 255, 0.16);
-  --presence-ink: #0e121b;
+  --presence-ink: #0d111a;
 
-  --studio-chat: #3b74f6;
-  --studio-doc: #14b8a6;
-  --studio-slides: #eab308;
-  --studio-sheet: #22c55e;
-  --studio-design: #8b5cf6;
-  --studio-whiteboard: #c2784e;
-  --studio-browser: #f97316;
+  --studio-chat: #4f83ff;
+  --studio-doc: #2dd4bf;
+  --studio-slides: #f5c443;
+  --studio-sheet: #4ade80;
+  --studio-design: #a78bfa;
+  --studio-whiteboard: #d98e64;
+  --studio-browser: #fb923c;
 
-  --binder-board: #1b3a7a;
-  --binder-board-deep: #122854;
+  --binder-board: #2f5fbf;
+  --binder-board-deep: #1b3a7a;
 
   --danger: #f07b6e;
   --danger-bg: rgba(240, 123, 110, 0.18);
   --success: #4ade80;
   --warning: #f5c443;
 
-  --code-bg: #0f141f;
+  --code-bg: #0d111a;
 
   --caption-close: #c42b1c;
   --caption-close-active: #a32316;
   --caption-close-ink: #ffffff;
 
   --canvas-grid: rgba(237, 242, 250, 0.08);
-  --composer-tools: #161c29;
+  --composer-tools: #161d2c;
   --composer-border-weight: 36%;
-  --doc-stage: #0f141f;
+  --doc-stage: #0d111a;
   --chat-scrim: none;
 
-  --shadow-floating: 0 1px 0 rgba(237, 242, 250, 0.05), 0 20px 40px -22px rgba(0, 0, 0, 0.78);
-  --shadow-sheet: 0 1px 0 rgba(237, 242, 250, 0.05);
+  /* Specular top rim: makes dark sheets read as lifted, lit cards. */
+  --shadow-floating: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 0 rgba(237, 242, 250, 0.05), 0 20px 40px -22px rgba(0, 0, 0, 0.78);
+  --shadow-sheet: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 0 rgba(237, 242, 250, 0.05);
   --modal-scrim: rgba(7, 10, 16, 0.72);
 }
 
@@ -199,101 +202,273 @@
 [data-studio="whiteboard"] { --binder-board: #8a4e2f; --accent-btn: #8a4e2f; --accent-btn-hover: #703e25; --accent-btn-active: #59311d; }
 [data-studio="browser"] { --binder-board: #ea580c; --accent-btn: #c2410c; --accent-btn-hover: #9a3412; --accent-btn-active: #7c2d12; }
 
-[data-color-mode="dark"] [data-studio="chat"] { --binder-board: #1c3d82; --accent-btn: #2558c4; --accent-btn-hover: #2e66dc; --accent-btn-active: #1e49a6; }
-[data-color-mode="dark"] [data-studio="doc"] { --binder-board: #0e4a47; --accent-btn: #0b7a72; --accent-btn-hover: #0d9488; --accent-btn-active: #09635c; }
-[data-color-mode="dark"] [data-studio="slides"] { --binder-board: #6b4e0b; --accent-btn: #9a6700; --accent-btn-hover: #b47a00; --accent-btn-active: #7d5300; }
-[data-color-mode="dark"] [data-studio="sheet"] { --binder-board: #124a28; --accent-btn: #15803d; --accent-btn-hover: #16a34a; --accent-btn-active: #166534; }
-[data-color-mode="dark"] [data-studio="design"] { --binder-board: #3d2278; --accent-btn: #6d28d9; --accent-btn-hover: #7c3aed; --accent-btn-active: #5b21b6; }
-[data-color-mode="dark"] [data-studio="whiteboard"] { --binder-board: #4a2b1a; --accent-btn: #8a4e2f; --accent-btn-hover: #a35e39; --accent-btn-active: #703e25; }
-[data-color-mode="dark"] [data-studio="browser"] { --binder-board: #732d0b; --accent-btn: #c2410c; --accent-btn-hover: #ea580c; --accent-btn-active: #9a3412; }
+[data-color-mode="dark"] [data-studio="chat"] { --binder-board: #2f5fbf; --accent-btn: #2558c4; --accent-btn-hover: #2e66dc; --accent-btn-active: #1e49a6; }
+[data-color-mode="dark"] [data-studio="doc"] { --binder-board: #0f6b64; --accent-btn: #0b7a72; --accent-btn-hover: #0d9488; --accent-btn-active: #09635c; }
+[data-color-mode="dark"] [data-studio="slides"] { --binder-board: #8a6508; --accent-btn: #9a6700; --accent-btn-hover: #b47a00; --accent-btn-active: #7d5300; }
+[data-color-mode="dark"] [data-studio="sheet"] { --binder-board: #166b3a; --accent-btn: #15803d; --accent-btn-hover: #16a34a; --accent-btn-active: #166534; }
+[data-color-mode="dark"] [data-studio="design"] { --binder-board: #4c2a9e; --accent-btn: #6d28d9; --accent-btn-hover: #7c3aed; --accent-btn-active: #5b21b6; }
+[data-color-mode="dark"] [data-studio="whiteboard"] { --binder-board: #6b3f26; --accent-btn: #8a4e2f; --accent-btn-hover: #a35e39; --accent-btn-active: #703e25; }
+[data-color-mode="dark"] [data-studio="browser"] { --binder-board: #a3440f; --accent-btn: #c2410c; --accent-btn-hover: #ea580c; --accent-btn-active: #9a3412; }
 
-/* Acetate Binder Perimeter & Stepped Fore-Edge Studio Tabs */
+/* Acetate Binder Perimeter — the 3px studio accent line is a fixed,
+ * pointer-transparent overlay (never a border) so the titlebar, the sidebar
+ * header and the Windows caption buttons all reach y = 0 and dragging right
+ * on the colored line still moves the window. */
 .kt-binder-shell {
-  border-top: 3px solid var(--binder-board);
-  transition: border-color 140ms cubic-bezier(0.2, 0.9, 0.3, 1);
+  position: relative;
 }
 
-/* Narrow viewport (<900px): compact horizontal color-coded bottom studio tab bar */
+.kt-binder-shell::before {
+  content: "";
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: 3px;
+  z-index: 90;
+  pointer-events: none;
+  background-color: var(--binder-board);
+  transition: background-color 140ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+/* Stepped Fore-Edge Studio Tabs — a calm neutral rail; the tabs carry the hue.
+ * < 900px: refined horizontal bottom bar. >= 900px: vertical right rail with a
+ * thin 3px binder spine down the window edge. */
 .kt-fore-edge-rail {
+  position: relative;
   display: flex;
   flex-direction: row;
   align-items: stretch;
   gap: 4px;
-  height: 36px;
+  height: 42px;
   flex-shrink: 0;
-  padding: 0 8px 4px 8px;
-  background: var(--binder-board);
-  border-top: 1px solid rgba(0, 0, 0, 0.14);
-  transition: background-color 140ms cubic-bezier(0.2, 0.9, 0.3, 1);
+  padding: 0 8px 5px 8px;
+  background-color: var(--rail-bg);
+  border-top: 1px solid var(--rail-border);
   z-index: 20;
   overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.kt-fore-edge-rail::-webkit-scrollbar {
+  display: none;
 }
 
 .kt-fore-edge-tab {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
   flex: 1 1 0;
   min-width: 0;
   padding: 0 8px;
-  border-radius: 0 0 6px 6px;
-  border: 1px solid rgba(0, 0, 0, 0.14);
-  border-top: none;
-  font-family: var(--font-mono);
-  font-size: 10px;
+  border-radius: var(--radius-control, 7px);
+  border: var(--kt-tab-edge-width, 1px) solid var(--kt-tab-edge, transparent);
+  font-family: var(--font-ui);
+  font-size: 11px;
   font-weight: 700;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.07em;
   text-transform: uppercase;
-  color: #ffffff;
+  color: var(--kt-tab-ink, var(--rail-ink));
+  background-color: var(--kt-tab-fill, var(--rail-surface));
   cursor: pointer;
-  transition: transform 110ms cubic-bezier(0.2, 0.9, 0.3, 1), background-color 110ms ease;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease,
+    border-color 120ms ease,
+    transform 110ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+/* The active-studio edge bar lives on the outer edge of the tab. */
+.kt-fore-edge-tab::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  inset-inline: 10px;
+  bottom: 2px;
+  height: 2px;
+  border-radius: var(--radius-pill, 999px);
+  background-color: transparent;
+  transition: background-color 120ms ease;
+}
+
+.kt-fore-edge-tab:hover {
+  transform: translateY(-1px);
 }
 
 .kt-fore-edge-tab[data-active="true"] {
-  background: var(--bg) !important;
-  color: var(--ink) !important;
-  border-color: var(--border-strong);
-  margin-top: -1px;
-  padding-top: 2px;
+  background-color: var(--bg);
+  color: var(--kt-tab-accent, var(--accent));
+  border-color: var(--border);
+}
+
+.kt-fore-edge-tab[data-active="true"]::after {
+  background-color: var(--kt-tab-accent, var(--accent));
+}
+
+.kt-fore-edge-tab:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Light-mode tab fills (WCAG AA >= 4.5:1 with their ink) */
+.kt-fore-edge-tab[data-tab="chat"] {
+  --kt-tab-fill: #2456b8;
+  --kt-tab-ink: #ffffff;
+  --kt-tab-accent: #2456b8;
+  --kt-tab-edge: rgba(0, 0, 0, 0.16);
+}
+.kt-fore-edge-tab[data-tab="doc"] {
+  --kt-tab-fill: #0b7a70;
+  --kt-tab-ink: #ffffff;
+  --kt-tab-accent: #0b7a70;
+  --kt-tab-edge: rgba(0, 0, 0, 0.16);
+}
+.kt-fore-edge-tab[data-tab="slides"] {
+  --kt-tab-fill: #d99b06;
+  --kt-tab-ink: #1a1404;
+  --kt-tab-accent: #8a5a00;
+  --kt-tab-edge: rgba(0, 0, 0, 0.16);
+}
+.kt-fore-edge-tab[data-tab="sheet"] {
+  --kt-tab-fill: #15803d;
+  --kt-tab-ink: #ffffff;
+  --kt-tab-accent: #166534;
+  --kt-tab-edge: rgba(0, 0, 0, 0.16);
+}
+.kt-fore-edge-tab[data-tab="design"] {
+  --kt-tab-fill: #6d28d9;
+  --kt-tab-ink: #ffffff;
+  --kt-tab-accent: #6d28d9;
+  --kt-tab-edge: rgba(0, 0, 0, 0.16);
+}
+.kt-fore-edge-tab[data-tab="whiteboard"] {
+  --kt-tab-fill: #8a4e2f;
+  --kt-tab-ink: #ffffff;
+  --kt-tab-accent: #8a4e2f;
+  --kt-tab-edge: rgba(0, 0, 0, 0.16);
+}
+.kt-fore-edge-tab[data-tab="browser"] {
+  --kt-tab-fill: #c2410c;
+  --kt-tab-ink: #ffffff;
+  --kt-tab-accent: #c2410c;
+  --kt-tab-edge: rgba(0, 0, 0, 0.16);
+}
+
+/* Dark-mode tabs: deep tinted enamel fills, crisp pastel ink and a 2px
+ * studio-hue edge so the stepped rail reads calm instead of neon. */
+[data-color-mode="dark"] .kt-fore-edge-tab {
+  --kt-tab-edge-width: 2px;
+}
+
+[data-color-mode="dark"] .kt-fore-edge-tab[data-tab="chat"] {
+  --kt-tab-fill: #1a2b4f;
+  --kt-tab-ink: #dce8ff;
+  --kt-tab-accent: #6ea0ff;
+  --kt-tab-edge: #2f5fbf;
+}
+[data-color-mode="dark"] .kt-fore-edge-tab[data-tab="doc"] {
+  --kt-tab-fill: #113538;
+  --kt-tab-ink: #a7f3ec;
+  --kt-tab-accent: #2dd4bf;
+  --kt-tab-edge: #0f6b64;
+}
+[data-color-mode="dark"] .kt-fore-edge-tab[data-tab="slides"] {
+  --kt-tab-fill: #3b2d0f;
+  --kt-tab-ink: #fde68a;
+  --kt-tab-accent: #f5c443;
+  --kt-tab-edge: #8a6508;
+}
+[data-color-mode="dark"] .kt-fore-edge-tab[data-tab="sheet"] {
+  --kt-tab-fill: #133622;
+  --kt-tab-ink: #bbf7d0;
+  --kt-tab-accent: #4ade80;
+  --kt-tab-edge: #166b3a;
+}
+[data-color-mode="dark"] .kt-fore-edge-tab[data-tab="design"] {
+  --kt-tab-fill: #2b1d4d;
+  --kt-tab-ink: #ddd6fe;
+  --kt-tab-accent: #a78bfa;
+  --kt-tab-edge: #4c2a9e;
+}
+[data-color-mode="dark"] .kt-fore-edge-tab[data-tab="whiteboard"] {
+  --kt-tab-fill: #3b2316;
+  --kt-tab-ink: #fed7aa;
+  --kt-tab-accent: #d98e64;
+  --kt-tab-edge: #6b3f26;
+}
+[data-color-mode="dark"] .kt-fore-edge-tab[data-tab="browser"] {
+  --kt-tab-fill: #402011;
+  --kt-tab-ink: #ffedd5;
+  --kt-tab-accent: #fb923c;
+  --kt-tab-edge: #a3440f;
+}
+
+[data-color-mode="dark"] .kt-fore-edge-tab[data-active="true"] {
+  background-color: var(--bg);
+  border-color: transparent;
 }
 
 @media (min-width: 900px) {
   .kt-fore-edge-rail {
     flex-direction: column;
-    align-items: flex-start;
+    align-items: flex-end;
     gap: 5px;
     height: auto;
     width: 34px;
-    padding: 46px 0 12px 0;
+    padding: 14px 0 14px 0;
+    background-color: var(--rail-bg);
     border-top: none;
-    border-left: 1px solid rgba(0, 0, 0, 0.14);
+    border-left: 1px solid var(--rail-border);
     overflow: visible;
+    scrollbar-width: auto;
+  }
+
+  /* Continuous 3px binder spine on the window edge; tabs step out of it. */
+  .kt-fore-edge-rail::after {
+    content: "";
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: 3px;
+    background-color: var(--binder-board);
+    pointer-events: none;
+    transition: background-color 140ms cubic-bezier(0.2, 0.9, 0.3, 1);
   }
 
   .kt-fore-edge-tab {
     writing-mode: vertical-rl;
     text-orientation: mixed;
     flex: 0 0 auto;
-    padding: 12px 0;
-    width: 28px;
-    margin-left: 3px;
-    border-radius: 0 7px 7px 0;
-    border: 1px solid rgba(0, 0, 0, 0.14);
-    border-left: none;
-    transition: transform 110ms cubic-bezier(0.2, 0.9, 0.3, 1), background-color 110ms ease, width 110ms ease;
+    width: calc(100% - 3px);
+    padding: 13px 0;
+    border-radius: 7px 0 0 7px;
+    border-right-width: 0;
+    font-size: 10px;
+    letter-spacing: 0.09em;
+    transition:
+      background-color 120ms ease,
+      color 120ms ease,
+      border-color 120ms ease,
+      width 110ms cubic-bezier(0.2, 0.9, 0.3, 1),
+      transform 110ms cubic-bezier(0.2, 0.9, 0.3, 1);
   }
 
-  .kt-fore-edge-tab:hover {
-    transform: translateX(2px);
+  .kt-fore-edge-tab::after {
+    inset-inline: auto;
+    right: 0;
+    top: 7px;
+    bottom: 7px;
+    width: 3px;
+    height: auto;
+    border-radius: 2px 0 0 2px;
+  }
+
+  .kt-fore-edge-tab:hover:not([data-active="true"]) {
+    transform: translateX(-2px);
   }
 
   .kt-fore-edge-tab[data-active="true"] {
-    width: 34px;
-    margin-top: 0;
+    width: 100%;
     margin-left: -1px;
-    padding-top: 12px;
-    padding-left: 3px;
-    box-shadow: 2px 2px 8px rgba(0, 0, 0, 0.14);
+    box-shadow: none;
   }
 }
 
@@ -579,14 +754,29 @@ select:focus-visible,
   border-color: var(--danger);
 }
 
-.kt-caption-btn {
+/* Windows 11 caption buttons — 46 x 38, flush to the top/right window edge
+ * (the 3px binder line is a pointer-transparent overlay, so the buttons keep
+ * their full 38px hit area and the window still drags on the colored line). */
+.kt-caption-btn,
+.kt-caption-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 46px;
   width: 46px;
-  height: 100%;
-  min-height: 36px;
+  height: 38px;
+  min-height: 38px;
+  padding: 0;
   border-radius: 0;
+  line-height: 0;
   color: var(--ink-secondary);
   background-color: transparent;
   transition: color 100ms ease-out, background-color 100ms ease-out;
+}
+.kt-caption-btn svg,
+.kt-caption-close svg {
+  display: block;
+  flex: 0 0 auto;
 }
 .kt-caption-btn:hover {
   background-color: var(--surface-hover);
@@ -599,16 +789,6 @@ select:focus-visible,
 .kt-caption-btn:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
-}
-
-.kt-caption-close {
-  width: 46px;
-  height: 100%;
-  min-height: 36px;
-  border-radius: 0;
-  color: var(--ink-secondary);
-  background-color: transparent;
-  transition: color 100ms ease-out, background-color 100ms ease-out;
 }
 .kt-caption-close:hover {
   background-color: var(--caption-close);
@@ -674,6 +854,17 @@ select:focus-visible,
 
 .ap-composer-port[data-streaming='true'] {
   border-color: var(--accent);
+}
+
+/* Dark specular top rim — cards, bubbles and the composer read as lifted sheets
+ * (the modal/popover equivalent rides on --shadow-floating). */
+[data-color-mode="dark"] .kt-artifact-card,
+[data-color-mode="dark"] .ap-composer-port,
+[data-color-mode="dark"] .ap-bubble {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), var(--shadow-sheet);
+}
+[data-color-mode="dark"] .ap-composer-port:focus-within {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), var(--shadow-floating), 0 0 0 2px var(--accent-soft);
 }
 
 .kt-wren-head,
@@ -803,10 +994,35 @@ select:focus-visible,
   color: var(--ink);
 }
 
-/* Custom Scrollbars */
+/* Dark Docs Studio — the themed sheet is calm slate paper, not a light-on-dark
+ * glare. Only the explicit true-export (print paper) preview stays #faf9f5. */
+[data-color-mode="dark"] [data-testid="docs-sheet"]:not(.ap-doc-paper) {
+  background-color: #1a202c !important;
+  border-color: rgba(226, 234, 250, 0.10) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 24px 52px -32px rgba(0, 0, 0, 0.85) !important;
+  --ink: #e6ebf4;
+  --ink-secondary: #c3ccd9;
+  --muted: #94a3b8;
+}
+
+[data-color-mode="dark"] .ap-doc-paper {
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.06), 0 32px 64px -34px rgba(0, 0, 0, 0.9) !important;
+}
+
+/* Explicit true-export previews always render crisp light print paper. */
+[data-preview-mode="true-export"],
+[data-color-mode="dark"] [data-preview-mode="true-export"] {
+  color-scheme: light !important;
+  background-color: #faf9f5 !important;
+  color: #23221f !important;
+  border-color: rgba(38, 36, 32, 0.14) !important;
+}
+
+/* Custom Scrollbars — thin 6px thumb, invisible until the scroller is hovered. */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
@@ -814,12 +1030,22 @@ select:focus-visible,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
-  border-radius: 4px;
+  background-color: transparent;
+  border-radius: var(--radius-pill, 999px);
+  background-clip: padding-box;
+  transition: background-color 120ms ease-out;
+}
+
+:hover::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--muted) 45%, transparent);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--muted);
+  background-color: var(--muted);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 @media (prefers-reduced-motion: reduce) {

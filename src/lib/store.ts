@@ -79,6 +79,8 @@ import {
   type Attachment,
   type SchedulerTaskDueEvent,
 } from "./ipc";
+import { compactConversation as ipcCompactConversation } from "./ipc/chat";
+import { resetBrowserSession as ipcResetBrowserSession } from "./ipc/workspace";
 import type {
   Artifact,
   ArtifactComment,
@@ -86,6 +88,7 @@ import type {
   Bootstrap,
   BrowserTab,
   ColorMode,
+  ContextUsageState,
   Conversation,
   CreateArtifactInput,
   CreateConversationInput,
@@ -158,6 +161,7 @@ interface KotobaState {
   messagesByConversation: Record<string, Message[]>;
   streamingByConversation: Record<string, StreamingState>;
   attachmentsByConversation: Record<string, Attachment[]>;
+  contextUsageByConv: Record<string, ContextUsageState>;
   selectedModelId: string | null;
   /* Persisted default model (settings key `defaultModelId`). */
   defaultModelId: string | null;
@@ -261,6 +265,7 @@ interface KotobaState {
   regenerateFromMessage: (conversationId: string, assistantMessageId: string) => Promise<void>;
   forkAtMessage: (conversationId: string, upToMessageId: string) => Promise<Conversation>;
   cancelStream: (conversationId: string) => Promise<void>;
+  compactConversation: (conversationId: string) => Promise<ContextUsageState>;
   setSelectedModel: (modelId: string | null) => void;
   setDefaultModel: (modelId: string | null) => Promise<void>;
   setSelectedEffort: (effort: Effort) => void;
@@ -535,8 +540,65 @@ function asColorMode(value: string | undefined): ColorMode {
   return (value ?? "").trim().toLowerCase() === "dark" ? "dark" : "light";
 }
 
-function asPreviewMode(value: string | undefined): PreviewMode {
-  return value === "themed" ? "themed" : "true_paper";
+function asPreviewMode(value: string | undefined): PreviewMode | null {
+  const v = (value ?? "").trim();
+  if (v === "themed") return "themed";
+  // `true_paper` is the persisted token for the true-export (light print
+  // paper) preview; accept the `true-export` spelling as an alias.
+  if (v === "true_paper" || v === "true-export") return "true_paper";
+  return null;
+}
+
+/**
+ * Studio preview default when the user has never saved a preference:
+ * `themed` (dark sheet) in dark mode, `true_paper` (true-export light
+ * paper) in light mode. Explicit toggles always win (see
+ * `previewModeExplicit`).
+ */
+function defaultPreviewMode(colorMode: ColorMode): PreviewMode {
+  return colorMode === "dark" ? "themed" : "true_paper";
+}
+
+/** True once the user has explicitly saved a preview preference. */
+let previewModeExplicit = false;
+
+/** Local-storage mirror key for the explicit preview preference. */
+const PREVIEW_MODE_STORAGE_KEY = "kotoba:previewMode";
+
+function readStoredPreviewModePreference(): PreviewMode | null {
+  try {
+    if (typeof window === "undefined") return null;
+    return asPreviewMode(window.localStorage.getItem(PREVIEW_MODE_STORAGE_KEY) ?? undefined);
+  } catch {
+    return null;
+  }
+}
+
+function storePreviewModePreference(mode: PreviewMode): void {
+  try {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(PREVIEW_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Storage unavailable — the backend setting below still persists it.
+  }
+}
+
+function resolvePreviewMode(
+  saved: string | undefined,
+  colorMode: ColorMode,
+  current: PreviewMode,
+): PreviewMode {
+  const parsed = asPreviewMode(saved);
+  if (parsed) {
+    previewModeExplicit = true;
+    return parsed;
+  }
+  const stored = readStoredPreviewModePreference();
+  if (stored) {
+    previewModeExplicit = true;
+    return stored;
+  }
+  return previewModeExplicit ? current : defaultPreviewMode(colorMode);
 }
 
 const DEFAULT_BROWSER_URL = "about:blank";
@@ -590,6 +652,47 @@ function persistSetting(key: string, value: string): void {
   });
 }
 
+/**
+ * Right-pane patch for starting on a (new) conversation: every chat starts
+ * clean. The open artifact survives only when it already belongs to the
+ * conversation being opened; PDF/browser/last-pane memory are always
+ * cleared so another chat's studio can never be hijacked.
+ */
+function cleanChatStartPatch(
+  s: Pick<KotobaState, "openArtifactId" | "artifacts">,
+  nextConversationId: string | null,
+): Pick<
+  KotobaState,
+  "openArtifactId" | "pdfOpen" | "browserOpen" | "browserTabs" | "browserActiveTabId" | "lastRightPane"
+> {
+  const open = s.openArtifactId ? s.artifacts.find((a) => a.id === s.openArtifactId) : null;
+  const keepOpen = Boolean(open && nextConversationId && open.conversation_id === nextConversationId);
+  return {
+    openArtifactId: keepOpen ? s.openArtifactId : null,
+    pdfOpen: false,
+    browserOpen: false,
+    browserTabs: [],
+    browserActiveTabId: "",
+    lastRightPane: null,
+  };
+}
+
+let pendingBrowserReset: Promise<void> = Promise.resolve();
+
+/** Await any in-flight browser session reset before opening a new WebView. */
+export function waitForBrowserReset(): Promise<void> {
+  return pendingBrowserReset;
+}
+
+/** Best-effort serialized browser-session reset (never throws to the caller). */
+function resetBrowserSessionBestEffort(): void {
+  pendingBrowserReset = pendingBrowserReset
+    .catch(() => {})
+    .then(() => ipcResetBrowserSession())
+    .then(() => undefined)
+    .catch(() => {});
+}
+
 function makeBrowserTab(url: string): BrowserTab {
   return { id: newBrowserTabId(), title: browserTabTitle(url), url };
 }
@@ -615,6 +718,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
   messagesByConversation: {},
   streamingByConversation: {},
   attachmentsByConversation: {},
+  contextUsageByConv: {},
   selectedModelId: null,
   defaultModelId: null,
   selectedEffort: "auto",
@@ -662,7 +766,11 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
       const theme = asTheme(bootstrap.settings["theme"]);
       const customThemes = parseCustomThemesJson(bootstrap.settings["customThemes"]);
       const colorMode = asColorMode(bootstrap.settings["colorMode"]);
-      const previewMode = asPreviewMode(bootstrap.settings["previewMode"]);
+      const previewMode = resolvePreviewMode(
+        bootstrap.settings["previewMode"],
+        colorMode,
+        get().previewMode,
+      );
       const rawDefaultModelId = bootstrap.settings["defaultModelId"]?.trim();
       const savedDefaultModelId = rawDefaultModelId ? rawDefaultModelId : null;
       const savedDefaultValid =
@@ -751,11 +859,12 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
       : currentSelectedValid
         ? s.selectedModelId
         : (s.models.find((m) => m.enabled)?.id ?? null);
+    const nextColorMode = asColorMode(settings["colorMode"]);
     set({
       theme: asTheme(settings["theme"]),
       customThemes: parseCustomThemesJson(settings["customThemes"]),
-      colorMode: asColorMode(settings["colorMode"]),
-      previewMode: asPreviewMode(settings["previewMode"]),
+      colorMode: nextColorMode,
+      previewMode: resolvePreviewMode(settings["previewMode"], nextColorMode, s.previewMode),
       showTps: "show_tps" in settings ? settings["show_tps"] === "true" : s.showTps,
       showComposerWren: "show_composer_wren" in settings
         ? settings["show_composer_wren"] === "true"
@@ -776,7 +885,10 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
     const patch: Partial<KotobaState> = {};
     if (s.theme !== theme) patch.theme = theme;
     if (mode && s.colorMode !== mode) patch.colorMode = mode;
-    if (patch.theme !== undefined || patch.colorMode !== undefined) set(patch);
+    // Until the user explicitly picks a preview, the default follows the
+    // mode: themed in dark, true-export (light paper) in light.
+    if (mode && !previewModeExplicit) patch.previewMode = defaultPreviewMode(mode);
+    if (patch.theme !== undefined || patch.colorMode !== undefined || patch.previewMode !== undefined) set(patch);
     persistSetting("theme", theme);
     if (mode) persistSetting("colorMode", mode);
     return Promise.resolve();
@@ -799,12 +911,17 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
   },
 
   setColorMode: (colorMode) => {
-    if (get().colorMode !== colorMode) set({ colorMode });
+    const patch: Partial<KotobaState> = {};
+    if (get().colorMode !== colorMode) patch.colorMode = colorMode;
+    if (!previewModeExplicit) patch.previewMode = defaultPreviewMode(colorMode);
+    if (Object.keys(patch).length > 0) set(patch);
     persistSetting("colorMode", colorMode);
     return Promise.resolve();
   },
 
   setPreviewMode: (mode) => {
+    previewModeExplicit = true;
+    storePreviewModePreference(mode);
     if (get().previewMode !== mode) set({ previewMode: mode });
     persistSetting("previewMode", mode);
     return Promise.resolve();
@@ -819,14 +936,33 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
 
   toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
 
-  setActiveConversation: (activeConversationId) => set({ activeConversationId }),
+  setActiveConversation: (activeConversationId) => {
+    const s = get();
+    // Switching chats starts clean: another chat's artifact/PDF/browser must
+    // never ride along. The open artifact survives only if it already
+    // belongs to the conversation being opened.
+    if (s.activeConversationId !== activeConversationId) {
+      const hadBrowserSession = s.browserOpen || s.browserTabs.length > 0;
+      set((st) => ({
+        activeConversationId,
+        ...cleanChatStartPatch(st, activeConversationId),
+      }));
+      if (hadBrowserSession) resetBrowserSessionBestEffort();
+      return;
+    }
+    set({ activeConversationId });
+  },
 
   newConversation: async (input) => {
     const conversation = await createConversation(input ?? {});
+    const stNow = get();
+    const hadBrowserSession = stNow.browserOpen || stNow.browserTabs.length > 0;
     set((s) => ({
       conversations: [conversation, ...s.conversations],
       activeConversationId: conversation.id,
+      ...cleanChatStartPatch(s, conversation.id),
     }));
+    if (hadBrowserSession) resetBrowserSessionBestEffort();
     return conversation;
   },
 
@@ -851,6 +987,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
       const { [id]: _messages, ...messagesByConversation } = s.messagesByConversation;
       const { [id]: _streaming, ...streamingByConversation } = s.streamingByConversation;
       const { [id]: _attachments, ...attachmentsByConversation } = s.attachmentsByConversation;
+      const { [id]: _usage, ...contextUsageByConv } = s.contextUsageByConv;
       return {
         conversations: s.conversations.filter((c) => c.id !== id),
         activeConversationId:
@@ -858,6 +995,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
         messagesByConversation,
         streamingByConversation,
         attachmentsByConversation,
+        contextUsageByConv,
       };
     });
   },
@@ -1121,6 +1259,28 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
     await cancelChatStream(conversationId);
   },
 
+  compactConversation: async (conversationId) => {
+    // Manual compaction (`compact_conversation`): the backend summarizes the
+    // persisted transcript, so refresh the ring from the returned telemetry and
+    // reload the (now shorter) thread when rows were actually compacted.
+    const result = await ipcCompactConversation(conversationId);
+    const usage: ContextUsageState = {
+      tokensUsed: Math.max(0, Math.floor(result.tokens_used) || 0),
+      contextWindow: Math.max(0, Math.floor(result.context_window) || 0),
+      compacted: Boolean(result.compacted),
+      updatedAt: Date.now(),
+    };
+    set((s) => ({
+      contextUsageByConv: { ...s.contextUsageByConv, [conversationId]: usage },
+    }));
+    if (result.messages_compacted > 0) {
+      await get()
+        .loadMessages(conversationId)
+        .catch((err) => console.warn("[compact] could not reload the thread", err));
+    }
+    return usage;
+  },
+
   setSelectedModel: (selectedModelId) => set({ selectedModelId }),
   setDefaultModel: (modelId) => {
     // Synchronous state update so every picker reflects the new default
@@ -1227,8 +1387,9 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
     const s = get();
     const last = s.lastRightPane;
     if (last?.type === "artifact") {
-      if (s.artifacts.some((a) => a.id === last.id)) {
-        s.openArtifact(last.id);
+      const match = s.artifacts.find((a) => a.id === last.id);
+      if (match && (!s.activeConversationId || match.conversation_id === s.activeConversationId)) {
+        s.openArtifact(match.id);
         return;
       }
     }
@@ -1241,10 +1402,6 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
       : null;
     if (convArtifact) {
       s.openArtifact(convArtifact.id);
-      return;
-    }
-    if (s.artifacts[0]) {
-      s.openArtifact(s.artifacts[0].id);
       return;
     }
     s.openBrowserPane();
@@ -1288,8 +1445,9 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
   },
 
   closeBrowserPane: () => {
-    set({ browserOpen: false });
+    set({ browserOpen: false, browserTabs: [], browserActiveTabId: "" });
     void hideBrowserWebview().catch(() => {});
+    resetBrowserSessionBestEffort();
   },
 
   navigateBrowserTab: (url) => {
@@ -1900,6 +2058,22 @@ function emptyStreamingState(): StreamingState {
   return toStreamingState(createStreamTurn(null));
 }
 
+/** Normalise + commit one conversation's context telemetry into the store. */
+function setContextUsage(
+  conversationId: string,
+  usage: { tokensUsed: number; contextWindow: number; compacted: boolean },
+): void {
+  const next: ContextUsageState = {
+    tokensUsed: Math.max(0, Math.floor(usage.tokensUsed) || 0),
+    contextWindow: Math.max(0, Math.floor(usage.contextWindow) || 0),
+    compacted: Boolean(usage.compacted),
+    updatedAt: Date.now(),
+  };
+  useKotobaStore.setState((s) => ({
+    contextUsageByConv: { ...s.contextUsageByConv, [conversationId]: next },
+  }));
+}
+
 /** Project the pure reducer's turn state into the render-facing store shape. */
 function toStreamingState(turn: StreamTurnState): StreamingState {
   return { ...turnToViewState(turn), phase: turn.phase };
@@ -2235,6 +2409,17 @@ function ensureStreamListener(): Promise<void> {
             ? reduceStreamEvent(turn, { type: "cancel" })
             : reduceStreamEvent(turn, { type: "error", error: raw, messageId: event.message_id }),
         );
+        return;
+      }
+      case "context_usage": {
+        // Live context-window telemetry (reported per round by the backend and
+        // whenever it auto-compacts). `contextUsageByConv` is the single source
+        // of truth for the composer's context ring, so it survives turn end.
+        setContextUsage(convId, {
+          tokensUsed: event.tokens_used,
+          contextWindow: event.context_window,
+          compacted: event.compacted,
+        });
         return;
       }
     }

@@ -5,5 +5,20 @@
       "maxFindings": 5,
       "maxChars": 8000
     }
+  },
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "side-tab",
+        "value": "*",
+        "files": [
+          "src/index.css"
+        ],
+        "createdAt": "2026-12-10T09:33:20.008Z",
+        "reason": "user confirmed: intentional 3px top colored studio accent line on .kt-binder-shell::before (Acetate Binder design)"
+      }
+    ]
   }
 }

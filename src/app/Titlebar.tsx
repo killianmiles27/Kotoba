@@ -79,8 +79,21 @@ export const Titlebar: React.FC<TitlebarProps> = ({
     activeConversationId &&
       artifacts.some((a) => a.conversation_id === activeConversationId),
   );
+  // lastRightPane is a memory of the last pane, not a pane of its own: only a
+  // remembered artifact that belongs to the ACTIVE conversation may enable the
+  // toggle. A stale pane from another chat (or a browser tab with no owner)
+  // must not promise a pane this conversation cannot reopen.
+  const lastRightPaneArtifact =
+    lastRightPane?.type === "artifact"
+      ? artifacts.find((a) => a.id === lastRightPane.id) ?? null
+      : null;
+  const lastRightPaneInActiveConv = Boolean(
+    lastRightPaneArtifact &&
+      activeConversationId &&
+      lastRightPaneArtifact.conversation_id === activeConversationId,
+  );
   const canToggleRightPane = Boolean(
-    hasRightPane || lastRightPane || convHasArtifacts || artifacts.length > 0,
+    hasRightPane || convHasArtifacts || lastRightPaneInActiveConv,
   );
 
   const [maximized, setMaximized] = useState(false);
@@ -327,10 +340,17 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             onClick={() => void handleMinimize()}
             aria-label="Minimize window"
             title="Minimize"
-            className="kt-caption-btn flex items-center justify-center"
+            className="kt-caption-btn"
           >
-            <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true">
-              <path d="M1.5 5.5h8" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+            <svg
+              width="10"
+              height="10"
+              viewBox="0 0 10 10"
+              fill="none"
+              shapeRendering="crispEdges"
+              aria-hidden="true"
+            >
+              <path d="M2 5h6" stroke="currentColor" strokeWidth="1" />
             </svg>
           </button>
           <button
@@ -338,16 +358,34 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             onClick={() => void handleToggleMaximize()}
             aria-label={maximized ? "Restore window" : "Maximize window"}
             title={maximized ? "Restore" : "Maximize"}
-            className="kt-caption-btn flex items-center justify-center"
+            className="kt-caption-btn"
           >
             {maximized ? (
-              <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true">
-                <rect x="1.75" y="3.25" width="6" height="6" rx="1" stroke="currentColor" strokeWidth="1.2" />
-                <path d="M3.5 3.25V2.25A1 1 0 0 1 4.5 1.25h4.25a1 1 0 0 1 1 1V6.5a1 1 0 0 1-1 1h-1" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+              <svg
+                width="10"
+                height="10"
+                viewBox="0 0 10 10"
+                fill="none"
+                shapeRendering="crispEdges"
+                aria-hidden="true"
+              >
+                <rect x="1.5" y="3.5" width="5" height="5" stroke="currentColor" strokeWidth="1" />
+                <path
+                  d="M3.5 3.5V2.5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-1"
+                  stroke="currentColor"
+                  strokeWidth="1"
+                />
               </svg>
             ) : (
-              <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true">
-                <rect x="1.75" y="1.75" width="7.5" height="7.5" rx="1.2" stroke="currentColor" strokeWidth="1.2" />
+              <svg
+                width="10"
+                height="10"
+                viewBox="0 0 10 10"
+                fill="none"
+                shapeRendering="crispEdges"
+                aria-hidden="true"
+              >
+                <rect x="1.5" y="1.5" width="7" height="7" stroke="currentColor" strokeWidth="1" />
               </svg>
             )}
           </button>
@@ -356,10 +394,10 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             onClick={() => void handleClose()}
             aria-label="Close window"
             title="Close"
-            className="kt-caption-close flex items-center justify-center"
+            className="kt-caption-close"
           >
-            <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true">
-              <path d="M2 2l7 7M9 2l-7 7" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+              <path d="M2 2l6 6M8 2l-6 6" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" />
             </svg>
           </button>
         </div>

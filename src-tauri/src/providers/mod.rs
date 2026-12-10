@@ -260,6 +260,21 @@ pub enum StreamEvent {
         tokens_in: u64,
         tokens_out: u64,
     },
+    /// Live context-window telemetry, emitted after every agent round and
+    /// whenever auto-compaction rewrites the prompt.
+    ///
+    /// `tokens_used` is the current prompt size estimate (provider-reported
+    /// prompt tokens when available, otherwise chars/4); `context_window` is
+    /// the effective window used for the compaction decision (the model row's
+    /// value or the local/cloud fallback); `compacted` is `true` when this
+    /// event reports a compaction pass rather than a plain round update.
+    ContextUsage {
+        conversation_id: String,
+        message_id: String,
+        tokens_used: u64,
+        context_window: u64,
+        compacted: bool,
+    },
     Done {
         conversation_id: String,
         message_id: String,

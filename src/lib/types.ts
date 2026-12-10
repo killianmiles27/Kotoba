@@ -203,7 +203,35 @@ export type StreamEvent =
       conversation_id: string;
       message_id: string;
       error: string;
+    }
+  | {
+      type: "context_usage";
+      conversation_id: string;
+      message_id: string;
+      tokens_used: number;
+      context_window: number;
+      compacted: boolean;
     };
+
+/**
+ * Live context-window telemetry for one conversation, as stored by the
+ * Zustand store (`contextUsageByConv`). Sourced from backend
+ * `context_usage` stream events and manual `compact_conversation` calls.
+ */
+export interface ContextUsageState {
+  tokensUsed: number;
+  contextWindow: number;
+  compacted: boolean;
+  updatedAt: number;
+}
+
+/** Result mirror of the Rust `compact_conversation` command (snake_case JSON). */
+export interface CompactConversationResult {
+  tokens_used: number;
+  context_window: number;
+  compacted: boolean;
+  messages_compacted: number;
+}
 
 // ---------------------------------------------------------------------------
 // M2: Artifacts CRUD / versions / comments / export / doc co-editing
