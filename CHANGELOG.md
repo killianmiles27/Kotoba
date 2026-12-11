@@ -4,6 +4,10 @@ All notable changes to Kotoba are recorded here, following [Keep a Changelog](ht
 
 ## [Unreleased]
 
+No unreleased changes recorded yet.
+
+## [1.0.2] — 2026-12-11
+
 - Added publisher signature and SHA-256 verification before Kotoba launches an update installer.
 - Improved keyboard navigation, focus visibility, and deletion confirmations in Settings and Studios.
 - Moved the Whiteboard engine out of the startup bundle and updated ZIP, SQLite, and YAML dependencies.
@@ -53,7 +57,8 @@ All notable changes to Kotoba are recorded here, following [Keep a Changelog](ht
 
 - Kotoba v0.1.0 — local-first desktop AI workspace with Built-in Local AI.
 
-[Unreleased]: https://github.com/killianmiles27/Kotoba/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/killianmiles27/Kotoba/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/killianmiles27/Kotoba/releases/tag/v1.0.2
 [1.0.1]: https://github.com/killianmiles27/Kotoba/releases/tag/v1.0.1
 [1.0.0]: https://github.com/killianmiles27/Kotoba/releases/tag/v1.0.0
 [0.1.8]: https://github.com/killianmiles27/Kotoba/releases/tag/v0.1.8
