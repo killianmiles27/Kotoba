@@ -1,10 +1,12 @@
+> **Historical reference.** This master spec predates the Kotoba name ("KanaDesk" codename) and describes an early target state. It is retained for context; the current product and design sources of truth are [`PRODUCT.md`](../../PRODUCT.md) and [`DESIGN.md`](../../DESIGN.md) at the repository root, and current shipped behaviour is described in the [README](../../README.md).
+
 # Master Engineering Specification — BYOK AI Cowork Desktop App
 
-> **Working Codename:** `KanaDesk` *(see [THEME_AND_IDENTITY.md](./THEME_AND_IDENTITY.md) for 15+ final naming & branding options before creating the GitHub repository)*  
+> **Working Codename:** `KanaDesk` *(see [THEME_AND_IDENTITY.md](../design/THEME_AND_IDENTITY.md) for 15+ final naming & branding options before creating the GitHub repository)*\
 > **Target Audience:** Everyday, non-technical Windows (and macOS/Linux) users who want the exact smoothness, polish, and productivity of the official Claude Desktop & ChatGPT apps — using **their own API keys or subscriptions** with zero lock-in.  
 > **Companion Documents:**
 > - [OPEN_SOURCE_BLUEPRINT.md](./OPEN_SOURCE_BLUEPRINT.md) — Deep repo analysis, license safety matrix, and exact borrow/adapt plan.
-> - [THEME_AND_IDENTITY.md](./THEME_AND_IDENTITY.md) — Name ideas, brand/logo concepts, visual themes, and the Reactive Contextual ASCII Background engine spec.
+> - [THEME_AND_IDENTITY.md](../design/THEME_AND_IDENTITY.md) — Name ideas, brand/logo concepts, visual themes, and the Reactive Contextual ASCII Background engine spec.
 > - [AGENT_UI_TESTING.md](./AGENT_UI_TESTING.md) — Token-efficient UI self-inspection, automated visual-bug linting, and E2E testing harness (no Computer Use required).
 
 ---

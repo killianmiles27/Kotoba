@@ -802,12 +802,13 @@ fn extract_pptx(bytes: &[u8]) -> Result<(String, Vec<IndexedSpan>), EvidenceErro
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     let mut slide_paths: Vec<String> = archive
         .file_names()
+        .filter_map(|name| name.ok())
         .filter(|name| {
             name.starts_with("ppt/slides/slide")
                 && name.ends_with(".xml")
                 && !name.contains("_rels")
         })
-        .map(str::to_string)
+        .map(|name| name.into_owned())
         .collect();
     slide_paths.sort_by_key(|path| {
         path.trim_start_matches("ppt/slides/slide")

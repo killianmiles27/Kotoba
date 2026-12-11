@@ -1642,6 +1642,7 @@ async function main() {
       assert((await page.textContent("body"))?.includes("bullet summaries (edited)"), "edited memory should show");
       const edited = page.getByTestId("memory-item").filter({ hasText: "bullet summaries (edited)" }).first();
       await edited.getByTestId("memory-delete-btn").click();
+      await edited.getByTestId("memory-delete-btn-confirm").click();
       await page.waitForTimeout(300);
       assert(!((await page.textContent("body"))?.includes("Fixture memory:")), "deleted memory should be gone");
       await closeSettings();
@@ -1670,6 +1671,7 @@ async function main() {
       await page.waitForTimeout(200);
       assert((await toggle.getAttribute("aria-checked")) === "true", "server should toggle on");
       await item.getByTestId("mcp-delete-btn").click();
+      await item.getByTestId("mcp-delete-btn-confirm").click();
       await page.waitForTimeout(300);
       assert(!((await page.textContent("body"))?.includes("Fixture MCP")), "deleted server should be gone");
       await closeSettings();
@@ -1707,6 +1709,7 @@ async function main() {
       assert(cmds.includes("set_scheduled_task_enabled"), "mock should log set_scheduled_task_enabled");
       assert(cmds.slice(cmdsBefore.length).includes("run_scheduled_task_now"), "mock should log run_scheduled_task_now");
       await item.getByTestId("scheduled-task-delete-btn").click();
+      await item.getByTestId("scheduled-task-delete-btn-confirm").click();
       await page.waitForTimeout(300);
       assert((await page.getByTestId("scheduled-task-item").filter({ hasText: "Fixture Daily" }).count()) === 0, "deleted task should be gone");
       await closeSettings();

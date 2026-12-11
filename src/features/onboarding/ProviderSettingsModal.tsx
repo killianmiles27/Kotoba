@@ -19,6 +19,7 @@ import { KotobaLogo } from "../../theme/KotobaLogo";
 import { ThemesPanel } from "./ThemesPanel";
 import { WebSearchPanel } from "./WebSearchPanel";
 import { useDialogFocus } from "../../lib/useDialogFocus";
+import { ConfirmDeleteButton } from "../../components/ConfirmDeleteButton";
 import { formatLocalAiGb, localAiSetupMessage, localAiTransferText } from "./localAiSetup";
 
 
@@ -940,9 +941,7 @@ const MemoryPanel: React.FC = () => {
                     <button type="button" onClick={() => { setEditingId(m.id); setEditContent(m.content); setEditCategory(m.category); setError(null); }} aria-label={`Edit memory ${m.content.slice(0, 24)}`} title="Edit" data-testid="memory-edit-btn" className="kt-btn-icon flex h-[26px] w-[26px] items-center justify-center">
                       <Pencil className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
                     </button>
-                    <button type="button" onClick={() => { void deleteMemory(m.id).catch((e: unknown) => setError(errMsg(e))); }} aria-label={`Delete memory ${m.content.slice(0, 24)}`} title="Delete" data-testid="memory-delete-btn" className="kt-btn-icon flex h-[26px] w-[26px] items-center justify-center hover:text-[var(--danger)]">
-                      <Trash2 className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
-                    </button>
+                    <ConfirmDeleteButton ariaLabel={`Delete memory ${m.content.slice(0, 24)}`} title="Delete" testId="memory-delete-btn" onConfirm={() => { void deleteMemory(m.id).catch((e: unknown) => setError(errMsg(e))); }} className="kt-btn-icon flex h-[26px] w-[26px] items-center justify-center hover:text-[var(--danger)]" />
                   </div>
                 </>
               )}
@@ -1090,9 +1089,7 @@ const McpPanel: React.FC = () => {
                       <span>{probing ? "Probing…" : "Probe Health"}</span>
                     </span>
                   </button>
-                  <button type="button" onClick={() => { void removeMcpServer(server.id).catch((e: unknown) => setError(errMsg(e))); }} aria-label={`Delete MCP server ${server.name}`} title="Delete" data-testid="mcp-delete-btn" className="kt-btn-icon flex h-[26px] w-[26px] items-center justify-center hover:text-[var(--danger)]">
-                    <Trash2 className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
-                  </button>
+                  <ConfirmDeleteButton ariaLabel={`Delete MCP server ${server.name}`} title="Delete" testId="mcp-delete-btn" onConfirm={() => { void removeMcpServer(server.id).catch((e: unknown) => setError(errMsg(e))); }} className="kt-btn-icon flex h-[26px] w-[26px] items-center justify-center hover:text-[var(--danger)]" />
                 </div>
               </div>
             );
@@ -1256,9 +1253,7 @@ const ScheduledPanel: React.FC = () => {
                     <span>{runningId === task.id ? "Running…" : "Run Now"}</span>
                   </span>
                 </button>
-                <button type="button" onClick={() => { void removeScheduledTask(task.id).catch((e: unknown) => setError(errMsg(e))); }} aria-label={`Delete scheduled task ${task.name}`} title="Delete" data-testid="scheduled-task-delete-btn" className="kt-btn-icon flex h-[26px] w-[26px] items-center justify-center hover:text-[var(--danger)]">
-                  <Trash2 className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
-                </button>
+                <ConfirmDeleteButton ariaLabel={`Delete scheduled task ${task.name}`} title="Delete" testId="scheduled-task-delete-btn" onConfirm={() => { void removeScheduledTask(task.id).catch((e: unknown) => setError(errMsg(e))); }} className="kt-btn-icon flex h-[26px] w-[26px] items-center justify-center hover:text-[var(--danger)]" />
               </div>
             </div>
           ))}

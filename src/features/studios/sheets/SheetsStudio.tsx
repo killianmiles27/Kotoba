@@ -39,6 +39,7 @@ import type { Artifact, ExportResult } from "../../../lib/types";
 import { openPathInDefaultApp } from "../../../lib/ipc";
 import { colIndexToLetter, evaluateGrid } from "./formulaEngine";
 import { AgentCursorOverlay } from "../../../components/AgentCursorOverlay";
+import { useMenuKeyboard } from "../../../app/useMenuKeyboard";
 
 interface SheetTab {
   name: string;
@@ -246,6 +247,11 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
   const [editing, setEditing] = useState<CellKey | null>(null);
   const [draft, setDraft] = useState("");
   const [saveState, setSaveState] = useState<SaveState>("idle");
+  // The selected-cell ring draws whether or not the grid has focus, so a
+  // focused grid and a blurred grid look identical (P1-3). Track focus on the
+  // scroll viewport and draw a frame there: it survives scrolling, unlike an
+  // outline on the (very wide) table element.
+  const [gridAreaFocused, setGridAreaFocused] = useState(false);
   const [toast, setToast] = useState<{ kind: "ok" | "error"; msg: string; detail?: string; path?: string } | null>(
     null,
   );
@@ -274,6 +280,17 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
   const editSourceRef = useRef<"grid" | "formula">("grid");
   const cancelRenameRef = useRef(false);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportTriggerRef = useRef<HTMLButtonElement | null>(null);
+  // APG menu-button behaviour (roving tabindex, arrows/typeahead, focus
+  // return) shared with the composer menus. The format menu hangs off the
+  // split button's chevron, not the primary "Export .xlsx" button.
+  const exportMenu = useMenuKeyboard({
+    open: exportOpen,
+    containerRef: exportMenuRef,
+    triggerRef: exportTriggerRef,
+    onRequestOpen: () => setExportOpen(true),
+    onRequestClose: () => setExportOpen(false),
+  });
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeSheet = sheets[Math.min(activeTabIdx, sheets.length - 1)] ?? sheets[0];
@@ -548,24 +565,6 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
     setExportOpen(false);
     setRenaming(null);
   }, [artifact.content_json, artifact.id, enqueueSave, selectCell]);
-
-  useEffect(() => {
-    if (!exportOpen) return;
-    const handlePointerDown = (event: PointerEvent) => {
-      if (exportMenuRef.current && !exportMenuRef.current.contains(event.target as Node)) {
-        setExportOpen(false);
-      }
-    };
-    const handleKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setExportOpen(false);
-    };
-    window.addEventListener("pointerdown", handlePointerDown);
-    window.addEventListener("keydown", handleKey);
-    return () => {
-      window.removeEventListener("pointerdown", handlePointerDown);
-      window.removeEventListener("keydown", handleKey);
-    };
-  }, [exportOpen]);
 
   const commitSheets = useCallback(
     (nextSheets: SheetTab[], record = true) => {
@@ -1147,7 +1146,7 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
             <ExternalLink className="h-[13px] w-[13px]" strokeWidth={2} aria-hidden="true" />
             <span>Open in Excel</span>
           </button>
-          <div ref={exportMenuRef} className="relative flex items-center">
+          <div ref={exportMenuRef} className="relative flex items-center" onBlur={exportMenu.onWrapperBlur}>
             <button
               type="button"
               onClick={() => void handleExport("xlsx")}
@@ -1161,10 +1160,13 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setExportOpen((open) => !open)}
+              ref={exportTriggerRef}
+              onClick={exportMenu.onTriggerClick}
+              onKeyDown={exportMenu.onTriggerKeyDown}
               aria-label="Choose export format"
               aria-haspopup="menu"
               aria-expanded={exportOpen}
+              aria-controls="sheets-export-menu"
               className="kt-btn-secondary flex h-[30px] w-[24px] items-center justify-center rounded-l-none rounded-r-[6px]"
               style={{ border: "1px solid var(--border-strong)", borderLeft: "none" }}
             >
@@ -1173,8 +1175,10 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
 
             {exportOpen && (
               <div
+                id="sheets-export-menu"
                 role="menu"
                 aria-label="Export formats"
+                onKeyDown={exportMenu.onMenuKeyDown}
                 className="absolute top-[32px] right-0 z-50 w-[228px] rounded-[6px] p-[4px]"
                 style={{
                   backgroundColor: "var(--surface-solid)",
@@ -1189,6 +1193,7 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
                   Export workbook
                 </div>
                 <button
+                  {...exportMenu.getItemProps(0)}
                   type="button"
                   role="menuitem"
                   onClick={() => {
@@ -1212,6 +1217,7 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
                   </span>
                 </button>
                 <button
+                  {...exportMenu.getItemProps(1)}
                   type="button"
                   role="menuitem"
                   onClick={() => {
@@ -1624,7 +1630,21 @@ export const SheetsStudio: React.FC<SheetsStudioProps> = ({
       <div
         className="relative min-h-0 flex-1 overflow-auto"
         data-preview-mode={previewMode}
-        style={{ backgroundColor: palette.containerBg }}
+        data-grid-focused={gridAreaFocused ? "true" : undefined}
+        onFocus={() => setGridAreaFocused(true)}
+        onBlur={(event) => {
+          const next = event.relatedTarget as Node | null;
+          if (!next || !event.currentTarget.contains(next)) setGridAreaFocused(false);
+        }}
+        style={{
+          backgroundColor: palette.containerBg,
+          // Focus frame for the grid viewport: the selected cell already has
+          // its own inset ring, so without this a focused and a blurred grid
+          // look identical to keyboard users. An inset outline (rather than a
+          // box-shadow) paints above scrolled cells and the sticky header.
+          outline: gridAreaFocused ? "2px solid var(--focus-ring)" : undefined,
+          outlineOffset: gridAreaFocused ? "-2px" : undefined,
+        }}
       >
         <AgentCursorOverlay
           active={

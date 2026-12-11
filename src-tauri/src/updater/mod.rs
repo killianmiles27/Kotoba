@@ -1,4 +1,6 @@
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub const GITHUB_REPO: &str = "killianmiles27/Kotoba";
@@ -14,6 +16,25 @@ pub const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 /// human-readable unit.
 const MIB: u64 = 1024 * 1024;
 
+/// Hard ceiling for a signed-asset manifest (`.sig.json`). Real manifests
+/// are a few hundred bytes; anything larger is not a manifest we produced.
+pub const MAX_UPDATE_MANIFEST_BYTES: u64 = 64 * 1024;
+
+/// Schema identifier every signed update manifest must carry. Bump only
+/// together with the signer (`scripts/sign-update-assets.mjs`) and the
+/// canonical message below.
+pub const UPDATE_MANIFEST_SCHEMA: &str = "kotoba-update/1";
+pub const UPDATE_MANIFEST_ALGORITHM: &str = "ed25519";
+
+/// Compile-time Ed25519 public key (raw 32-byte hex) trusted to sign update
+/// manifests. Supplied to release builds as the GitHub *variable*
+/// `KOTOBA_UPDATE_PUBLIC_KEY_HEX`; absent/empty in ordinary dev builds via
+/// `option_env!`, in which case automatic installation fails closed and
+/// updates fall back to the manual releases page.
+fn bundled_update_public_key_hex() -> &'static str {
+    option_env!("KOTOBA_UPDATE_PUBLIC_KEY_HEX").unwrap_or("")
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct UpdateInfo {
     pub current_version: String,
@@ -24,6 +45,17 @@ pub struct UpdateInfo {
     pub download_url: Option<String>,
     pub asset_name: Option<String>,
     pub published_at: Option<String>,
+    /// True only when the selected asset carries a manifest whose
+    /// Ed25519 signature verifies under the bundled public key for the
+    /// exact (version, asset, sha256) triple. `download_url` is present
+    /// only then; unsigned/unverifiable updates keep it `None` so the UI
+    /// offers the manual releases page instead of an automatic install.
+    #[serde(default)]
+    pub update_verified: bool,
+    /// Lowercase hex SHA-256 of the selected asset, taken from the
+    /// verified signed manifest. `None` unless `update_verified`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_sha256: Option<String>,
     /// Outcome of the last unattended install, reported once on the first
     /// successful update check after the installer ran. `None` when there is
     /// nothing to report.
@@ -116,10 +148,153 @@ struct Release {
     assets: Vec<Asset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Asset {
     name: String,
     browser_download_url: String,
+}
+
+/// Sidecar manifest (<asset name>.sig.json) produced by
+/// `scripts/sign-update-assets.mjs` at release-publish time. The signature
+/// covers the canonical message built from version/asset_name/sha256.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SignedAssetManifest {
+    pub schema: String,
+    pub algorithm: String,
+    pub version: String,
+    pub asset_name: String,
+    pub sha256: String,
+    pub signature: String,
+}
+
+/// Exact bytes the publisher signs. Changing this string invalidates every
+/// previously signed manifest (fail closed); the signer in Node builds the
+/// identical string. Ends with a trailing newline.
+pub fn canonical_signed_message(version: &str, asset_name: &str, sha256_hex: &str) -> String {
+    format!("KotobaUpdate/v1\n{version}\n{asset_name}\n{sha256_hex}\n")
+}
+
+/// Tag -> signed version (`v1.2.3` -> `1.2.3`). Rejects prerelease/build
+/// suffixes the signer would never emit.
+pub fn normalize_release_version(tag: &str) -> Option<String> {
+    let stripped = tag.strip_prefix('v').unwrap_or(tag);
+    if stripped.contains('+') || parse_semver(stripped).is_none() {
+        return None;
+    }
+    Some(stripped.to_owned())
+}
+
+/// Parse a raw 32-byte public key from hex. Fails closed (None) on empty,
+/// malformed, wrong-length, or all-zero input — an all-zero placeholder
+/// provisioned by mistake must never become a trust anchor.
+fn update_public_key_bytes_from_hex(raw: &str) -> Option<[u8; 32]> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 {
+        return None;
+    }
+    let decoded = hex::decode(trimmed).ok()?;
+    let bytes: [u8; 32] = decoded.try_into().ok()?;
+    if bytes.iter().all(|b| *b == 0) {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// The bundled publisher key, if this build was provisioned with a valid one.
+fn bundled_update_public_key() -> Option<VerifyingKey> {
+    let bytes = update_public_key_bytes_from_hex(bundled_update_public_key_hex())?;
+    VerifyingKey::from_bytes(&bytes).ok()
+}
+
+/// SHA-256 fields must be exactly 64 lowercase hex chars (the signer's
+/// output). Uppercase or short digests are rejected before verification.
+fn parse_lower_sha256_hex(raw: &str) -> Option<[u8; 32]> {
+    if raw.len() != 64 || raw != raw.to_ascii_lowercase() {
+        return None;
+    }
+    let decoded = hex::decode(raw).ok()?;
+    decoded.try_into().ok()
+}
+
+fn parse_signature_hex(raw: &str) -> Option<Signature> {
+    if raw.len() != 128 || raw != raw.to_ascii_lowercase() {
+        return None;
+    }
+    let decoded = hex::decode(raw).ok()?;
+    let bytes: [u8; 64] = decoded.try_into().ok()?;
+    Some(Signature::from_bytes(&bytes))
+}
+
+/// Verify only the cryptographic signature over a manifest's own fields.
+fn verify_manifest_signature(
+    manifest: &SignedAssetManifest,
+    public_key: &VerifyingKey,
+) -> Result<(), String> {
+    let signature = parse_signature_hex(&manifest.signature)
+        .ok_or_else(|| "signed update manifest has a malformed signature".to_string())?;
+    let message = canonical_signed_message(&manifest.version, &manifest.asset_name, &manifest.sha256);
+    public_key
+        .verify_strict(message.as_bytes(), &signature)
+        .map_err(|_| "signed update manifest signature verification failed".to_string())
+}
+
+/// Verify a manifest binds the backend-selected asset: schema/algorithm,
+/// exact expected version and asset name, well-formed lowercase digest,
+/// and a valid Ed25519 signature from the bundled publisher key.
+fn verify_signed_asset_manifest(
+    manifest: &SignedAssetManifest,
+    expected_version: &str,
+    expected_asset_name: &str,
+    public_key: &VerifyingKey,
+) -> Result<(), String> {
+    if manifest.schema != UPDATE_MANIFEST_SCHEMA {
+        return Err("signed update manifest has an unsupported schema".into());
+    }
+    if manifest.algorithm != UPDATE_MANIFEST_ALGORITHM {
+        return Err("signed update manifest has an unsupported algorithm".into());
+    }
+    if manifest.version != expected_version {
+        return Err("signed update manifest version does not match the selected release".into());
+    }
+    if manifest.asset_name != expected_asset_name {
+        return Err("signed update manifest asset does not match the selected asset".into());
+    }
+    if parse_lower_sha256_hex(&manifest.sha256).is_none() {
+        return Err("signed update manifest has a malformed sha256 digest".into());
+    }
+    if normalize_release_version(&manifest.version).is_none() {
+        return Err("signed update manifest has a malformed version".into());
+    }
+    verify_manifest_signature(manifest, public_key)
+}
+
+/// Sidecar name for a selected asset (`<asset>.sig.json`), matched exactly
+/// against the release's own asset list — never constructed into a URL.
+fn manifest_asset_name(asset_name: &str) -> String {
+    format!("{asset_name}.sig.json")
+}
+
+/// Plain installer filename gate for a backend-selected asset. Defense in
+/// depth: the name came from the release feed, but it must still never be
+/// able to steer a path or shell syntax.
+fn validate_installer_asset_name(asset_name: &str) -> Result<(), String> {
+    if asset_name.is_empty()
+        || asset_name == "."
+        || asset_name == ".."
+        || !asset_name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b' '))
+    {
+        return Err("Invalid installer filename".into());
+    }
+    let dummy = [Asset {
+        name: asset_name.to_owned(),
+        browser_download_url: String::new(),
+    }];
+    if select_asset(&dummy, std::env::consts::OS).is_none() {
+        return Err("Invalid installer type".into());
+    }
+    Ok(())
 }
 
 /// True when the running Windows executable lives inside a per-machine
@@ -230,17 +405,6 @@ pub fn take_last_install_result() -> Option<InstallResult> {
     take_install_result_from(&install_result_path())
 }
 
-/// Best-effort version extraction from a release asset name (for example
-/// `Kotoba_0.1.7_x64-setup.exe`), so the persisted result can say which build
-/// was installed.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-fn version_from_asset_name(asset_name: &str) -> Option<String> {
-    asset_name
-        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .find(|token| parse_semver(token).is_some())
-        .map(str::to_owned)
-}
-
 fn current_install_prefers_msi() -> bool {
     if cfg!(target_os = "windows") {
         std::env::current_exe()
@@ -315,7 +479,49 @@ fn valid_download_url(raw: &str) -> bool {
         )
 }
 
-pub async fn check_for_update() -> Result<UpdateInfo, String> {
+/// HTTP client for release-asset downloads (installer and manifest
+/// sidecar). Redirects are followed only to allow-listed HTTPS GitHub
+/// asset hosts and only where air-gap policy permits the target.
+fn build_update_download_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent("Kotoba-Updater/1.0")
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10
+                || !(valid_download_url(attempt.url().as_str())
+                    || (attempt.url().scheme() == "https"
+                        && attempt.url().host_str()
+                            == Some("release-assets.githubusercontent.com")
+                        && attempt.url().port().is_none()
+                        && attempt.url().username().is_empty()
+                        && attempt.url().password().is_none()))
+            {
+                return attempt.error("Unsafe update redirect");
+            }
+            match crate::providers::airgap::check_egress_allowed(attempt.url().as_str()) {
+                Ok(()) => attempt.follow(),
+                Err(error) => attempt.error(format!(
+                    "Update release download blocked by air-gap deployment policy: {error}"
+                )),
+            }
+        }))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// Backend-selected view of the latest stable release: the platform
+/// installer asset chosen here (and only here) plus its sidecar entry in
+/// the same release's asset list. The renderer never supplies either.
+struct LatestReleaseSelection {
+    tag_name: String,
+    version: String,
+    body: Option<String>,
+    html_url: String,
+    published_at: Option<String>,
+    asset: Option<Asset>,
+    manifest_asset: Option<Asset>,
+}
+
+async fn fetch_latest_release_selection() -> Result<LatestReleaseSelection, String> {
     let repo = std::env::var("KOTOBA_UPDATE_REPO").unwrap_or_else(|_| GITHUB_REPO.to_owned());
     let parts: Vec<_> = repo.split('/').collect();
     if parts.len() != 2
@@ -351,12 +557,130 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
     if release.draft || release.prerelease || parse_semver(&release.tag_name).is_none() {
         return Err("Latest release is not a stable version".into());
     }
-    let current_version = env!("CARGO_PKG_VERSION").to_owned();
+    let version = normalize_release_version(&release.tag_name)
+        .ok_or_else(|| "Latest release is not a stable version".to_string())?;
     let asset = select_asset_for_install(
         &release.assets,
         std::env::consts::OS,
         current_install_prefers_msi(),
-    );
+    )
+    .cloned();
+    let manifest_asset = asset.as_ref().and_then(|selected| {
+        let sidecar = manifest_asset_name(&selected.name);
+        release
+            .assets
+            .iter()
+            .find(|candidate| candidate.name == sidecar)
+            .cloned()
+    });
+    Ok(LatestReleaseSelection {
+        tag_name: release.tag_name,
+        version,
+        body: release.body,
+        html_url: release.html_url,
+        published_at: release.published_at,
+        asset,
+        manifest_asset,
+    })
+}
+
+/// Download a small manifest sidecar with a hard size ceiling. The URL is
+/// the sidecar asset's own `browser_download_url` from the release feed.
+async fn download_manifest_text(url: &str) -> Result<String, String> {
+    if !valid_download_url(url) {
+        return Err("Invalid update manifest URL".into());
+    }
+    crate::providers::airgap::check_egress_allowed(url)
+        .map_err(|error| update_egress_error("Update manifest download", error))?;
+    let client = build_update_download_client()?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    if let Some(total) = response.content_length() {
+        if total > MAX_UPDATE_MANIFEST_BYTES {
+            return Err("Update manifest exceeds the size ceiling; automatic install refused".into());
+        }
+    }
+    use futures_util::StreamExt;
+    let mut stream = response.bytes_stream();
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("update manifest download failed: {e}"))?;
+        if bytes.len() as u64 + chunk.len() as u64 > MAX_UPDATE_MANIFEST_BYTES {
+            return Err("Update manifest exceeds the size ceiling; automatic install refused".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|_| "Update manifest is not valid UTF-8".to_string())
+}
+
+/// Fetch and verify the signed manifest for a backend-selected asset.
+/// Every failure is an error: callers either get a verified manifest or
+/// no automatic install at all (fail closed).
+async fn fetch_and_verify_signed_manifest(
+    selection: &LatestReleaseSelection,
+    asset: &Asset,
+    public_key: &VerifyingKey,
+) -> Result<SignedAssetManifest, String> {
+    let sidecar = selection.manifest_asset.as_ref().ok_or_else(|| {
+        "no signed manifest for this update; automatic install refused".to_string()
+    })?;
+    if sidecar.name != manifest_asset_name(&asset.name) {
+        return Err("signed update manifest does not match the selected asset".into());
+    }
+    let text = download_manifest_text(&sidecar.browser_download_url).await?;
+    let manifest: SignedAssetManifest = serde_json::from_str(text.trim())
+        .map_err(|_| "signed update manifest is not valid JSON".to_string())?;
+    verify_signed_asset_manifest(&manifest, &selection.version, &asset.name, public_key)?;
+    Ok(manifest)
+}
+
+/// Verified manifest for the selected asset, resolving the bundled
+/// publisher key first. `None` (with a warning log) when this build has
+/// no valid key or verification fails — callers then fall back to the
+/// manual releases page rather than offering an automatic install.
+async fn verified_manifest_for(
+    selection: &LatestReleaseSelection,
+) -> Option<SignedAssetManifest> {
+    let asset = selection.asset.as_ref()?;
+    let public_key = match bundled_update_public_key() {
+        Some(key) => key,
+        None => {
+            tracing::warn!(
+                asset = %asset.name,
+                "update signing key is not provisioned in this build; automatic update unavailable"
+            );
+            return None;
+        }
+    };
+    match fetch_and_verify_signed_manifest(selection, asset, &public_key).await {
+        Ok(manifest) => Some(manifest),
+        Err(error) => {
+            tracing::warn!(asset = %asset.name, error = %error, "signed update manifest verification failed");
+            None
+        }
+    }
+}
+
+pub async fn check_for_update() -> Result<UpdateInfo, String> {
+    let selection = fetch_latest_release_selection().await?;
+    let current_version = env!("CARGO_PKG_VERSION").to_owned();
+    let update_available = is_newer_stable(&current_version, &selection.tag_name);
+    let asset = selection.asset.clone();
+    // Only a verified manifest earns a download URL. Unsigned or
+    // unverifiable releases (including builds from before signing was
+    // provisioned) report `update_available` with no URL, so the UI
+    // offers the manual releases page — never an automatic install.
+    let verified_manifest = if update_available && asset.is_some() {
+        verified_manifest_for(&selection).await
+    } else {
+        None
+    };
+    let update_verified = verified_manifest.is_some();
     // Report the previous unattended install exactly once. This runs only
     // after the release feed was read successfully, so a transient network
     // failure never swallows the persisted result.
@@ -383,14 +707,20 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
         }
     }
     Ok(UpdateInfo {
-        update_available: is_newer_stable(&current_version, &release.tag_name),
+        update_available,
         current_version,
-        latest_version: release.tag_name.clone(),
-        release_notes: release.body.unwrap_or_default(),
-        release_url: release.html_url,
-        download_url: asset.map(|a| a.browser_download_url.clone()),
+        latest_version: selection.tag_name.clone(),
+        release_notes: selection.body.clone().unwrap_or_default(),
+        release_url: selection.html_url.clone(),
+        download_url: if update_verified {
+            asset.as_ref().map(|a| a.browser_download_url.clone())
+        } else {
+            None
+        },
         asset_name: asset.map(|a| a.name.clone()),
-        published_at: release.published_at,
+        published_at: selection.published_at.clone(),
+        update_verified,
+        asset_sha256: verified_manifest.map(|m| m.sha256),
         last_install,
     })
 }
@@ -500,35 +830,55 @@ if ($outcome -ne 'succeeded') {{
     )
 }
 
-pub async fn download_and_launch_update(
-    app: &tauri::AppHandle,
-    download_url: &str,
-    asset_name: &str,
-) -> Result<String, String> {
+/// Download and launch the latest update, bound end-to-end by the
+/// signed manifest. The renderer supplies nothing: the asset is
+/// re-selected here from the latest stable release, its publisher
+/// signature is verified, the downloaded bytes are hashed while
+/// streaming, and the digest must match the signed manifest before
+/// any installer is launched. Every failure path deletes the partial
+/// download and launches nothing (fail closed).
+pub async fn download_and_launch_verified_update(app: &tauri::AppHandle) -> Result<String, String> {
     use tauri::Emitter;
+    static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _install_guard = INSTALL_LOCK
+        .try_lock()
+        .map_err(|_| "An update installation is already in progress".to_string())?;
+    let _ = app.emit(
+        "update://progress",
+        UpdateProgressEvent {
+            percent: 0.0,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            status: "Verifying signed update…".to_string(),
+        },
+    );
+    let selection = fetch_latest_release_selection().await?;
+    let current_version = env!("CARGO_PKG_VERSION").to_owned();
+    if !is_newer_stable(&current_version, &selection.tag_name) {
+        return Err("No newer stable update is available".into());
+    }
+    let asset = selection
+        .asset
+        .clone()
+        .ok_or_else(|| "No installer asset for this platform in the latest release".to_string())?;
+    validate_installer_asset_name(&asset.name)?;
+    let asset_name = asset.name.clone();
+    let download_url = asset.browser_download_url.clone();
+    let public_key = bundled_update_public_key().ok_or_else(|| {
+        "This Kotoba build was not provisioned with the update signing key; automatic updates are disabled. Download the update manually from the release page.".to_string()
+    })?;
+    let manifest =
+        fetch_and_verify_signed_manifest(&selection, &asset, &public_key)
+            .await
+            .map_err(|error| {
+                format!("{error}; automatic install refused — download the update manually from the release page")
+            })?;
     // The release asset is remote egress too: check it before opening a
     // client, emitting progress or writing a file.
-    crate::providers::airgap::check_egress_allowed(download_url)
+    crate::providers::airgap::check_egress_allowed(&download_url)
         .map_err(|error| update_egress_error("Update release download", error))?;
-    if !valid_download_url(download_url) {
+    if !valid_download_url(&download_url) {
         return Err("Invalid update download URL".into());
-    }
-    // Only permit a plain installer filename; never let a release control a path or shell syntax.
-    if asset_name.is_empty()
-        || asset_name == "."
-        || asset_name == ".."
-        || !asset_name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b' '))
-    {
-        return Err("Invalid installer filename".into());
-    }
-    let dummy = [Asset {
-        name: asset_name.to_owned(),
-        browser_download_url: String::new(),
-    }];
-    if select_asset(&dummy, std::env::consts::OS).is_none() {
-        return Err("Invalid installer type".into());
     }
     let _ = app.emit(
         "update://progress",
@@ -539,31 +889,9 @@ pub async fn download_and_launch_update(
             status: "Downloading update…".to_string(),
         },
     );
-    let client = reqwest::Client::builder()
-        .user_agent("Kotoba-Updater/1.0")
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 10
-                || !(valid_download_url(attempt.url().as_str())
-                    || (attempt.url().scheme() == "https"
-                        && attempt.url().host_str()
-                            == Some("release-assets.githubusercontent.com")
-                        && attempt.url().port().is_none()
-                        && attempt.url().username().is_empty()
-                        && attempt.url().password().is_none()))
-            {
-                return attempt.error("Unsafe update redirect");
-            }
-            match crate::providers::airgap::check_egress_allowed(attempt.url().as_str()) {
-                Ok(()) => attempt.follow(),
-                Err(error) => attempt.error(format!(
-                    "Update release download blocked by air-gap deployment policy: {error}"
-                )),
-            }
-        }))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = build_update_download_client()?;
     let response = client
-        .get(download_url)
+        .get(&download_url)
         .send()
         .await
         .map_err(|e| e.to_string())?
@@ -579,7 +907,7 @@ pub async fn download_and_launch_update(
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| format!("could not create the update download directory: {e}"))?;
-    let path = dir.join(Path::new(asset_name));
+    let path = dir.join(Path::new(&asset_name));
     let mut file = tokio::fs::File::create(&path)
         .await
         .map_err(|e| format!("could not create the update download file: {e}"))?;
@@ -587,6 +915,7 @@ pub async fn download_and_launch_update(
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
     let mut downloaded_bytes: u64 = 0;
+    let mut hasher = Sha256::new();
     let mut last_emit = std::time::Instant::now();
     let download: Result<(), String> = async {
         while let Some(chunk) = stream.next().await {
@@ -595,6 +924,7 @@ pub async fn download_and_launch_update(
             if downloaded_bytes > MAX_UPDATE_DOWNLOAD_BYTES {
                 return Err(oversized_download_error(downloaded_bytes));
             }
+            hasher.update(&bytes);
             file.write_all(&bytes)
                 .await
                 .map_err(|e| format!("could not write the update file: {e}"))?;
@@ -634,6 +964,27 @@ pub async fn download_and_launch_update(
         remove_partial_download(&dir).await;
         return Err(error);
     }
+    // Bind the bytes on disk to the signed manifest before launch: the
+    // streaming digest must equal the signed digest, and the publisher
+    // signature must verify over that computed digest.
+    let computed_sha256 = hex::encode(hasher.finalize());
+    if computed_sha256 != manifest.sha256 {
+        remove_partial_download(&dir).await;
+        return Err(
+            "Update verification failed: downloaded file does not match the signed manifest; installer was not launched. Download the update manually from the release page."
+                .into(),
+        );
+    }
+    let recomputed = SignedAssetManifest {
+        sha256: computed_sha256,
+        ..manifest.clone()
+    };
+    if let Err(error) = verify_manifest_signature(&recomputed, &public_key) {
+        remove_partial_download(&dir).await;
+        return Err(format!(
+            "Update verification failed: {error}; installer was not launched. Download the update manually from the release page."
+        ));
+    }
     let _ = app.emit(
         "update://progress",
         UpdateProgressEvent {
@@ -661,13 +1012,13 @@ pub async fn download_and_launch_update(
         let result_path = install_result_path();
         // A result from an older attempt must never be reported for this run.
         let _ = std::fs::remove_file(&result_path);
-        let version = version_from_asset_name(asset_name);
+        let version = Some(selection.version.clone());
         // Wait for the running Kotoba process to exit cleanly so the binary isn't locked,
         // run the matching installer silently in-place, persist the real exit status,
         // and relaunch only when the installer actually replaced this build.
         let ps_cmd = build_windows_installer_script(
             &path,
-            asset_name,
+            &asset_name,
             kind,
             relaunch_path.as_deref(),
             current_pid,
@@ -1089,6 +1440,8 @@ mod tests {
             download_url: None,
             asset_name: None,
             published_at: None,
+            update_verified: false,
+            asset_sha256: None,
             last_install: None,
         };
         let serialized = serde_json::to_value(&none).unwrap();
@@ -1105,6 +1458,8 @@ mod tests {
             download_url: None,
             asset_name: None,
             published_at: None,
+            update_verified: false,
+            asset_sha256: None,
             last_install: Some(result),
         };
         let serialized = serde_json::to_value(&reported).unwrap();
@@ -1123,26 +1478,115 @@ mod tests {
         });
         let parsed: UpdateInfo = serde_json::from_value(legacy).unwrap();
         assert!(parsed.last_install.is_none());
+        assert!(!parsed.update_verified);
+        assert!(parsed.asset_sha256.is_none());
+    }
+
+    // --- Signed-manifest verification (benign bytes only) ---
+    // Fixed test-only vector generated by the Node signer
+    // (`scripts/sign-update-assets.mjs`) from the seed [7u8; 32] over the
+    // benign bytes "Kotoba benign test installer bytes\n". It pins the
+    // Node <-> Rust Ed25519/canonical-message contract.
+    const TEST_PUBLIC_KEY_HEX: &str =
+        "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
+    const TEST_BENIGN_SHA256: &str =
+        "77e1db7fc4ca76fc47b3e14db78fdde3b10408c91031b4eafe6d58bdc7162ea2";
+    const TEST_SIGNATURE_HEX: &str = "6f63251224311f44b1bb52eece608830520344ac7929f867c7536a1319a99801a4736b7f399725437af088a67dae29746838c7dff05eec6cad58548fa3ff8100";
+    const TEST_ASSET: &str = "Kotoba_1.2.3_x64-setup.exe";
+
+    fn test_manifest() -> SignedAssetManifest {
+        SignedAssetManifest {
+            schema: UPDATE_MANIFEST_SCHEMA.into(),
+            algorithm: UPDATE_MANIFEST_ALGORITHM.into(),
+            version: "1.2.3".into(),
+            asset_name: TEST_ASSET.into(),
+            sha256: TEST_BENIGN_SHA256.into(),
+            signature: TEST_SIGNATURE_HEX.into(),
+        }
+    }
+
+    fn test_public_key() -> VerifyingKey {
+        let bytes = update_public_key_bytes_from_hex(TEST_PUBLIC_KEY_HEX).unwrap();
+        VerifyingKey::from_bytes(&bytes).unwrap()
     }
 
     #[test]
-    fn version_from_installer_asset_names() {
+    fn canonical_signed_message_is_exact() {
         assert_eq!(
-            version_from_asset_name("Kotoba_0.1.7_x64-setup.exe").as_deref(),
-            Some("0.1.7")
+            canonical_signed_message("1.2.3", TEST_ASSET, TEST_BENIGN_SHA256),
+            "KotobaUpdate/v1\n1.2.3\nKotoba_1.2.3_x64-setup.exe\n77e1db7fc4ca76fc47b3e14db78fdde3b10408c91031b4eafe6d58bdc7162ea2\n"
         );
+        assert_eq!(manifest_asset_name(TEST_ASSET), "Kotoba_1.2.3_x64-setup.exe.sig.json");
+        assert_eq!(normalize_release_version("v1.2.3").as_deref(), Some("1.2.3"));
+        assert_eq!(normalize_release_version("1.2.3").as_deref(), Some("1.2.3"));
+        assert_eq!(normalize_release_version("v1.2.3-beta.1"), None);
+        assert_eq!(normalize_release_version("v1.2.3+build"), None);
+    }
+
+    #[test]
+    fn sha256_of_benign_bytes_matches_signer_vector() {
+        let mut hasher = Sha256::new();
+        hasher.update(b"Kotoba benign test installer bytes\n");
+        assert_eq!(hex::encode(hasher.finalize()), TEST_BENIGN_SHA256);
+    }
+
+    #[test]
+    fn node_generated_signed_manifest_vector_verifies() {
+        let manifest = test_manifest();
+        verify_signed_asset_manifest(&manifest, "1.2.3", TEST_ASSET, &test_public_key())
+            .expect("Node-signed benign manifest must verify in Rust");
+        // The Rust signer half (test seed only) reproduces the identical
+        // public key and signature, pinning cross-implementation agreement.
+        use ed25519_dalek::{Signer, SigningKey};
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
         assert_eq!(
-            version_from_asset_name("Kotoba_0.1.7_x64_en-US.msi").as_deref(),
-            Some("0.1.7")
+            hex::encode(signing.verifying_key().to_bytes()),
+            TEST_PUBLIC_KEY_HEX
         );
-        assert_eq!(
-            version_from_asset_name("Kotoba-0.1.7-x86_64.dmg").as_deref(),
-            Some("0.1.7")
-        );
-        assert_eq!(
-            version_from_asset_name("kotoba_0.1.7_amd64.AppImage").as_deref(),
-            Some("0.1.7")
-        );
-        assert_eq!(version_from_asset_name("Kotoba_x64-setup.exe"), None);
+        let message = canonical_signed_message("1.2.3", TEST_ASSET, TEST_BENIGN_SHA256);
+        assert_eq!(hex::encode(signing.sign(message.as_bytes()).to_bytes()), TEST_SIGNATURE_HEX);
+    }
+
+    #[test]
+    fn signed_manifest_rejects_tampering_and_malformed_fields() {
+        let key = test_public_key();
+        let base = test_manifest();
+        let rejected = |mutate: &dyn Fn(&mut SignedAssetManifest), expected_version: &str, expected_asset: &str, key: &VerifyingKey| {
+            let mut manifest = base.clone();
+            mutate(&mut manifest);
+            verify_signed_asset_manifest(&manifest, expected_version, expected_asset, key).is_err()
+        };
+        // Tampered digest (still well-formed lowercase hex).
+        assert!(rejected(&|m| m.sha256 = "0".repeat(64), "1.2.3", TEST_ASSET, &key));
+        // Asset / version substitution, and expected-value mismatch.
+        assert!(rejected(&|m| m.asset_name = "Kotoba_1.2.3_x64_en-US.msi".into(), "1.2.3", TEST_ASSET, &key));
+        assert!(rejected(&|m| m.version = "1.2.4".into(), "1.2.3", TEST_ASSET, &key));
+        assert!(rejected(&|_| {}, "9.9.9", TEST_ASSET, &key));
+        assert!(rejected(&|_| {}, "1.2.3", "other-setup.exe", &key));
+        // Schema / algorithm confusion.
+        assert!(rejected(&|m| m.schema = "kotoba-update/0".into(), "1.2.3", TEST_ASSET, &key));
+        assert!(rejected(&|m| m.algorithm = "none".into(), "1.2.3", TEST_ASSET, &key));
+        // Malformed encodings: uppercase, short, and all-zero signature.
+        assert!(rejected(&|m| m.sha256 = m.sha256.to_uppercase(), "1.2.3", TEST_ASSET, &key));
+        assert!(rejected(&|m| m.signature = m.signature.to_uppercase(), "1.2.3", TEST_ASSET, &key));
+        assert!(rejected(&|m| m.signature = "00".repeat(64), "1.2.3", TEST_ASSET, &key));
+        assert!(rejected(&|m| m.signature.truncate(64), "1.2.3", TEST_ASSET, &key));
+        assert!(rejected(&|m| m.sha256 = "zz".repeat(32), "1.2.3", TEST_ASSET, &key));
+        // Wrong publisher key.
+        let wrong = VerifyingKey::from_bytes(&[9u8; 32]).unwrap();
+        assert!(rejected(&|_| {}, "1.2.3", TEST_ASSET, &wrong));
+    }
+
+    #[test]
+    fn update_public_key_hex_parsing_fails_closed() {
+        assert!(update_public_key_bytes_from_hex(TEST_PUBLIC_KEY_HEX).is_some());
+        assert!(update_public_key_bytes_from_hex(&TEST_PUBLIC_KEY_HEX.to_uppercase()).is_some());
+        assert_eq!(update_public_key_bytes_from_hex(""), None);
+        assert_eq!(update_public_key_bytes_from_hex(&"0".repeat(64)), None);
+        assert_eq!(update_public_key_bytes_from_hex(&TEST_PUBLIC_KEY_HEX[..63]), None);
+        assert_eq!(update_public_key_bytes_from_hex(&format!("{TEST_PUBLIC_KEY_HEX}0")), None);
+        assert_eq!(update_public_key_bytes_from_hex(&"zz".repeat(32)), None);
+        assert!(parse_lower_sha256_hex(&TEST_BENIGN_SHA256.to_uppercase()).is_none());
+        assert!(parse_lower_sha256_hex(TEST_BENIGN_SHA256).is_some());
     }
 }

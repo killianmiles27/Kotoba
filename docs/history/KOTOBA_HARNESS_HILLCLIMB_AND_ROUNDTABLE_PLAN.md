@@ -1,9 +1,11 @@
+> **Archived plan.** This hillclimb/roundtable playbook (written against the v0.1.4 baseline) is retained as history and no longer describes the current release. See the [changelog](../../CHANGELOG.md) for shipped changes.
+
 # Kotoba Pre-Finetune Harness Hillclimbing, Full Roundtable & Web/Browser Mastery Playbook
 
-> **Target Repository:** `C:\DEV\Kotoba-`  
+> **Target Repository:** this repository\
 > **Companion Specs:**  
-> - [KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md](file:///C:/DEV/finetuneoffice/KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md) — Core architecture, Studios, OS sandboxing, Policy/Audit, HIPAA/Defense/Enterprise hardening, and `kotoba-cli`.  
-> - [INKLING2_OFFICE_FINETUNE_PLAN.md](file:///C:/DEV/finetuneoffice/INKLING2_OFFICE_FINETUNE_PLAN.md) — Downstream Inkling-2-Mini fine-tuning plan (inherits every prompt, skill, tool, verifier, and trajectory forged here).  
+> - [KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md](./KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md) — Core architecture, Studios, OS sandboxing, Policy/Audit, HIPAA/Defense/Enterprise hardening, and `kotoba-cli`.\
+> - `INKLING2_OFFICE_FINETUNE_PLAN.md` (external plan, not tracked in this repository) — Downstream Inkling-2-Mini fine-tuning plan (inherits every prompt, skill, tool, verifier, and trajectory forged here).\
 > **Core Rule of This Phase:** **Do NOT modify model weights yet.** Apply the exact same scientific, backwards-from-gold-deliverable, blind-judged, iterative hillclimbing methodology we will later use for fine-tuning — but optimize **Kotoba itself** (system prompts, domain skills, custom tools, deterministic verifiers, studio renderers, keyless web research, and live browser control) so that **every model plugged into Kotoba** (stock `Inkling-2-Mini`, Qwen, Claude, GPT, Mistral, DeepSeek, Ollama) produces **genuinely human-grade, non-AI-slop, enterprise-caliber work**.
 
 ---
@@ -33,7 +35,7 @@ Kotoba must reconcile two audiences that most tools fail to combine:
 
 ## 2. Phase 0 — Mandatory Initial FULL Roundtable (6-Family Adversarial Product & Architecture Review)
 
-Before beginning implementation or hillclimbing, the orchestrating agent **MUST** run a **Full Roundtable** (`roundtable full`, following `C:/Users/Thepr/.herdr-workflow/coordination/ROUNDTABLE.md` and `C:/Users/Thepr/.gemini/config/skills/roundtable/SKILL.md`) over the frozen candidate (current `C:\DEV\Kotoba-` HEAD + [KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md](file:///C:/DEV/finetuneoffice/KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md) + this playbook).
+Before beginning implementation or hillclimbing, the orchestrating agent **MUST** run a **Full Roundtable** (`roundtable full`, following the local Herdr roundtable workflow and roundtable skill documents) over the frozen candidate (current repository HEAD + [KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md](./KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md) + this playbook).
 
 ### 2.1 Full Roundtable Seat Roster (6 Families — Never Self-Grade)
 
@@ -47,8 +49,8 @@ Before beginning implementation or hillclimbing, the orchestrating agent **MUST*
 | **Full +6** | Alibaba | `oracle-qwen4` | Local systems engineering (Rust/Tauri performance, lightweight local web/scraping stack, test coverage) |
 
 ### 2.2 Required Packet Sent to Every Full Roundtable Seat
-Launch all seats in one parallel batch (`hc run --bg --name rt-<seat> --cwd "C:\DEV\Kotoba-" <template> "<brief>"`; remember Codex TUI `oracle-sol` may need `hc keys <addr> Enter` 5–8s after launch). Every seat receives the exact same packet:
-1. **Repo & Frozen Spec Paths:** `C:\DEV\Kotoba-` (`HEAD` commit SHA), `KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md`, and `KOTOBA_HARNESS_HILLCLIMB_AND_ROUNDTABLE_PLAN.md`.
+Launch all seats in one parallel batch (`hc run --bg --name rt-<seat> --cwd "<repo-root>" <template> "<brief>"`; remember Codex TUI `oracle-sol` may need `hc keys <addr> Enter` 5–8s after launch). Every seat receives the exact same packet:
+1. **Repo & Frozen Spec Paths:** this repository (`HEAD` commit SHA), `KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md`, and `KOTOBA_HARNESS_HILLCLIMB_AND_ROUNDTABLE_PLAN.md`.
 2. **Product Scope Brief:** Section 1 above (Dual-Audience Office Suite + Hardened Work Harness).
 3. **Mandatory Questions Every Seat Must Answer (under 50 lines each):**
    - **ADD:** What critical capability, custom tool, prompt architecture, or UX pattern is missing?
@@ -59,7 +61,7 @@ Launch all seats in one parallel batch (`hc run --bg --name rt-<seat> --cwd "C:\
    - **VERDICT:** P0 / P1 / P2 findings with `file:line` references where applicable, reported via `hc send <orchestrator-id>`.
 
 ### 2.3 Full Roundtable Synthesis Output
-The orchestrator verifies every finding against `C:\DEV\Kotoba-`, merges duplicates by root cause, and writes `C:\DEV\Kotoba-\.herdr-evidence\FULL_ROUNDTABLE_SYNTHESIS.md` containing:
+The orchestrator verifies every finding against this repository, merges duplicates by root cause, and writes `.herdr-evidence/FULL_ROUNDTABLE_SYNTHESIS.md` containing:
 - **Consensus Table** (accepted into the build backlog immediately)
 - **Disagreement Table** (resolved by repo evidence or quick spike, or flagged open for the human operator)
 - **Cut / Simplify List** (explicitly pruned scope so Kotoba stays fast and delightful)
@@ -175,12 +177,12 @@ Give every model deterministic tools that eliminate LLM weaknesses:
 
 ## 6. Execution Sequence & Handoff to Fine-Tuning
 
-Execute in this exact order inside `C:\DEV\Kotoba-` (logging every round's scores, diffs, and Roundtable reports in `C:\DEV\Kotoba-\.herdr-evidence\`):
+Execute in this exact order inside this repository (logging every round's scores, diffs, and Roundtable reports in `.herdr-evidence/`):
 
 | Step | Action | Gate to Advance |
 |---|---|---|
-| **1. Initial Full Roundtable** | Run 6-family `roundtable full` on `C:\DEV\Kotoba-` + both specs + Section 1 scope. | `FULL_ROUNDTABLE_SYNTHESIS.md` approved; bloat pruned; backlog locked. |
-| **2. Core Harness & Studio Overhaul** | Execute prioritized milestones from [KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md](file:///C:/DEV/finetuneoffice/KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md) (modular kernel, skills, `kotoba-cli`, office fidelity, Deployment Profiles). | `cargo test`, `npm run typecheck`, `ui-qa audit`, and `kotoba-cli` green. |
+| **1. Initial Full Roundtable** | Run 6-family `roundtable full` on this repository + both specs + Section 1 scope. | `FULL_ROUNDTABLE_SYNTHESIS.md` approved; bloat pruned; backlog locked. |
+| **2. Core Harness & Studio Overhaul** | Execute prioritized milestones from [KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md](./KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md) (modular kernel, skills, `kotoba-cli`, office fidelity, Deployment Profiles). | `cargo test`, `npm run typecheck`, `ui-qa audit`, and `kotoba-cli` green. |
 | **3. Web & Live Browser Self-Research + Hillclimb** | Agent researches & plans Track A (local keyless web) + Track B (Live Browser), builds both benchmarks, runs baseline, hillclimbs with Small Roundtable each round. | Track A matches/beats paid APIs locally; Track B achieves 100%+ improvement over `v0.1.4`. |
 | **4. Prompt, Custom Tools & Anti-Slop Hillclimb** | Freeze 30–50 Reverse-Paper / Reverse-Deliverable gold tasks across all 16 sectors & US/UK/DE/EU; run `kotoba-cli` on stock `Inkling-2-Mini` + frontier control; iterate prompts, skills, custom tools, and studio templates with **Small Roundtable** every round. | Blind 3-family score plateaus high with zero AI-slop tells, 100% deterministic verifier pass, and crisp consumer-delight UX. |
-| **5. Freeze Harness v2 → Launch Inkling-2-Mini Fine-Tune** | Lock Kotoba v2 prompts, tool schemas, skills, and `kotoba-cli` trajectories; begin [INKLING2_OFFICE_FINETUNE_PLAN.md](file:///C:/DEV/finetuneoffice/INKLING2_OFFICE_FINETUNE_PLAN.md) with 100% train/serve parity. | Every trajectory collected during hillclimbing is immediately reusable as seed SFT/DPO data! |
+| **5. Freeze Harness v2 → Launch Inkling-2-Mini Fine-Tune** | Lock Kotoba v2 prompts, tool schemas, skills, and `kotoba-cli` trajectories; begin `INKLING2_OFFICE_FINETUNE_PLAN.md` (external plan, not tracked in this repository) with 100% train/serve parity. | Every trajectory collected during hillclimbing is immediately reusable as seed SFT/DPO data! |

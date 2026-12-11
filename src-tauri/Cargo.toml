@@ -32,7 +32,7 @@ tauri = { version = "2", features = ["unstable"] } # required for multi-webview 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -50,14 +50,15 @@ base64 = "0.22"
 sha2 = "0.10"
 rand = "0.8"
 url = "2"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 flate2 = "1"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
 regex = "1"
 aes-gcm = "0.10"
 clap = { version = "4", features = ["derive"] }
-serde_yaml = "0.9"
+# Maintained fork of deprecated serde_yaml (YAML org); drops unsafe-libyaml (RUSTSEC-2024-0449).
+yaml_serde = "0.10"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39.1"

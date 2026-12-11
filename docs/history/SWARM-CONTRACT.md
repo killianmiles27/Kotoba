@@ -1,6 +1,8 @@
+> **Archived process document.** This swarm contract governed the v0.1.4 → v2 work-harness wave and is retained as history.
+
 # Kotoba v2 Enterprise Agent Work Harness — SWARM CONTRACT
 
-> **Base Spec:** `C:\DEV\Kotoba-\KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md`
+> **Base Spec:** [`KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md`](./KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md)
 > **Non-Negotiable Rule:** Do **not** break existing working studios, Tauri IPC commands, or QA hooks (`scripts/ui-qa.mjs`). Evolve incrementally with zero regressions.
 > **Disjoint Ownership Rule:** Every worker edits **only** its assigned files in the ownership table below. Do NOT edit `Cargo.toml`, `src-tauri/src/lib.rs`, or any file owned by another unit. Do NOT spawn subagents or nested `hc` workers.
 

@@ -27,6 +27,7 @@ import {
 import { useKotobaStore } from "../../../lib/store";
 import type { Artifact } from "../../../lib/types";
 import { AgentCursorOverlay } from "../../../components/AgentCursorOverlay";
+import { useMenuKeyboard } from "../../../app/useMenuKeyboard";
 
 interface WhiteboardStudioProps {
   artifact: Artifact;
@@ -283,6 +284,16 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
   const sceneVersionRef = useRef<number>(getSceneVersion(initialBoard.elements));
   const lastSavedJsonRef = useRef<string>(JSON.stringify({ elements: initialBoard.elements }));
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportTriggerRef = useRef<HTMLButtonElement | null>(null);
+  // APG menu-button behaviour (roving tabindex, arrows/typeahead, focus
+  // return) shared with the composer menus.
+  const exportMenu = useMenuKeyboard({
+    open: exportOpen,
+    containerRef: exportMenuRef,
+    triggerRef: exportTriggerRef,
+    onRequestOpen: () => setExportOpen(true),
+    onRequestClose: () => setExportOpen(false),
+  });
   const syncedJsonRef = useRef<string>(artifact.content_json);
   const activeArtifactRef = useRef<string>(artifact.id);
 
@@ -382,24 +393,6 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
       apiRef.current?.updateScene({ elements: board.elements });
     }
   }, [artifact.content_json, artifact.id]);
-
-  useEffect(() => {
-    if (!exportOpen) return;
-    const handlePointerDown = (event: PointerEvent) => {
-      if (exportMenuRef.current && !exportMenuRef.current.contains(event.target as Node)) {
-        setExportOpen(false);
-      }
-    };
-    const handleKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setExportOpen(false);
-    };
-    window.addEventListener("pointerdown", handlePointerDown);
-    window.addEventListener("keydown", handleKey);
-    return () => {
-      window.removeEventListener("pointerdown", handlePointerDown);
-      window.removeEventListener("keydown", handleKey);
-    };
-  }, [exportOpen]);
 
   const handleFit = useCallback(() => {
     const api = apiRef.current;
@@ -655,13 +648,16 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
             <span className="hidden sm:inline">Fit</span>
           </button>
 
-          <div ref={exportMenuRef} className="relative flex items-center">
+          <div ref={exportMenuRef} className="relative flex items-center" onBlur={exportMenu.onWrapperBlur}>
             <button
               type="button"
-              onClick={() => setExportOpen((open) => !open)}
+              ref={exportTriggerRef}
+              onClick={exportMenu.onTriggerClick}
+              onKeyDown={exportMenu.onTriggerKeyDown}
               aria-label="Export whiteboard"
               aria-haspopup="menu"
               aria-expanded={exportOpen}
+              aria-controls="whiteboard-export-menu"
               className="kt-btn-secondary flex h-[28px] shrink-0 items-center gap-[6px] px-[8px] text-[12px] leading-[16px] font-medium whitespace-nowrap"
               style={{ border: "1px solid var(--border-strong)" }}
             >
@@ -672,8 +668,10 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
 
             {exportOpen && (
               <div
+                id="whiteboard-export-menu"
                 role="menu"
                 aria-label="Export formats"
+                onKeyDown={exportMenu.onMenuKeyDown}
                 className="absolute top-[32px] right-0 z-50 w-[248px] rounded-[6px] p-[4px]"
                 style={{
                   backgroundColor: "var(--surface-solid)",
@@ -688,6 +686,7 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
                   Export board
                 </div>
                 <button
+                  {...exportMenu.getItemProps(0)}
                   type="button"
                   role="menuitem"
                   onClick={() => void handleExportPng()}
@@ -708,6 +707,7 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
                   </span>
                 </button>
                 <button
+                  {...exportMenu.getItemProps(1)}
                   type="button"
                   role="menuitem"
                   onClick={() => void handleExportSvg()}
@@ -728,6 +728,7 @@ export const WhiteboardStudio: React.FC<WhiteboardStudioProps> = ({
                   </span>
                 </button>
                 <button
+                  {...exportMenu.getItemProps(2)}
                   type="button"
                   role="menuitem"
                   onClick={handleExportScene}

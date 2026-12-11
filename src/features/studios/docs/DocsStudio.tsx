@@ -34,6 +34,8 @@ import { useKotobaStore } from "../../../lib/store";
 import type { Artifact, ExportResult } from "../../../lib/types";
 import { openPathInDefaultApp } from "../../../lib/ipc";
 import { AgentCursorOverlay } from "../../../components/AgentCursorOverlay";
+import { ConfirmDeleteButton } from "../../../components/ConfirmDeleteButton";
+import { useMenuKeyboard } from "../../../app/useMenuKeyboard";
 
 type EditorMode = "editing" | "suggesting" | "viewing";
 
@@ -132,6 +134,9 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
   const [titleMenuOpen, setTitleMenuOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
+  // Title-menu Delete is two-step: first activation arms the item (menu
+  // stays open), second deletes. Reset whenever the menu closes.
+  const [confirmingTitleDelete, setConfirmingTitleDelete] = useState(false);
   // True while the header itself is narrower than 560px (e.g. an 800×700
   // split view): secondary actions collapse into the overflow menu so the
   // document title always keeps at least 120px of visible width.
@@ -160,9 +165,49 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
   const [presencePulse, setPresencePulse] = useState(false);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const titleTriggerRef = useRef<HTMLButtonElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportTriggerRef = useRef<HTMLButtonElement | null>(null);
   const overflowMenuRef = useRef<HTMLDivElement | null>(null);
   const overflowTriggerRef = useRef<HTMLButtonElement | null>(null);
+  // APG menu-button behaviour (roving tabindex, arrows/typeahead, focus
+  // return) shared with the composer menus. Menus are mutually exclusive.
+  const titleMenu = useMenuKeyboard({
+    open: titleMenuOpen,
+    containerRef: menuRef,
+    triggerRef: titleTriggerRef,
+    onRequestOpen: () => {
+      setTitleMenuOpen(true);
+      setExportMenuOpen(false);
+      setOverflowMenuOpen(false);
+    },
+    onRequestClose: () => {
+      setTitleMenuOpen(false);
+      setConfirmingTitleDelete(false);
+    },
+  });
+  const exportMenu = useMenuKeyboard({
+    open: exportMenuOpen,
+    containerRef: exportMenuRef,
+    triggerRef: exportTriggerRef,
+    onRequestOpen: () => {
+      setExportMenuOpen(true);
+      setTitleMenuOpen(false);
+      setOverflowMenuOpen(false);
+    },
+    onRequestClose: () => setExportMenuOpen(false),
+  });
+  const overflowMenu = useMenuKeyboard({
+    open: overflowMenuOpen,
+    containerRef: overflowMenuRef,
+    triggerRef: overflowTriggerRef,
+    onRequestOpen: () => {
+      setOverflowMenuOpen(true);
+      setTitleMenuOpen(false);
+      setExportMenuOpen(false);
+    },
+    onRequestClose: () => setOverflowMenuOpen(false),
+  });
   const headerRef = useRef<HTMLElement | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Newest edit per artifact, waiting out the debounce window. Keyed by id so
@@ -255,50 +300,20 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
   // Widening back past 560px (or switching documents) dismisses the overflow menu.
   useEffect(() => {
     if (!isNarrowHeader) setOverflowMenuOpen(false);
+    else setExportMenuOpen(false);
   }, [isNarrowHeader]);
 
   useEffect(() => {
     setOverflowMenuOpen(false);
   }, [artifact.id]);
 
+  // An armed Delete never survives the menu closing by any route (outside
+  // click, Escape, another item, doc switch), so a later re-open cannot
+  // delete on the first click.
   useEffect(() => {
-    if (!overflowMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (overflowMenuRef.current && !overflowMenuRef.current.contains(e.target as Node)) {
-        setOverflowMenuOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setOverflowMenuOpen(false);
-        overflowTriggerRef.current?.focus();
-      }
-    };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [overflowMenuOpen]);
+    if (!titleMenuOpen) setConfirmingTitleDelete(false);
+  }, [titleMenuOpen]);
 
-  useEffect(() => {
-    if (!exportMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
-        setExportMenuOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setExportMenuOpen(false);
-    };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [exportMenuOpen]);
 
   const comments = artifactComments[artifact.id] ?? [];
   const versions = artifactVersions[artifact.id] ?? [];
@@ -430,24 +445,6 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
     void loadArtifactComments(artifact.id);
     void loadArtifactVersions(artifact.id);
   }, [artifact.id, artifact.title, loadArtifactComments, loadArtifactVersions]);
-
-  useEffect(() => {
-    if (!titleMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setTitleMenuOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setTitleMenuOpen(false);
-    };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [titleMenuOpen]);
 
   const showToast = (msg: string, path?: string) => {
     setToast({ message: msg, path });
@@ -615,7 +612,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
           borderBottom: "1px solid var(--border)",
         }}
       >
-        <div className="relative flex min-w-0 items-center gap-[8px]" ref={menuRef}>
+        <div className="relative flex min-w-0 items-center gap-[8px]" ref={menuRef} onBlur={titleMenu.onWrapperBlur}>
           <FileText
             className="h-[18px] w-[18px] shrink-0"
             strokeWidth={1.75}
@@ -648,9 +645,13 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
           ) : (
             <button
               type="button"
-              onClick={() => setTitleMenuOpen((o) => !o)}
+              ref={titleTriggerRef}
+              onClick={titleMenu.onTriggerClick}
+              onKeyDown={titleMenu.onTriggerKeyDown}
               aria-label="Document options"
+              aria-haspopup="menu"
               aria-expanded={titleMenuOpen}
+              aria-controls="docs-title-menu"
               data-testid="doc-title-menu-trigger"
               className="kt-btn-secondary flex h-[28px] min-w-[120px] shrink-0 items-center gap-[4px] px-[6px] text-[14px] leading-[20px] font-semibold"
               style={{ color: "var(--ink)" }}
@@ -669,8 +670,10 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
 
           {titleMenuOpen && (
             <div
+              id="docs-title-menu"
               role="menu"
               aria-label="Document menu"
+              onKeyDown={titleMenu.onMenuKeyDown}
               className="absolute left-0 top-[34px] z-40 w-[224px] rounded-[6px] p-[4px]"
               style={{
                 backgroundColor: "var(--surface)",
@@ -685,6 +688,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                 Docs · {versions.length || 1} version{versions.length === 1 ? "" : "s"}
               </div>
               <button
+                {...titleMenu.getItemProps(0)}
                 type="button"
                 role="menuitem"
                 onClick={() => {
@@ -697,6 +701,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                 <span>Rename</span>
               </button>
               <button
+                {...titleMenu.getItemProps(1)}
                 type="button"
                 role="menuitem"
                 onClick={() => {
@@ -710,6 +715,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                 <span>Show all comments</span>
               </button>
               <button
+                {...titleMenu.getItemProps(2)}
                 type="button"
                 role="menuitem"
                 onClick={() => {
@@ -726,6 +732,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
               <div className="my-[4px] h-px" style={{ backgroundColor: "var(--border)" }} />
 
               <button
+                {...titleMenu.getItemProps(3)}
                 type="button"
                 role="menuitem"
                 onClick={() => void handleExport("docx")}
@@ -737,6 +744,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                 <span>Export Word (.docx)</span>
               </button>
               <button
+                {...titleMenu.getItemProps(4)}
                 type="button"
                 role="menuitem"
                 onClick={() => void handleExport("md")}
@@ -747,6 +755,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                 <span>Export Markdown (.md)</span>
               </button>
               <button
+                {...titleMenu.getItemProps(5)}
                 type="button"
                 role="menuitem"
                 onClick={() => void handleExport("pdf")}
@@ -760,6 +769,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
               <div className="my-[4px] h-px" style={{ backgroundColor: "var(--border)" }} />
 
               <button
+                {...titleMenu.getItemProps(6)}
                 type="button"
                 role="menuitem"
                 onClick={() => {
@@ -773,17 +783,28 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                 <span>Duplicate</span>
               </button>
               <button
+                {...titleMenu.getItemProps(7)}
                 type="button"
                 role="menuitem"
+                aria-label={confirmingTitleDelete ? `Confirm delete ${artifact.title}` : "Delete document"}
                 onClick={() => {
+                  if (!confirmingTitleDelete) {
+                    setConfirmingTitleDelete(true);
+                    return;
+                  }
                   setTitleMenuOpen(false);
+                  setConfirmingTitleDelete(false);
                   void removeArtifact(artifact.id);
                 }}
                 className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[4px] px-[8px] text-left text-[13px] leading-[18px] hover:bg-[var(--danger-bg)]"
-                style={{ color: "var(--danger)" }}
+                style={{
+                  color: "var(--danger)",
+                  backgroundColor: confirmingTitleDelete ? "var(--danger-bg)" : undefined,
+                  fontWeight: confirmingTitleDelete ? 600 : undefined,
+                }}
               >
                 <Trash2 className="h-[14px] w-[14px]" strokeWidth={1.75} />
-                <span>Delete</span>
+                <span>{confirmingTitleDelete ? "Confirm delete?" : "Delete"}</span>
               </button>
             </div>
           )}
@@ -794,13 +815,15 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
           {/* Narrow pane (<560px): secondary actions collapse into this
               overflow menu so the title keeps ≥120px in split view. */}
           {isNarrowHeader && (
-            <div className="relative" ref={overflowMenuRef}>
+            <div className="relative" ref={overflowMenuRef} onBlur={overflowMenu.onWrapperBlur}>
               <button
                 type="button"
                 ref={overflowTriggerRef}
-                onClick={() => setOverflowMenuOpen((o) => !o)}
+                onClick={overflowMenu.onTriggerClick}
+                onKeyDown={overflowMenu.onTriggerKeyDown}
                 aria-expanded={overflowMenuOpen}
                 aria-haspopup="menu"
+                aria-controls="docs-overflow-menu"
                 aria-label="More document actions"
                 data-testid="docs-overflow-menu-btn"
                 title="More actions"
@@ -810,8 +833,10 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
               </button>
               {overflowMenuOpen && (
                 <div
+                  id="docs-overflow-menu"
                   role="menu"
                   aria-label="More document actions"
+                  onKeyDown={overflowMenu.onMenuKeyDown}
                   className="absolute right-0 top-[34px] z-40 w-[224px] rounded-[8px] p-[4px]"
                   style={{
                     backgroundColor: "var(--surface-solid)",
@@ -820,6 +845,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                   }}
                 >
                   <button
+                    {...overflowMenu.getItemProps(0)}
                     type="button"
                     role="menuitem"
                     onClick={() => void handleOpenInWord()}
@@ -839,6 +865,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                     Export
                   </div>
                   <button
+                    {...overflowMenu.getItemProps(1)}
                     type="button"
                     role="menuitem"
                     onClick={() => void handleExport("docx")}
@@ -849,6 +876,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                     <span>Word (.docx)</span>
                   </button>
                   <button
+                    {...overflowMenu.getItemProps(2)}
                     type="button"
                     role="menuitem"
                     onClick={() => void handleExport("md")}
@@ -859,6 +887,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                     <span>Markdown (.md)</span>
                   </button>
                   <button
+                    {...overflowMenu.getItemProps(3)}
                     type="button"
                     role="menuitem"
                     onClick={() => void handleExport("pdf")}
@@ -870,6 +899,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                     <span>PDF (.pdf)</span>
                   </button>
                   <button
+                    {...overflowMenu.getItemProps(4)}
                     type="button"
                     role="menuitem"
                     onClick={() => void handleExport("html")}
@@ -882,6 +912,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
 
                   <div className="my-[4px] h-px" style={{ backgroundColor: "var(--border)" }} />
                   <button
+                    {...overflowMenu.getItemProps(5)}
                     type="button"
                     role="menuitem"
                     aria-pressed={rightDrawer === "versions"}
@@ -921,12 +952,15 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
           )}
 
           {!isNarrowHeader && (
-          <div className="relative" ref={exportMenuRef}>
+          <div className="relative" ref={exportMenuRef} onBlur={exportMenu.onWrapperBlur}>
             <button
               type="button"
-              onClick={() => setExportMenuOpen((o) => !o)}
+              ref={exportTriggerRef}
+              onClick={exportMenu.onTriggerClick}
+              onKeyDown={exportMenu.onTriggerKeyDown}
               aria-expanded={exportMenuOpen}
               aria-haspopup="menu"
+              aria-controls="docs-export-menu"
               data-testid="docs-export-menu-btn"
               title="Export document"
               className="kt-btn-secondary flex h-[28px] items-center gap-[5px] px-[9px] text-[12px] leading-[16px] font-medium"
@@ -938,8 +972,10 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
             </button>
             {exportMenuOpen && (
               <div
+                id="docs-export-menu"
                 role="menu"
                 aria-label="Export document formats"
+                onKeyDown={exportMenu.onMenuKeyDown}
                 className="absolute right-0 top-[34px] z-40 w-[200px] rounded-[8px] p-[4px]"
                 style={{
                   backgroundColor: "var(--surface-solid)",
@@ -948,6 +984,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                 }}
               >
                 <button
+                  {...exportMenu.getItemProps(0)}
                   type="button"
                   role="menuitem"
                   onClick={() => {
@@ -961,6 +998,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                   <span>Word (.docx)</span>
                 </button>
                 <button
+                  {...exportMenu.getItemProps(1)}
                   type="button"
                   role="menuitem"
                   onClick={() => {
@@ -974,6 +1012,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                   <span>Markdown (.md)</span>
                 </button>
                 <button
+                  {...exportMenu.getItemProps(2)}
                   type="button"
                   role="menuitem"
                   onClick={() => { setExportMenuOpen(false); void handleExport("pdf"); }}
@@ -985,6 +1024,7 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                   <span>PDF (.pdf)</span>
                 </button>
                 <button
+                  {...exportMenu.getItemProps(3)}
                   type="button"
                   role="menuitem"
                   onClick={() => void handleExport("html")}
@@ -1510,14 +1550,13 @@ export const DocsStudio: React.FC<DocsStudioProps> = ({
                           >
                             <Check className="h-[14px] w-[14px]" strokeWidth={1.75} />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => void removeComment(c.id)}
-                            aria-label="Delete comment"
+                          <ConfirmDeleteButton
+                            ariaLabel="Delete comment"
+                            confirmAriaLabel="Confirm delete comment"
+                            onConfirm={() => void removeComment(c.id)}
+                            iconClassName="h-[14px] w-[14px]"
                             className="kt-btn-icon flex h-[28px] w-[28px] items-center justify-center"
-                          >
-                            <Trash2 className="h-[14px] w-[14px]" strokeWidth={1.75} />
-                          </button>
+                          />
                         </div>
                       </div>
                     </div>

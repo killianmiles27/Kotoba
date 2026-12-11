@@ -1,6 +1,8 @@
+> **Archived plan.** This v2 overhaul spec (written against the v0.1.4 baseline) is retained as history and no longer describes the current release. See the [changelog](../../CHANGELOG.md) for shipped changes.
+
 # Kotoba → Enterprise Agent Work Harness Overhaul Specification
 
-> **Target Repository:** `C:\DEV\Kotoba-` (current baseline: `v0.1.4`, Tauri v2 + Rust + React 19 + TypeScript 5 + Tailwind v4)  
+> **Target Repository:** this repository (current baseline at time of writing: `v0.1.4`, Tauri v2 + Rust + React 19 + TypeScript 5 + Tailwind v4)\
 > **Purpose of this Document:** Implementation-ready architectural and engineering specification for a coding agent to overhaul Kotoba from a consumer BYOK AI cowork app into the first open-source, security-hardened **Agent Work Harness** for knowledge work, office automation, research, healthcare administration, legal, finance, and defense — and to serve as the **standardized execution, trajectory-capture, and evaluation harness** for fine-tuning `Inkling-2-Mini`.  
 > **Non-Negotiable Scope Rule:** Do **not** break existing working studios, Tauri IPC commands, or QA hooks (`scripts/ui-qa.mjs`) during migration; evolve incrementally behind strict vertical milestones and automated security/fidelity gates.
 
@@ -18,7 +20,7 @@ Coding harnesses (Claude Code, Codex CLI, OpenCode, Pi) transformed software eng
 
 ---
 
-## 2. Current State Audit of `C:\DEV\Kotoba-` (v0.1.4)
+## 2. Current State Audit of this repository (v0.1.4)
 
 ### 2.1 What Already Exists (Preserve & Build On)
 - **Desktop Shell (`src-tauri/` + `src/`):** Tauri v2 (`unstable` multi-webview), React 19, Zustand 5, Tailwind v4, custom titlebar, split-pane workspace, QA harness (`src-tauri/src/qa/mod.rs` + `scripts/ui-qa.mjs`).

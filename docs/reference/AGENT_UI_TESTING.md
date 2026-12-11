@@ -1,3 +1,5 @@
+> **Reference.** This note describes the agent UI-testing harness in `scripts/ui-qa.mjs`. Treat the script itself as authoritative if commands shown here have evolved.
+
 # Token-Efficient Agent UI Testing & Self-Inspection Harness
 
 To let the coding agent build, test, and visually polish this desktop app **without burning huge token budgets on slow OS-level Computer Use**, the repository includes a **3-tier self-inspection harness** built directly into the Tauri v2 + WebView2 dev workflow.

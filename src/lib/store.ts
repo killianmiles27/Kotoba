@@ -1914,7 +1914,7 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
         unlisten = await ipcOnUpdateProgress((ev) => {
           set({ updateStatus: ev.status });
         });
-        await ipcInstallUpdate(info.download_url, info.asset_name);
+        await ipcInstallUpdate();
         set({
           installingUpdate: false,
           updateStatus: "Installing update & restarting…",

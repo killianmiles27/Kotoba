@@ -169,7 +169,7 @@ pub fn inspect_office_archive_named(bytes: &[u8], filename: Option<&str>) -> Arc
     });
     let package_office = (0..archive.len()).any(|index| {
         archive.by_index(index).map(|file| {
-            let name = file.name().to_ascii_lowercase();
+            let name = file.name().map(|n| n.to_ascii_lowercase()).unwrap_or_default();
             matches!(name.as_str(), "[content_types].xml" | "xl/workbook.xml" | "word/document.xml" | "ppt/presentation.xml")
         }).unwrap_or(false)
     });
@@ -181,7 +181,13 @@ pub fn inspect_office_archive_named(bytes: &[u8], filename: Option<&str>) -> Arc
             push(&mut report, SafetyFindingKind::MalformedArchive, "<index>", "ZIP entry unreadable");
             continue;
         };
-        let name = file.name().to_string();
+        let name = match file.name() {
+            Ok(name) => name.into_owned(),
+            Err(_) => {
+                push(&mut report, SafetyFindingKind::MalformedArchive, "<index>", "ZIP entry name unreadable");
+                continue;
+            }
+        };
         let lower = name.to_ascii_lowercase();
         let size = file.size();
         let compressed = file.compressed_size();

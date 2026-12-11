@@ -308,7 +308,7 @@ pub enum PolicyError {
     #[error("invalid JSON policy: {0}")]
     Json(#[from] serde_json::Error),
     #[error("invalid YAML policy: {0}")]
-    Yaml(#[from] serde_yaml::Error),
+    Yaml(#[from] yaml_serde::Error),
     #[error("invalid UTF-8 policy: {0}")]
     Utf8(#[from] std::str::Utf8Error),
     #[error("invalid policy: {0}")]
@@ -409,7 +409,7 @@ impl PolicyDocument {
         let parsed = if trimmed.starts_with('{') || trimmed.starts_with('[') {
             serde_json::from_str::<Self>(input)?
         } else {
-            serde_yaml::from_str::<Self>(input)?
+            yaml_serde::from_str::<Self>(input)?
         };
         parsed.validate()?;
         Ok(parsed)

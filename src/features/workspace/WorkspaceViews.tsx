@@ -2,7 +2,6 @@ import React, { useState, useRef, useEffect } from "react";
 import {
   AlertTriangle,
   Plus,
-  Trash2,
   FileText,
   Presentation,
   Table2,
@@ -20,6 +19,8 @@ import { setSetting, pickLocalFolder, setProjectMountMode } from "../../lib/ipc"
 import type { Project, MountMode, Skill } from "../../lib/types";
 import type { SidebarSection } from "../../app/Sidebar";
 import { ArtifactPreviewCard } from "../home/ArtifactPreviewCard";
+import { ConfirmDeleteButton } from "../../components/ConfirmDeleteButton";
+import { useMenuKeyboard } from "../../app/useMenuKeyboard";
 
 /**
  * Project accents pull straight from the 7-hue Studio Section Wheel, so a
@@ -721,17 +722,16 @@ const ProjectWorkspacePanel: React.FC<{ project: Project; onClose: () => void }>
                     <div className="text-[11px] leading-[14px]" style={{ color: "var(--muted)" }}>{chunksLabel(entry.chunks)}</div>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  data-testid={`knowledge-delete-${entry.id}`}
-                  onClick={() => void handleDeleteKnowledgeFile(entry)}
+                <ConfirmDeleteButton
+                  ariaLabel={`Delete knowledge file ${entry.name}`}
+                  testId={`knowledge-delete-${entry.id}`}
+                  onConfirm={() => void handleDeleteKnowledgeFile(entry)}
                   disabled={deletingKnowledgeId !== null}
-                  aria-label={`Delete knowledge file ${entry.name}`}
+                  iconClassName="h-[14px] w-[14px]"
                   className="kt-btn-icon flex h-[28px] w-[28px] shrink-0 items-center justify-center"
                 >
-                  <Trash2 className="h-[14px] w-[14px]" strokeWidth={1.6} />
                   <span className="sr-only">Delete</span>
-                </button>
+                </ConfirmDeleteButton>
               </li>
             ))}
           </ul>
@@ -908,9 +908,7 @@ const SkillsPanel: React.FC = () => {
                 <button type="button" data-testid={`skill-toggle-${skill.id}`} onClick={() => void handleToggle(skill)} aria-pressed={skill.enabled} aria-label={`${skill.enabled ? "Disable" : "Enable"} skill ${skill.name}`} className="kt-btn-secondary flex h-[30px] items-center px-[10px] text-[12px] font-medium">
                   {skill.enabled ? "Disable" : "Enable"}
                 </button>
-                <button type="button" data-testid={`skill-delete-${skill.id}`} onClick={() => void handleDelete(skill.id)} aria-label={`Delete skill ${skill.name}`} className="kt-btn-icon flex h-[30px] w-[30px] items-center justify-center">
-                  <Trash2 className="h-[14px] w-[14px]" strokeWidth={1.6} />
-                </button>
+                <ConfirmDeleteButton ariaLabel={`Delete skill ${skill.name}`} testId={`skill-delete-${skill.id}`} onConfirm={() => void handleDelete(skill.id)} iconClassName="h-[14px] w-[14px]" className="kt-btn-icon flex h-[30px] w-[30px] items-center justify-center" />
               </div>
             </li>
           ))}
@@ -941,6 +939,18 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const colorMenuRef = useRef<HTMLDivElement | null>(null);
+  const createMenuRef = useRef<HTMLDivElement | null>(null);
+  const createTriggerRef = useRef<HTMLButtonElement | null>(null);
+  // APG menu-button behaviour for the New-artifact menu (roving tabindex,
+  // arrows/Home/End, typeahead, Escape + focus return). The menu unmounts on
+  // selection, so `onRequestClose` is also what item clicks call.
+  const createMenu = useMenuKeyboard({
+    open: createMenuOpen,
+    containerRef: createMenuRef,
+    triggerRef: createTriggerRef,
+    onRequestOpen: () => setCreateMenuOpen(true),
+    onRequestClose: () => setCreateMenuOpen(false),
+  });
 
   useEffect(() => {
     if (!colorMenuOpen) return;
@@ -1269,19 +1279,17 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
                         style={{ color: "var(--muted)", transform: expanded ? "rotate(180deg)" : undefined }}
                         aria-hidden="true"
                       />
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
+                      <ConfirmDeleteButton
+                        ariaLabel={`Delete project ${p.name}`}
+                        title="Delete project"
+                        stopPropagation
+                        onConfirm={() => {
                           if (expanded) setExpandedProjectId(null);
                           void handleDeleteProject(p);
                         }}
-                        aria-label={`Delete project ${p.name}`}
-                        title="Delete project"
+                        iconClassName="h-[15px] w-[15px]"
                         className="kt-btn-icon flex h-[30px] w-[30px] shrink-0 items-center justify-center hover:text-[var(--danger)]"
-                      >
-                        <Trash2 className="h-[15px] w-[15px]" strokeWidth={1.6} />
-                      </button>
+                      />
                     </div>
                   </div>
                   {expanded && (
@@ -1330,11 +1338,16 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
           </span>
         </div>
 
-        <div className="relative">
+        <div className="relative" ref={createMenuRef} onBlur={createMenu.onWrapperBlur}>
           <button
             type="button"
-            onClick={() => setCreateMenuOpen((o) => !o)}
+            ref={createTriggerRef}
+            onClick={createMenu.onTriggerClick}
+            onKeyDown={createMenu.onTriggerKeyDown}
             aria-expanded={createMenuOpen}
+            aria-haspopup="menu"
+            aria-controls="workspace-create-menu"
+            data-testid="workspace-create-menu-btn"
             className="kt-btn-primary flex h-[34px] items-center gap-[6px] px-[12px] text-[13px] leading-[18px] font-semibold"
           >
             <Plus className="h-[14px] w-[14px]" strokeWidth={2.2} aria-hidden="true" />
@@ -1343,8 +1356,10 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
 
           {createMenuOpen && (
             <div
+              id="workspace-create-menu"
               role="menu"
               aria-label="Create new artifact"
+              onKeyDown={createMenu.onMenuKeyDown}
               className="absolute top-[40px] right-0 z-40 w-[184px] rounded-[var(--radius-control)] p-[4px]"
               style={{
                 backgroundColor: "var(--surface-solid)",
@@ -1352,9 +1367,10 @@ export const WorkspaceViews: React.FC<WorkspaceViewsProps> = ({ section }) => {
                 boxShadow: "var(--shadow-floating)",
               }}
             >
-              {createButtons.map((btn) => (
+              {createButtons.map((btn, index) => (
                 <button
                   key={btn.kind}
+                  {...createMenu.getItemProps(index)}
                   type="button"
                   role="menuitem"
                   disabled={creatingKind !== null}

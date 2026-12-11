@@ -1,3 +1,5 @@
+> **Historical reference.** This licensing blueprint is retained from the project's early research phase. The current attribution ledger is [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md) at the repository root, and Kotoba is licensed under AGPL-3.0-only (see [`LICENSE`](../../LICENSE)).
+
 # Open-Source Research & Licensing Blueprint
 
 This document audits every reference repository and core library considered for this project, verifying **licenses**, **what to borrow or adapt**, **what to avoid**, and **attribution rules** so the final application can be released cleanly under a permissive license (MIT or Apache-2.0) with zero legal risk.

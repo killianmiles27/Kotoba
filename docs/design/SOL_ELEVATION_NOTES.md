@@ -1,3 +1,5 @@
+> **Historical design document.** Retained for design history; the current visual system is described in [`DESIGN.md`](../../DESIGN.md) at the repository root.
+
 # Kotoba visual elevation
 
 The dark and light Home captures show the same shallow hierarchy from greeting to composer to cards. In split Docs, the dark page and its surround nearly merge. Borrow the Saturn reference’s interrupted orbit and short parallel traces. Concentrate them at the mark and preview edges, and use opaque tonal steps where one working surface meets another.

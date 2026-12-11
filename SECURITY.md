@@ -1,235 +1,81 @@
-# Kotoba Security & Compliance Guide
+# Kotoba Security Policy
 
-**Applies to:** Kotoba v2 enterprise work-harness target (`v0.1.4` baseline).
-**Status:** Architecture and control documentation. Controls described here are
-enforced by the milestone test gates, not by prose. See
-`KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md` §§4.4, 5, 6 (M1, M2, M6).
+This policy describes Kotoba's current security controls and their limitations. Earlier proposals are retained in the [project archive](docs/history/).
 
-## 1. Honesty & Compliance Notice
+> Kotoba is a local-first desktop application. Using it does not by itself make any deployment HIPAA-, CMMC-, SOC 2-, or ISO 27001-compliant; those frameworks also require organizational controls that remain the deployer's responsibility.
 
-> Software architecture *enables* compliant deployments but does not by itself constitute HIPAA compliance, CMMC certification, SOC 2 assurance, or ISO 27001 certification. Organizational governance, BAAs, risk assessments, physical security, and independent audits remain the deployer's responsibility.
+## Supported versions
 
-This notice must also appear in the application UI wherever a Deployment
-Profile is selected or displayed. A profile badge is a configuration state,
-not a certification badge.
+| Version | Supported |
+|---|---|
+| Latest stable release on [GitHub Releases](https://github.com/killianmiles27/Kotoba/releases) (currently the v1.0.x line) | Yes — security fixes are released here |
+| Older releases | No — please update to the latest release |
 
-## 2. Security Model and Trust Boundaries
+There is no separate long-term-support branch. Fixes are not backported to older releases unless explicitly announced in the [changelog](CHANGELOG.md).
 
-Kotoba is a local-first desktop application with a native Rust harness. The
-central design rule is: **the model proposes; the harness decides.** Large
-language models — including fine-tuned local models — are treated as
-*untrusted planners*. They never execute tool calls, network requests, file
-writes, exports, or plugin installs directly.
+## Reporting a vulnerability
 
-```text
-User / Admin (trusted principal, authenticated by the OS)
-        |
-        v
-Tauri UI / kotoba-cli  --->  Kernel state machine (trusted computing base)
-                                   |
-                     +-------------+-------------+
-                     v                           v
-             Deterministic Policy          Audit Ledger
-             Engine (fail-closed)          (SHA-256 chain,
-                     |                     Ed25519 checkpoints)
-                     v
-             OS Sandbox / Capability Broker
-                     |
-        +------------+------------+---------------+
-        v            v           v               v
-   Local files   Evidence store  Local model   MCP/skills
-   (matter)      (claims/hashes) (loopback)    (signed only)
-```
+Please report suspected vulnerabilities **privately** — do not open a public issue:
 
-### 2.1 Trust matrix
+- Go to the repository's **Security** tab → **Report a vulnerability** (GitHub private vulnerability reporting): <https://github.com/killianmiles27/Kotoba/security/advisories/new>
 
-| Component | Trust level | Allowed | Explicitly not allowed |
-|---|---|---|---|
-| Human operator / administrator | Trusted principal | Select signed admin policy, approve hash-bound actions, export WORM audit bundles | Bypass approval gates while a higher-classification matter is active |
-| Kernel state machine (`kernel/`) | Trusted computing base | Enforce stage transitions, budgets, idempotency, staged revisions | Accept model-supplied authority or skip Verify/ReviewCommit |
-| Policy engine (`policy/`) | Trusted, deterministic (no LLM) | Allow/deny/require-approval decisions, DLP scans, egress classification | Interpret natural-language instructions as policy |
-| Model (`local_ai/`, BYOK providers) | **Untrusted planner** | Emit structured plans, drafts, citations, tool *proposals* | Open sockets, mutate originals, approve its own output, install plugins |
-| Tools / MCP servers / skills | Untrusted capability bearers | Run only pinned, signed, capability-scoped operations | Change schema or binary without re-approval; egress when profile forbids it |
-| Audit ledger (`audit/`) | Trust anchor for evidence | Record hashes, decisions, outcomes; sign checkpoints | Log raw prompts, document bodies, PII/PHI, or credentials |
-| Evidence store (`evidence/`) | Matter-scoped trust boundary | Content-addressed immutable sources and anchored claims | Serve a source from another matter or a higher classification |
-| OS / storage / network | External boundary | OS keychain, encrypted matter temp dirs, host firewall | Assumed trusted by Kotoba; deployer must physically and administratively protect it |
+Please include:
 
-### 2.2 Model-as-Untrusted-Planner controls
+- Affected version and platform (Windows / macOS / Linux)
+- Affected component (local AI, a provider, a studio, the updater, MCP, sandbox, …)
+- Impact, reproduction steps or a proof of concept, and relevant logs with secrets redacted
+- Your deployment profile if you use one (`standard`, `enterprise`, `healthcare_hipaa`, or `defense_airgap`)
 
-1. **Structured output only.** Model output is parsed as a typed plan;
-   free-form text cannot become a capability.
-2. **Deterministic gate before execution.** Every read, write, exec, model
-   call, export, network request, plugin install, and delete crosses
-   `HookPoint` evaluation in `policy/`. Confidential / PHI / CUI or a failed
-   DLP check fails closed.
-3. **Hash-bound approvals.** Approvals bind `action + target_path +
-   diff_sha256` and expire. Any artifact change invalidates the approval.
-4. **Isolation.** Worker processes run under OS sandboxes (Windows Restricted
-   Token + AppContainer + Job Object; Linux namespaces + seccomp; equivalent
-   macOS hardening) with matter-scoped, securely wiped temp directories.
-5. **Verification before commit.** `evidence/verifier.rs` checks source
-   membership, quote anchors, numeric tie-outs and cross-matter leakage;
-   unsupported claims are surfaced before human review.
-6. **Tamper-evident history.** SHA-256 hash-chained audit events and periodic
-   Ed25519 checkpoints can be verified offline with
-   `kotoba-cli audit verify --db <path>`.
+**Never** submit real API keys, credentials, personal data, or confidential documents in a report.
 
-Threats explicitly in scope: prompt injection in Office/PDF content, symlink
-and path traversal, archive bombs, macro/external-link smuggling,
-cross-matter retrieval leakage, false citation injection, unsigned skill or
-MCP schema drift, audit-sink failure, and egress attempts from any phase.
+Response targets: acknowledgment within 3 business days, triage within 10 business days, and a fix or documented mitigation within 30 days for high/critical issues where technically feasible. We ask for coordinated disclosure — at least 90 days, or a mutually agreed window, before public disclosure. Good-faith research within these bounds is welcome; please do not run denial-of-service tests, access other users' data, or test systems you don't own.
 
-## 3. Deployment Profiles
+## How Kotoba handles your data today
 
-Profiles are selected from a signed admin policy file (`kotoba-policy.json`)
-or onboarding. An invalid, unsigned, or unreadable policy must fail closed to
-the least-privileged profile available for that deployment.
+### Storage — plaintext SQLite, keys in the OS keyring
 
-| Profile | Network Egress | Local AI / Models | Encryption & DLP | Audit & Approvals | Target Use Case |
-|---|---|---|---|---|---|
-| **`standard`** | Allowed (BYOK + web search) | Optional Strata / Ollama | OS Keychain secrets; optional DLP warnings | Local audit log; standard write approvals | Individual & SMB office work |
-| **`enterprise`** | Allowlisted endpoints only; telemetry off | Local or approved enterprise gateway | SQLCipher encrypted DB; DLP warning/block on egress | Hash-chained audit log; SIEM export; signed skills/MCP | Finance, legal, consulting, EU GDPR |
-| **`healthcare_hipaa`** | Deny-by-default (or BAA-allowlisted only); zero telemetry | Local-only preferred | Mandatory SQLCipher + matter isolation; PHI DLP gate before any egress/log/export | Mandatory signed hash-chained audit; human sign-off on clinical/admin outputs; retention/legal-hold | Hospitals, clinics, pharma admin |
-| **`defense_airgap`** | **Hard Zero-Egress** (all cloud providers, web tools, updater, DNS, remote fonts disabled at transport layer) | **Local-Only** (verified offline Strata/GGUF bundle + local tokenizer/embeddings) | Mandatory encryption; CUI classification tags; zero external temp leaks | Mandatory signed hash-chained audit + WORM export; two-person/explicit review gates; offline signed skill/plugin bundles only | Defense contractors, CUI (NIST SP 800-171), air-gapped networks |
+- Chats, projects, memories, and documents are stored in a local **SQLite database** opened with the bundled `rusqlite` driver. The shipped build does **not** encrypt the whole database at rest (there is no SQLCipher in the current build), and the AES-256-GCM "matter cipher" module in the codebase is not wired into the main database path. Anyone (or any process) with access to your OS account, backups, or disk can read the database file — protect the machine and your backups accordingly.
+- API keys and provider secrets are stored in your **OS keyring** (Windows Credential Manager, macOS Keychain, or Linux Secret Service) via the `keyring` crate, never in the database. Decrypted secrets are cached in memory for the lifetime of the process.
+- The built-in local AI engine listens on **loopback only** (127.0.0.1) and sleeps after five idle minutes, releasing GPU memory.
 
-`defense_airgap` is syntactic-loopback-only: a DNS name that *resolves* to
-`127.0.0.1` is still rejected because no resolver is consulted. Updater,
-telemetry, remote fonts, cloud providers, and web tools are disabled at the
-transport layer, not merely hidden in the UI.
+### Network — egress depends on the profile and features you use
 
-## 4. Air-Gap Assurance
+Kotoba makes outbound connections when you use them:
 
-Automated evidence is produced by:
+- **Cloud providers** (including ChatGPT, Anthropic, OpenRouter, Mistral, and OpenAI-compatible APIs) receive the credentials needed to authenticate requests, along with prompts and context you send to them.
+- **Web research and the Live Browser:** search engines, fetched pages, and sites you open in the in-app browser.
+- **MCP servers** you configure, and **model/runtime downloads** when you install Built-in Local AI (artifacts are pinned by exact size and SHA-256 and verified before use).
+- **Update checks:** the app queries GitHub Releases for the latest version and downloads updates from there.
 
-```bash
-node scripts/verify-airgap.mjs
-```
+Kotoba applies deployment profiles to its own provider and network clients. The `standard` profile permits normal network use, `enterprise` and `healthcare_hipaa` apply endpoint allowlists, and `defense_airgap` limits the app's network access to loopback. Managed deployments also need a host firewall for subprocesses and other software running under the same OS account.
 
-The script:
+The harness and CLI use data-loss prevention checks on selected operations. Review documents and prompts before sending them to a cloud provider because coverage varies by operation.
 
-1. builds `kotoba-cli` with `cargo build --offline`;
-2. runs a sample task with `--profile defense_airgap` against a local loopback
-   model stub;
-3. attempts an external URL egress (`https://egress.invalid/airgap-probe`) and
-   requires an explicit policy denial;
-4. exercises an error path and a SIGINT/SIGTERM shutdown;
-5. routes non-loopback HTTP(S) through a 127.0.0.1 proxy sink and samples
-   process-level TCP/UDP/DNS state (`netstat`, `/proc/net`, or `lsof`);
-6. checks CLI exit codes and parsed `trace.jsonl` evidence;
-7. writes `qa/airgap-verify.json`.
+### Processes — local code execution and MCP servers
 
-PASS requires **all** gates to pass and `outbound_packets: 0`. Any proxy
-intercept, non-loopback socket, missing denial evidence, unclear shutdown, or
-invalid trace produces FAIL with exit code 1. Complement this with a host
-firewall default-deny rule and an OS packet capture (`pktmon`/`tcpdump`) for
-accreditation-grade evidence; sampled process tables are engineering evidence,
-not a certification artifact.
+- **Code execution tool** (Python/JavaScript): runs locally with your OS user privileges. The environment is scrubbed (secret-like variables removed), execution has a timeout and output caps, and resource limits apply (Windows Job Object / Unix `rlimit`s). However, this is **not an OS sandbox**: by default the code tool is allowed network access, "network denied" mode works by pointing proxy environment variables at a dead loopback port rather than by firewall rules, and there is no filesystem boundary beyond working-directory scoping. Only run code you trust.
+- **MCP servers** are local processes you configure; they run with your privileges and your configured environment. Treat an MCP server like any other program you install — review it before enabling it. (A pinning broker for harness-mode MCP exists in the codebase; the interactive agent path does not enforce it for every server.)
+- The model is treated as an untrusted planner: it can propose tool calls, but file writes, code execution, exports, and deletes go through the app's approval/policy gates. Approval prompts are a safety net, not a guarantee — read them before approving.
 
-## 5. Compliance Responsibility Matrix
+### Update verification
 
-| Framework | Controls Kotoba enables | Deployer responsibilities | Evidence the deployer retains | Kotoba does **not** claim |
-|---|---|---|---|---|
-| **HIPAA** (45 CFR Parts 160/164) | Local-only or BAA-allowlisted egress, SQLCipher matter encryption, PHI DLP gate, signed hash-chained audit, matter isolation, retention/legal hold | Determine BA/BAA status, risk analysis, workforce training, access and physical safeguards, breach notification, clinical sign-off workflow | Risk analysis, BAA register, access reviews, training records, audit exports, incident tickets | HIPAA compliance or "HIPAA-certified" status |
-| **NIST SP 800-171 / CMMC** | `defense_airgap` hard zero-egress, CUI classification tags, offline signed bundles, audit chain + WORM export, two-person review gates | SSP and boundary definition, POA&M, configuration management, personnel screening, media protection, assessor engagement, facility security | SSP, POA&M, air-gap verification JSON, WORM audit bundles, training/screening records | CMMC certification or an assessment result |
-| **SOC 2** (AICPA TSC) | Deterministic access/change enforcement, approvals, encryption, immutable logging, exportable audit evidence | Define control design and operating effectiveness, vendor management, change/incident processes, period-of-time monitoring, independent auditor | Change tickets, access reviews, incident records, log retention evidence, management assertions | SOC 2 Type I/II report or auditor assurance |
-| **ISO 27001** | Technical controls supporting Annex A topics: access control, cryptography, logging, secure development, supplier/tool governance | ISMS scope, risk treatment plan, Statement of Applicability, management review, internal audit, certification body | Risk register, SoA, internal audit results, management review minutes | ISO/IEC 27001 certificate |
-| **GDPR** | Local-first processing, minimization, DLP, retention/legal hold, per-matter isolation, egress allowlists | Lawful basis, Articles 28/30 records, DPIAs, DSAR handling, international-transfer safeguards, breach notification, processor agreements | RoPA, DPIA, DPA/processor register, DSAR log, transfer impact assessments | GDPR compliance certification or lawful-basis determination |
+Starting with v1.0.2, official builds verify an Ed25519 publisher signature for the stable release version, installer name, and SHA-256 digest. Kotoba checks the downloaded bytes before launching the installer. If verification is unavailable, the app offers the [GitHub Releases page](https://github.com/killianmiles27/Kotoba/releases) for a manual download. Users upgrading from v1.0.1 or earlier can install v1.0.2 manually to start using signed updates.
 
-## 6. Cryptographic Primitives Inventory
+### Things Kotoba does not do
 
-| Primitive | Crate / source | Used for | Implementation requirements |
-|---|---|---|---|
-| **SHA-256** | `sha2` | Source and artifact hashes, approval `diff_sha256`, audit `prev_hash` → `event_hash` chain, trajectory/export digests, offline bundle checksums | Canonical byte serialization before hashing; compare digests in constant time where they gate authorization |
-| **Ed25519** | `ed25519-dalek` | Signed audit checkpoints, signed skill manifests and built-in skill pack, signed admin policy / offline plugin bundles | Verify offline trust root before use; never accept model-supplied public keys; store private keys in OS keychain or offline HSM |
-| **AES-256-GCM** | `aes-gcm` | Matter-scoped workspace/database encryption and file encryption | Unique 96-bit nonce per key; authenticated decryption; key wrapping via OS keychain; rotate/revoke through retention policy |
-| **TLS 1.2+** (transport, not a primitive substitution) | `reqwest` with `rustls-tls` | Allowed endpoints in `enterprise` / `healthcare_hipaa` only | Certificate verification always on; disabled entirely at the transport layer in `defense_airgap` |
+- No telemetry or analytics SDKs are bundled.
+- Audit records and logs contain hashes, key names, and decisions — not secret values or prompt bodies. (Logs are local; review them before sharing.)
+- Kotoba cannot protect data once you send it to a third-party provider, paste it into a web page, or export it — those destinations' policies apply.
 
-Kotoba does not implement custom cryptography. Credentials and keys are never
-written to audit records, traces, or matter temp directories in plaintext.
-Audit records contain hashes, classifications, decisions and outcomes — not
-raw prompts, document bodies, or PII/PHI.
+## Practical hardening checklist
 
-## 6.1 Implementation Scope & Hardening Notes
+- Keep Kotoba and your OS current; install updates from the Releases page or the in-app updater promptly.
+- Use OS disk encryption / account protections for the machine holding the SQLite database and backups.
+- Prefer Built-in Local AI or Ollama for sensitive material; review each cloud provider's data policy before sending confidential content.
+- Enable a restrictive deployment profile (`enterprise`, `healthcare_hipaa`, or `defense_airgap`) on managed/regulated machines, and back it with host firewall policy.
+- Run only trusted code through the code-execution tool, and only review-verified MCP servers.
+- Never paste API keys into chats, documents, or web pages — enter them in Settings so they land in the OS keyring.
 
-The profile table and compliance matrix describe target controls. This section
-records what the current v2 build actually wires up so no profile badge is
-mistaken for an already-enabled control.
+## License
 
-- **At-rest encryption (shipped path):** `storage/encryption.rs` encrypts
-  matter payloads and workspace artifacts with AES-256-GCM, using a per-matter
-  HKDF-SHA256-derived 256-bit key, a fresh random 96-bit nonce per payload,
-  and authenticated decryption. Master keys are expected to come from the OS
-  keychain. The default `kotoba.db` uses bundled `rusqlite` and is **not**
-  transparently SQLCipher-encrypted. SQLCipher is an **optional compile path**
-  for whole-database encryption: build against a SQLCipher-linked `rusqlite`
-  (`libsqlcipher`), keep the DB key in the keychain, and verify the encrypted
-  header before relying on the SQLCipher wording in the profile table.
-- **Process isolation (shipped primitives):** on Windows, `sandbox/windows.rs`
-  provides a RestrictedToken helper (privileges disabled) and creates a Job
-  Object with kill-on-close, active-process, memory, CPU and job-time limits;
-  policy-denied network is redirected to a loopback sink. On Unix,
-  `sandbox/unix.rs` uses a dedicated process group plus `setrlimit` CPU and
-  memory rlimits. The RestrictedToken is a helper rather than an automatically
-  attached token in the default spawn path, and the job security-limit call is
-  best-effort; neither should be treated as AppContainer enforcement.
-- **Additional deployment hardening:** AppContainer (Windows) and seccomp-bpf
-  with user/mount/network namespaces (Linux) are target layers, not enabled by
-  this build. For regulated deployments, launch workers under an
-  AppContainer/low-integrity token plus a host firewall default-deny rule, or
-  a seccomp-bpf profile with `CLONE_NEWNET` and read-only mounts; on macOS use
-  the built-in sandbox profile. Validate the effective restrictions in the
-  deployed image instead of relying on the profile label.
-
-## 7. Vulnerability Disclosure
-
-- **Private reporting:** use the repository's GitHub **Security** tab →
-  **Report a vulnerability** (private vulnerability reporting). If that
-  channel is disabled, contact the repository maintainers through their
-  published private security contact. **Do not open a public issue** for an
-  unpatched vulnerability.
-- **Include:** affected version/commit, deployment profile, affected component,
-  impact, reproduction steps or PoC, and relevant redacted logs. Never submit
-  real PHI, CUI, credentials, or client documents in a report.
-- **Response targets:** acknowledge within 3 business days; triage within 10
-  business days; provide a fix or documented mitigation within 30 days for
-  High/Critical issues where technically feasible. Complexity and coordinated
-  vendor disclosure may extend this with notice.
-- **Coordinated disclosure:** allow at least 90 days (or a mutually agreed
-  window) before public disclosure. Researchers acting in good faith will not
-  be pursued for accidental, minimal-scope testing; do not run denial of
-  service, exfiltrate data, or test systems you do not own or are not
-  authorized to test.
-- **Safe Harbor boundaries:** respect other users' data and production
-  systems; stop testing once sufficient evidence to reproduce is obtained.
-
-## 8. Operational Hardening Checklist
-
-- Deploy `defense_airgap` on a physically or logically isolated network with a
-  host firewall default-deny rule; remove updater credentials and remote font
-  references from the image.
-- Verify offline model bundles by SHA-256 and check `host_offloaded_experts ==
-  0` plus the reported context window at startup.
-- Import only signed skill/MCP bundles; pin binary and tool-schema hashes.
-- Keep matter temp directories encrypted and inside the workspace; confirm
-  secure wipe on session close.
-- Export hash-chained audit logs to WORM storage and verify them with
-  `kotoba-cli audit verify --db <path>` on a schedule.
-- Retain `qa/airgap-verify.json` per release and re-run it after any change to
-  providers, sandbox, updater, or CLI.
-- Apply OS patches and manage physical access, accounts, and removable media
-  outside Kotoba.
-
-## 9. License Strategy Note
-
-Kotoba `v0.1.4` is licensed `AGPL-3.0-only`. Strong copyleft protects the
-commons but can trigger legal review or block distribution in hospital,
-enterprise, and defense procurement. The recorded **v2 decision** is to
-relicense the Kotoba codebase to **Apache-2.0** to maximize enterprise and
-defense adoption, while keeping all bundled third-party dependencies
-permissive (MIT / Apache-2.0 / ISC / BSD).
-
-The decision is not self-executing: until the copyright holders approve and
-`LICENSE`, `package.json`, and `src-tauri/Cargo.toml` are updated, the
-repository legally remains `AGPL-3.0-only`. No AGPL/GPL or commercial-only
-third-party code is bundled; see `THIRD_PARTY_NOTICES.md` for the dependency
-ledger and the explicitly excluded projects.
+Kotoba is licensed under **AGPL-3.0-only** (see [`LICENSE`](LICENSE), `package.json`, and `src-tauri/Cargo.toml`). Earlier planning documents discussed possible future relicensing; nothing in those documents changes the current license. Third-party attributions are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
