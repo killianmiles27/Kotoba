@@ -37,10 +37,15 @@ jobs:
           from pathlib import Path
 
           expected = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          npm_lock = json.loads(Path("package-lock.json").read_text())
+          crates = tomllib.loads(Path("src-tauri/Cargo.lock").read_text())["package"]
           versions = {
               "package.json": json.loads(Path("package.json").read_text())["version"],
+              "package-lock.json": npm_lock["version"],
+              "package-lock.json (root package)": npm_lock["packages"][""]["version"],
               "src-tauri/tauri.conf.json": json.loads(Path("src-tauri/tauri.conf.json").read_text())["version"],
               "src-tauri/Cargo.toml": tomllib.loads(Path("src-tauri/Cargo.toml").read_text())["package"]["version"],
+              "src-tauri/Cargo.lock (root package)": next(crate["version"] for crate in crates if crate["name"] == "kotoba"),
           }
           if any(version != expected for version in versions.values()):
               raise SystemExit(f"Release tag v{expected} does not match package versions {versions}")

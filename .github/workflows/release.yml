@@ -64,7 +64,7 @@ jobs:
           if [ "${{ matrix.platform }}" = "macos-latest" ]; then
             rustup target add aarch64-apple-darwin x86_64-apple-darwin
           fi
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri -> target
       - name: Install Linux dependencies
@@ -91,7 +91,7 @@ jobs:
             echo "::error::KOTOBA_UPDATE_PUBLIC_KEY_HEX is all-zero; refusing to build"
             exit 1
           fi
-      - uses: tauri-apps/tauri-action@fce9c6108b31ea247710505d3aaaa893ee6768d4 # v0
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Compile-time trust anchor for the in-app updater
@@ -108,7 +108,7 @@ jobs:
           # Tauri's own updater JSON is unused by Kotoba (the in-app updater
           # reads the GitHub release API and the signed .sig.json sidecars),
           # so do not publish an unsigned latest.json asset beside them.
-          uploadUpdaterJson: false
+          includeUpdaterJson: false
           args: ${{ matrix.args }}
 
   # Sign every installer in the draft, upload the .sig.json sidecars,
@@ -218,4 +218,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
-          gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false --latest
+          set -euo pipefail
+          notes="$(mktemp)"
+          trap 'rm -- "$notes"' EXIT
+          heading="## [${GITHUB_REF_NAME#v}]"
+          awk -v heading="$heading" '
+            index($0, heading) == 1 { capture = 1; next }
+            capture && /^## / { exit }
+            capture { print }
+          ' CHANGELOG.md > "$notes"
+          if ! grep -q '[^[:space:]]' "$notes"; then
+            echo "::error::CHANGELOG.md has no highlights for ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+          printf '\n' >> "$notes"
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json body --jq .body >> "$notes"
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file "$notes" --draft=false --latest
