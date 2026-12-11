@@ -1,3 +1,5 @@
+> **Historical design document.** Retained for design history; the current visual system is described in [`DESIGN.md`](../../DESIGN.md) at the repository root.
+
 # Kotoba — Brutal Visual Audit & Total UI Revamp Blueprint
 
 > **Prepared by:** Principal Product Design Audit  

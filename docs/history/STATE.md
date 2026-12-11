@@ -1,9 +1,11 @@
+> **Archived handover snapshot.** This state file captured the v0.1.4 → v2 work-harness wave and is retained as history. For current releases see the [changelog](../../CHANGELOG.md).
+
 # Kotoba Work Harness Overhaul & Pre-Finetune Hillclimb — STATE.md
 
-- **Target:** `C:\DEV\Kotoba-` (`v0.1.4` -> Enterprise Agent Work Harness v2 + Hillclimbed Prompts, Tools, Web & Live Browser)
+- **Target:** this repository (`v0.1.4` -> Enterprise Agent Work Harness v2 + Hillclimbed Prompts, Tools, Web & Live Browser)
 - **Specs Completed:**
-  1. `C:\DEV\Kotoba-\KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md` (Milestones M1–M6)
-  2. `C:\DEV\Kotoba-\KOTOBA_HARNESS_HILLCLIMB_AND_ROUNDTABLE_PLAN.md` (Phase 0 Full Roundtable, Track A Web, Track B Live Browser, Modular Prompts & 7 Quality Tools, Frozen 30-Task Gold Pack, Blind 4-Seat Small Roundtable)
+  1. [`KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md`](./KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md) (Milestones M1–M6)
+  2. [`KOTOBA_HARNESS_HILLCLIMB_AND_ROUNDTABLE_PLAN.md`](./KOTOBA_HARNESS_HILLCLIMB_AND_ROUNDTABLE_PLAN.md) (Phase 0 Full Roundtable, Track A Web, Track B Live Browser, Modular Prompts & 7 Quality Tools, Frozen 30-Task Gold Pack, Blind 4-Seat Small Roundtable)
 - **Status:** COMPLETE & VERIFIED (`ALL_GATES cargo=0 typecheck=0 build=0 airgap=0 web_bench=0 browser_bench=0 qa=0`)
 - **Final Deterministic Gate:**
   - `cargo test --manifest-path src-tauri/Cargo.toml --all-targets`: **539 passed, 0 failed** (`kotoba_lib`: 511, `kotoba-cli`: 8, `security_threats`: 14, `property_invariants`: 6)

@@ -501,15 +501,17 @@ pub async fn check_for_update() -> Result<crate::updater::UpdateInfo, String> {
     crate::updater::check_for_update().await
 }
 
-/// Download the selected installer asset and launch it.
+/// Download the backend-selected, signature-verified installer asset and
+/// launch it. Takes no renderer-supplied URL or filename: the updater
+/// re-resolves the latest stable asset and verifies its signed manifest
+/// (publisher signature + SHA-256 of the downloaded bytes) itself, and
+/// fails closed — launching nothing — unless both checks pass.
 #[tauri::command]
 pub async fn install_update(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-    download_url: String,
-    asset_name: String,
 ) -> Result<String, String> {
-    let path = crate::updater::download_and_launch_update(&app, &download_url, &asset_name).await?;
+    let path = crate::updater::download_and_launch_verified_update(&app).await?;
     // Release any running Local AI process & VRAM before the installer replaces files.
     state.local_ai.stop_sync();
     #[cfg(target_os = "windows")]

@@ -253,9 +253,9 @@ export async function onUpdateProgress(
   });
 }
 
-export async function installUpdate(downloadUrl: string, assetName: string): Promise<string> {
+export async function installUpdate(): Promise<string> {
   if (!isTauri()) return "Browser preview — no installer available";
-  return invoke<string>("install_update", { downloadUrl, assetName });
+  return invoke<string>("install_update");
 }
 
 // ---------------------------------------------------------------------------
@@ -402,7 +402,7 @@ export async function stopLocalAi(): Promise<LocalAiStatus> {
   return invoke<LocalAiStatus>("stop_local_ai");
 }
 
-/** Stop Local AI, unregister its provider, and delete its ~11 GB local directory. */
+/** Stop Local AI, unregister its provider, and delete the managed model and runtime. */
 export async function uninstallLocalAi(): Promise<LocalAiStatus> {
   if (!isTauri()) {
     mockLocalAi.installed = false;

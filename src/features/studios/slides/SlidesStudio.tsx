@@ -11,13 +11,13 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
-  Trash2,
   ExternalLink,
 } from "lucide-react";
 import { useKotobaStore } from "../../../lib/store";
 import type { Artifact, ExportResult } from "../../../lib/types";
 import { openPathInDefaultApp } from "../../../lib/ipc";
 import { AgentCursorOverlay } from "../../../components/AgentCursorOverlay";
+import { ConfirmDeleteButton } from "../../../components/ConfirmDeleteButton";
 
 interface SlideItem {
   id: string;
@@ -965,17 +965,18 @@ export const SlidesStudio: React.FC<SlidesStudioProps> = ({
                     <Copy className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
                     <span className="hidden md:inline">Duplicate</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleDeleteSlide}
-                    disabled={slides.length <= 1}
-                    aria-label="Delete slide"
+                  <ConfirmDeleteButton
+                    ariaLabel="Delete slide"
+                    confirmAriaLabel="Confirm delete slide"
                     title="Delete slide"
+                    testId="slide-delete-btn"
+                    disabled={slides.length <= 1}
+                    onConfirm={handleDeleteSlide}
+                    confirmLabel="Confirm"
                     className="kt-btn-icon flex h-[30px] shrink-0 items-center gap-[5px] rounded-full px-[9px] text-[12px] leading-[16px] font-medium whitespace-nowrap"
                   >
-                    <Trash2 className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
                     <span className="hidden md:inline">Delete</span>
-                  </button>
+                  </ConfirmDeleteButton>
                 </>
               )}
               {presenting && (

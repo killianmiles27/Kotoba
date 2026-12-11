@@ -1,3 +1,5 @@
+> **Historical design document.** This "Apsis"-era branding guide is superseded by [`DESIGN.md`](../../DESIGN.md) and [`PRODUCT.md`](../../PRODUCT.md) at the repository root. Retained for design history.
+
 # APSIS — Canonical Brand & Desktop UI Architecture Guide
 
 > **Synthesized from:** Claude Opus 5.5 + Codex Sol 6.2 Medium + Gemini 4 Neon (AGY)  

@@ -5,8 +5,14 @@ on:
     tags:
       - 'v*'
 
+# Least privilege by default: jobs opt into writes individually.
+# - `release` (build) gets contents:write only to upload draft assets
+#   via tauri-action; it never sees the signing secret.
+# - `publish` (sign + publish) gets contents:write to upload manifest
+#   sidecars and flip the draft live; the signing secret is scoped to
+#   its single signing step.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -20,6 +26,8 @@ jobs:
 
   release:
     needs: [verify]
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -34,15 +42,29 @@ jobs:
             args: ''
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # Full-SHA action pins (resolved via the GitHub CLI/API upstream):
+      # actions/checkout@v4, actions/setup-node@v4,
+      # Swatinem/rust-cache@v2, tauri-apps/tauri-action@v0.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # No persisted git credentials in .git/config: every write in this
+          # workflow goes through an explicit GITHUB_TOKEN env instead.
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-      - uses: Swatinem/rust-cache@v2
+      # Rust via the runner's rustup (no third-party toolchain action to
+      # pin). Aarch64/x86_64 macOS targets are both installed on macOS.
+      - name: Install Rust stable
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          if [ "${{ matrix.platform }}" = "macos-latest" ]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          fi
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           workspaces: src-tauri -> target
       - name: Install Linux dependencies
@@ -51,27 +73,109 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - run: npm ci
-      - uses: tauri-apps/tauri-action@v0
+      # Fail closed before building: a release binary must embed the
+      # publisher public key (GitHub *variable*, not a secret). Without
+      # it the in-app updater cannot verify anything and would only ever
+      # fall back to manual downloads.
+      - name: Require provisioned update public key
+        shell: bash
+        env:
+          KOTOBA_UPDATE_PUBLIC_KEY_HEX: ${{ vars.KOTOBA_UPDATE_PUBLIC_KEY_HEX }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$KOTOBA_UPDATE_PUBLIC_KEY_HEX" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+            echo "::error::KOTOBA_UPDATE_PUBLIC_KEY_HEX variable is not set to 64 hex chars; refusing to build an unsigned-capable release binary"
+            exit 1
+          fi
+          if printf '%s' "$KOTOBA_UPDATE_PUBLIC_KEY_HEX" | grep -Eq '^0+$'; then
+            echo "::error::KOTOBA_UPDATE_PUBLIC_KEY_HEX is all-zero; refusing to build"
+            exit 1
+          fi
+      - uses: tauri-apps/tauri-action@fce9c6108b31ea247710505d3aaaa893ee6768d4 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Compile-time trust anchor for the in-app updater
+          # (option_env! in src-tauri/src/updater/mod.rs).
+          KOTOBA_UPDATE_PUBLIC_KEY_HEX: ${{ vars.KOTOBA_UPDATE_PUBLIC_KEY_HEX }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: Kotoba ${{ github.ref_name }}
-          releaseBody: Download the installer for your platform below.
+          # GitHub-generated release notes (conventional from the tag's
+          # history) instead of a static one-liner.
+          generateReleaseNotes: true
           releaseDraft: true
           prerelease: false
+          # Tauri's own updater JSON is unused by Kotoba (the in-app updater
+          # reads the GitHub release API and the signed .sig.json sidecars),
+          # so do not publish an unsigned latest.json asset beside them.
+          uploadUpdaterJson: false
           args: ${{ matrix.args }}
 
-  # Publish only when verify and every platform's draft upload succeeded, and
-  # only after the draft actually contains the expected installer assets.
+  # Sign every installer in the draft, upload the .sig.json sidecars,
+  # re-validate the draft, and only then publish. If signing or the gate
+  # fails, the release stays a draft: an unsigned build can never become
+  # the "latest" release the in-app updater reads.
   publish:
     needs: [verify, release]
     if: ${{ needs.verify.result == 'success' && needs.release.result == 'success' }}
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
-      - name: Validate draft release assets
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Download draft release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --dir release-assets
+          ls -la release-assets
+      # The signing secret exists only in this step's environment.
+      # The signer also asserts the derived public key matches the
+      # provisioned KOTOBA_UPDATE_PUBLIC_KEY_HEX variable (mismatch =
+      # the shipped app could never verify these signatures).
+      - name: Sign update assets
+        env:
+          KOTOBA_UPDATE_SIGNING_KEY: ${{ secrets.KOTOBA_UPDATE_SIGNING_KEY }}
+          KOTOBA_UPDATE_PUBLIC_KEY_HEX: ${{ vars.KOTOBA_UPDATE_PUBLIC_KEY_HEX }}
+        run: |
+          set -euo pipefail
+          node scripts/sign-update-assets.mjs \
+            --tag "${GITHUB_REF_NAME}" \
+            --dir release-assets \
+            --require-platforms \
+            --expect-public-key-hex "$KOTOBA_UPDATE_PUBLIC_KEY_HEX"
+        shell: bash
+      - name: Upload signed manifest sidecars to the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          sidecars=(release-assets/*.sig.json)
+          if [ "${#sidecars[@]}" -eq 0 ]; then
+            echo "::error::No .sig.json sidecars were produced"
+            exit 1
+          fi
+          for sidecar in "${sidecars[@]}"; do
+            echo "upload $sidecar"
+            gh release upload "${GITHUB_REF_NAME}" "$sidecar" --repo "${GITHUB_REPOSITORY}" --clobber
+          done
+      # Publish gate: expected installers AND one sidecar per installer,
+      # generated release notes present, and each sidecar's sha256
+      # re-derived independently from the downloaded asset bytes.
+      - name: Validate signed draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KOTOBA_UPDATE_PUBLIC_KEY_HEX: ${{ vars.KOTOBA_UPDATE_PUBLIC_KEY_HEX }}
+        shell: bash
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
@@ -93,8 +197,25 @@ jobs:
           require_asset "macOS disk images (aarch64 + x64)" '\.dmg$' 2
           require_asset "Linux AppImage" '\.AppImage$' 1
           require_asset "Linux Debian package" '\.deb$' 1
-      - name: Publish release atomically after all platform installers succeed
+          # Release notes must have been generated, not left blank.
+          body="$(gh release view "$tag" --repo "$repo" --json body --jq '.body')"
+          if ! printf '%s' "$body" | grep -q '[^[:space:]]'; then
+            echo "::error::Draft release $tag has empty release notes"
+            exit 1
+          fi
+          # Verify the signatures and bytes currently served by the draft.
+          verify_dir="$(mktemp -d)"
+          trap 'rm -r -- "$verify_dir"' EXIT
+          gh release download "$tag" --repo "$repo" --dir "$verify_dir"
+          node scripts/sign-update-assets.mjs \
+            --verify-only \
+            --tag "$tag" \
+            --dir "$verify_dir" \
+            --require-platforms \
+            --expect-public-key-hex "$KOTOBA_UPDATE_PUBLIC_KEY_HEX"
+      - name: Publish release atomically after signing and validation
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
         run: |
           gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false --latest

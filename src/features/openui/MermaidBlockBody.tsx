@@ -84,7 +84,8 @@ function applyMermaidConfig(colorMode: string) {
   const p = mermaidPalette(colorMode);
   mermaid.initialize({
     startOnLoad: false,
-    securityLevel: "loose",
+    securityLevel: "strict",
+    suppressErrorRendering: true,
     theme: "base",
     fontFamily: p.font,
     themeVariables: {
@@ -132,7 +133,9 @@ function applyMermaidConfig(colorMode: string) {
       cScale4: p.whiteboard,
       fontSize: "13px",
     },
-    flowchart: { curve: "basis", padding: 12, htmlLabels: true, useMaxWidth: true },
+    // htmlLabels:false keeps labels as SVG text (no foreignObject HTML), so
+    // a diagram can never inject markup into the app document.
+    flowchart: { curve: "basis", padding: 12, htmlLabels: false, useMaxWidth: true },
     sequence: { useMaxWidth: true, mirrorActors: false, actorMargin: 44 },
   });
 }
@@ -148,24 +151,98 @@ async function renderDiagram(code: string, colorMode: string, renderId: string):
   return svg;
 }
 
+const SVG_ROOT_TAG = /<svg\b[^>]*>/i;
+
+function dimensionsFromViewBox(value: string | null): { width: number; height: number } | null {
+  if (!value) return null;
+  const parts = value.trim().split(/[\s,]+/).map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null;
+  const width = Math.round(parts[2]);
+  const height = Math.round(parts[3]);
+  if (width < 1 || height < 1) return null;
+  return { width, height };
+}
+
+function rootAttribute(tag: string, name: string): string | null {
+  const match = new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"`, "i").exec(tag);
+  return match ? match[1] : null;
+}
+
+/* Mermaid emits `width="100%"` plus a viewBox; a replaced element fed that SVG
+   falls back to the 300x150 default box. Rewrite the root start tag with the
+   intrinsic pixel size from the viewBox (and guarantee the SVG namespace) so
+   the <img> below has a deterministic size of its own, then let `max-width:
+   100%` scale it down to the block width at full vector resolution. */
+function prepareSvgForImage(svg: string): string | null {
+  const root = SVG_ROOT_TAG.exec(svg);
+  if (!root) return null;
+  const tag = root[0];
+  let geometry = dimensionsFromViewBox(rootAttribute(tag, "viewBox"));
+  if (!geometry) {
+    const width = Number.parseFloat(rootAttribute(tag, "width") ?? "");
+    const height = Number.parseFloat(rootAttribute(tag, "height") ?? "");
+    if (Number.isFinite(width) && Number.isFinite(height) && width >= 1 && height >= 1) {
+      geometry = { width: Math.round(width), height: Math.round(height) };
+    }
+  }
+  let rebuilt = tag.replace(/\s(?:width|height)\s*=\s*"[^"]*"/gi, "").replace(/^<svg\b/i, "<svg");
+  const attributes: string[] = [];
+  if (!/\bxmlns\s*=/i.test(rebuilt)) attributes.push('xmlns="http://www.w3.org/2000/svg"');
+  if (geometry) attributes.push(`width="${geometry.width}"`, `height="${geometry.height}"`);
+  if (attributes.length > 0) rebuilt = rebuilt.replace(/^<svg/i, `<svg ${attributes.join(" ")}`);
+  // Function replacement: the tag can contain `$` sequences that a string
+  // replacement would interpret as patterns and corrupt the SVG.
+  return svg.replace(tag, () => rebuilt);
+}
+
+/* The rendered diagram never becomes markup in this document. It is packed
+   into an SVG image blob and handed to the browser as a replaced element
+   (<img src=blob:…>), which is its own inert browsing context: scripts,
+   event-handler attributes, and nested HTML in the image cannot run, and it
+   cannot reach this document's DOM, cookies, or CSS. CSP allows `img-src
+   blob:` for exactly this; nothing else in the app inserts diagram markup. */
+function svgToIsolatedImageUrl(svg: string): string | null {
+  if (!svg.trim()) return null;
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return null;
+  const prepared = prepareSvgForImage(svg);
+  if (!prepared) return null;
+  const blob = new Blob([prepared], { type: "image/svg+xml;charset=utf-8" });
+  return URL.createObjectURL(blob);
+}
+
+async function renderDiagramImageUrl(
+  code: string,
+  colorMode: string,
+  renderId: string,
+): Promise<string> {
+  const url = svgToIsolatedImageUrl(await renderDiagram(code, colorMode, renderId));
+  if (!url) throw new Error("rendered diagram could not be isolated for display");
+  return url;
+}
+
 const DiagramCanvas: React.FC<{ code: string; colorMode: string }> = ({ code, colorMode }) => {
   const uid = useId().replace(/:/g, "");
-  const [svg, setSvg] = useState<string>("");
+  const [imageUrl, setImageUrl] = useState<string>("");
   const [failed, setFailed] = useState(false);
   const kind = useMemo(() => mermaidKindLabel(code), [code]);
 
   useEffect(() => {
     let active = true;
     setFailed(false);
-    renderDiagram(code, colorMode, `kotoba-mmd-${uid}`)
+    renderDiagramImageUrl(code, colorMode, `kotoba-mmd-${uid}`)
       .then((next) => {
-        if (!active) return;
-        setSvg(next);
+        if (!active) {
+          // Superseded or unmounted before the blob landed: free it here since
+          // no effect will ever own this URL.
+          URL.revokeObjectURL(next);
+          return;
+        }
+        setImageUrl(next);
         setFailed(false);
       })
       .catch(() => {
         if (!active) return;
-        setSvg("");
+        setImageUrl("");
         setFailed(true);
       });
     return () => {
@@ -173,7 +250,15 @@ const DiagramCanvas: React.FC<{ code: string; colorMode: string }> = ({ code, co
     };
   }, [code, uid, colorMode]);
 
-  if (!svg) {
+  // Blob lifecycle: the URL currently on screen is revoked by this cleanup the
+  // moment it is replaced (React runs it after the new one is committed) and on
+  // unmount, so a stream of re-renders never leaks blobs.
+  useEffect(() => {
+    if (!imageUrl) return undefined;
+    return () => URL.revokeObjectURL(imageUrl);
+  }, [imageUrl]);
+
+  if (!imageUrl) {
     return (
       <div
         className="my-[16px] overflow-hidden rounded-[10px]"
@@ -240,28 +325,18 @@ const DiagramCanvas: React.FC<{ code: string; colorMode: string }> = ({ code, co
           {kind}
         </span>
       </div>
-      {/* Scoped overrides: diagram chrome inherits Apsis type + crisp hairlines. */}
-      <style>{`
-        .ap-mermaid svg { max-width: 100%; height: auto; }
-        .ap-mermaid .nodeLabel, .ap-mermaid .edgeLabel, .ap-mermaid .label {
-          font-family: var(--font-ui) !important;
-          font-size: 12.5px;
-        }
-        .ap-mermaid .edgeLabel rect, .ap-mermaid .edgeLabel foreignObject div {
-          background-color: var(--surface-solid) !important;
-        }
-        .ap-mermaid .node rect, .ap-mermaid .node circle, .ap-mermaid .node polygon {
-          stroke-width: 1.2px;
-        }
-        .ap-mermaid .cluster rect {
-          rx: 8; ry: 8;
-          stroke-dasharray: 3 3;
-        }
-      `}</style>
-      <div
-        className="ap-mermaid overflow-x-auto px-[14px] py-[12px]"
-        dangerouslySetInnerHTML={{ __html: svg }}
-      />
+      {/* Isolated SVG image, not inline SVG: the diagram renders at its own
+          intrinsic size and shrinks to the block width without touching the
+          app document. */}
+      <div className="ap-mermaid overflow-x-auto px-[14px] py-[12px]">
+        <img
+          className="ap-mermaid-image block h-auto max-w-full"
+          src={imageUrl}
+          alt={kind === "diagram" ? "Mermaid diagram" : `Mermaid ${kind} diagram`}
+          draggable={false}
+          decoding="async"
+        />
+      </div>
     </figure>
   );
 };

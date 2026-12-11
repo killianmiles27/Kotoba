@@ -150,7 +150,8 @@ pub fn apply_tracked_changes(original: &[u8], edits: &[RedlineEdit], author: &st
         let mut file = archive.by_index(index).map_err(|e| format!("read docx entry: {e}"))?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(|e| format!("read docx part: {e}"))?;
-        parts.push((file.name().to_string(), bytes));
+        let part_name = file.name().map_err(|e| format!("read docx entry name: {e}"))?.into_owned();
+        parts.push((part_name, bytes));
     }
     let document_index = parts.iter().position(|(name, _)| name == "word/document.xml").ok_or("missing word/document.xml")?;
     let mut document = String::from_utf8(parts[document_index].1.clone()).map_err(|e| format!("document.xml is not UTF-8: {e}"))?;
@@ -597,7 +598,7 @@ pub fn semantic_redline_diff(before: &[u8], after: &[u8]) -> Result<SemanticRedl
 
 fn part_names(docx: &[u8]) -> Result<BTreeSet<String>, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(docx)).map_err(|e| format!("open docx: {e}"))?;
-    Ok((0..archive.len()).map(|i| archive.by_index(i).map(|f| f.name().to_string()).unwrap_or_default()).filter(|s| !s.is_empty()).collect())
+    Ok((0..archive.len()).map(|i| archive.by_index(i).map(|f| f.name().map(|n| n.into_owned()).unwrap_or_default()).unwrap_or_default()).filter(|s| !s.is_empty()).collect())
 }
 
 /// LCS-based word-level diff, deterministic for equal-cost paths.
@@ -721,7 +722,7 @@ mod tests {
             let mut file = archive.by_index(i).unwrap();
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes).unwrap();
-            parts.push((file.name().to_string(), bytes));
+            parts.push((file.name().unwrap().into_owned(), bytes));
         }
         for (name, bytes) in &mut parts {
             if name == "word/document.xml" {
@@ -792,7 +793,7 @@ mod tests {
             let mut file = archive.by_index(i).unwrap();
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes).unwrap();
-            parts.push((file.name().to_string(), bytes));
+            parts.push((file.name().unwrap().into_owned(), bytes));
         }
         for (name, bytes) in &mut parts {
             if name == "word/document.xml" {

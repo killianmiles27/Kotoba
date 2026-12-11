@@ -97,7 +97,8 @@ pub fn parse_workbook(bytes: &[u8]) -> Result<WorkbookSnapshot, String> {
         let mut file = archive.by_index(index).map_err(|e| format!("xlsx entry: {e}"))?;
         let mut buf = Vec::new();
         file.read_to_end(&mut buf).map_err(|e| format!("xlsx part: {e}"))?;
-        parts.insert(file.name().to_string(), buf);
+        let part_name = file.name().map_err(|e| format!("xlsx entry name: {e}"))?.into_owned();
+        parts.insert(part_name, buf);
     }
     let text = |name: &str| -> String { parts.get(name).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default() };
     let workbook_xml = text("xl/workbook.xml");

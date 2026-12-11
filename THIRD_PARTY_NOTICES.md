@@ -1,182 +1,74 @@
 # Third-Party Notices — Kotoba
 
-Kotoba `v0.1.4` is an `AGPL-3.0-only` application built on permissively
-licensed open-source libraries; the recorded v2 target is `Apache-2.0` (see
-**License Strategy Note** below). This file is the complete attribution
-ledger required by `OPEN_SOURCE_BLUEPRINT.md` §3 and is up to date through
-the M1/M2/M6 security additions (signed audit chain, air-gap guard, OS
-sandbox, headless CLI, MCP plugin hub, editable memory, scheduler, voice
-transcription IPC). It must be kept current as dependencies are added.
+Kotoba is licensed under **AGPL-3.0-only** (see [`LICENSE`](LICENSE)). It is built on open-source libraries listed below. Full license texts are distributed with each respective package (`node_modules/<pkg>/LICENSE*`, the Cargo registry cache, and the lockfiles `package-lock.json` / `src-tauri/Cargo.lock`); this file is the attribution ledger and must be updated in the same change whenever a direct dependency is added or removed.
 
-Copies of full license texts are distributed with each respective package.
-Copyright notices below are summarized; authoritative texts live in the
-packages themselves (`node_modules/<pkg>/LICENSE*`, `~/.cargo/registry/…`).
-All bundled third-party dependencies are permissively licensed
-(MIT / Apache-2.0 / ISC / BSD); no copyleft (GPL/AGPL) or commercial-only
-third-party code is bundled. This describes third-party code only — it does
-not change Kotoba's own application license.
+Direct dependencies are permissively licensed (MIT / Apache-2.0 / ISC / BSD, and SIL Open Font License for the bundled fonts). Transitive dependencies carry their own licenses as recorded in their package metadata.
 
-## Applications & Platforms
+## Applications & platforms
 
-- **Tauri** (MIT / Apache-2.0) — `tauri`, `tauri-build`, `@tauri-apps/api`,
-  `@tauri-apps/cli`. Desktop shell + IPC. Copyright The Tauri Authors.
-- **WebView2** (Microsoft) — pre-installed Chromium runtime used on Windows.
+- **Tauri** (MIT / Apache-2.0) — `tauri`, `tauri-build`, `@tauri-apps/api`, `@tauri-apps/cli`. Desktop shell + IPC. Copyright The Tauri Authors.
+- **WebView2** (Microsoft) — Chromium runtime pre-installed on Windows, used as the app's webview.
 
-## Rust Backend (`src-tauri/`)
+## Rust backend (`src-tauri/`, direct dependencies from `Cargo.toml`)
 
-- **Tauri** (MIT / Apache-2.0) — `tauri` (with `unstable` multi-webview
-  feature), `tauri-build`. Desktop shell, window chrome, IPC commands,
-  and the native child WebView used by the watchable browser pane.
-  Copyright The Tauri Authors.
-- **Serde / serde_json** (MIT / Apache-2.0) — serialization for IPC and
-  storage rows.
+- **Tauri** (MIT / Apache-2.0) — desktop shell, window chrome, IPC commands, and the native child WebView used by the Live Browser pane.
+- **Serde / serde_json / yaml_serde** (MIT / Apache-2.0) — serialization for IPC, storage rows, and policy/skill manifests. (The v1.0.1 release used `serde_yaml`; the current tree uses the maintained `yaml_serde` fork.)
 - **Tokio** (MIT) — async runtime (streaming, background ticker).
-- **Rusqlite** (MIT) — SQLite bindings (`bundled`), including the FTS5
-  virtual table and triggers used for cross-conversation memory search.
-- **Keyring** (MIT / Apache-2.0) — OS credential-manager access
-  (Windows Credential Manager / macOS Keychain / Secret Service).
-- **Reqwest** (MIT / Apache-2.0) — HTTP/SSE client for all LLM provider
-  adapters and the `/audio/transcriptions` STT request.
-- **Axum** (MIT) — dev-only QA RPC HTTP server (`src-tauri/src/qa/`).
-- **Zip** (MIT) — ZIP archive support (artifact export / packaging
-  helpers), `deflate` feature without default compression features.
+- **Rusqlite** (MIT) — SQLite bindings (`bundled`), including FTS5 used for memory/knowledge search.
+- **Keyring** (MIT / Apache-2.0) — OS credential-manager access (Windows Credential Manager / macOS Keychain / Secret Service).
+- **Reqwest** (MIT / Apache-2.0) — HTTP/SSE client for provider adapters, web fetching, and speech-to-text requests (rustls TLS).
+- **Axum** (MIT) — loopback QA RPC HTTP server (dev/QA mode only).
+- **dom_smoothie / htmd** — HTML-to-markdown conversion for web-page extraction.
+- **Zip / flate2** — ZIP archive support (artifact export / packaging helpers).
 - **UUID** (MIT / Apache-2.0) — identifier generation.
 - **Chrono** (MIT / Apache-2.0) — date/time.
 - **Thiserror** (MIT / Apache-2.0) — error types.
 - **Tracing / tracing-subscriber** (MIT) — logging.
 - **Futures-util** (MIT / Apache-2.0) — stream combinators for SSE.
-- **Async-trait** (MIT / Apache-2.0) — `LlmProvider` trait objects.
-- **Tokio-util** (MIT) — `CancellationToken` for stream cancellation.
+- **Async-trait** (MIT / Apache-2.0) — provider trait objects.
+- **Tokio-util** (MIT / Apache-2.0) — `CancellationToken` for stream cancellation.
 - **Base64** (MIT / Apache-2.0) — decoding recorded audio for STT.
 - **SHA-2** (MIT / Apache-2.0) — hashing helpers.
 - **Rand** (MIT / Apache-2.0) — random helpers.
 - **URL** (MIT / Apache-2.0) — URL parsing.
-- **ed25519-dalek 2** (MIT / Apache-2.0) — Ed25519 signatures for audit
-  checkpoints, signed skill manifests/packs, and offline admin policy or
-  plugin bundles (v2 M1/M4). Copyright the dalek contributors.
-- **aes-gcm 0.10** (MIT / Apache-2.0) — AES-256-GCM authenticated encryption
-  for matter-scoped workspace/database and file encryption (v2 M5).
-  Copyright the RustCrypto authors.
-- **regex 1** (MIT / Apache-2.0) — deterministic DLP/PII/PHI pattern scanning
-  and Office/PDF safety checks (v2 M1/M3). Copyright the rust-lang contributors.
-- **serde_yaml 0.9** (MIT / Apache-2.0) — signed admin policy and skill
-  manifest deserialization alongside `serde_json` (v2 M1/M4).
-- **clap 4** (MIT / Apache-2.0) — argument parsing for `kotoba-cli run`,
-  `replay`, and `audit verify` (v2 M6).
-- **hex 0.4** (MIT / Apache-2.0) — hex encoding/decoding of Ed25519 public
-  keys, signatures, and SHA-256 digests in audit/trace output (v2 M1/M6).
-- **windows-sys 0.59** (MIT / Apache-2.0) — Windows Job Objects, Restricted
-  Tokens, and process/thread security APIs backing the OS sandbox
-  (v2 M2, Windows target only). Copyright Microsoft Corporation.
+- **ed25519-dalek** (MIT / Apache-2.0) — Ed25519 signatures for audit checkpoints and signed skill/policy bundles.
+- **aes-gcm** (MIT / Apache-2.0) — AES-256-GCM authenticated encryption module.
+- **regex** (MIT / Apache-2.0) — pattern scanning.
+- **clap** (MIT / Apache-2.0) — argument parsing for `kotoba-cli`.
+- **hex** (MIT / Apache-2.0) — hex encoding/decoding of digests and signatures.
+- **webview2-com / windows-core / windows-sys** (MIT / Apache-2.0) — Windows WebView2 embedding and Job Object / process APIs (Windows target only). Copyright Microsoft Corporation.
 
-## Frontend (`src/`)
+## Frontend (`src/`, direct dependencies from `package.json`)
 
-- **React** (MIT) — `react`, `react-dom`, `@types/react`,
-  `@types/react-dom`.
+- **React** (MIT) — `react`, `react-dom`, `@types/react`, `@types/react-dom`.
 - **Vite** (MIT) — `vite`, `@vitejs/plugin-react`.
 - **TypeScript** (Apache-2.0) — `typescript`.
 - **Tailwind CSS** (MIT) — `tailwindcss`, `@tailwindcss/vite`.
-- **Zustand** (MIT) — `zustand`. Application store (conversations,
-  studios, memories, MCP servers, scheduled tasks, ASCII backdrop mode).
-- **Framer Motion** (MIT) — `framer-motion`. Micro-animations and layout
-  transitions.
+- **Fontsource variable fonts** (SIL Open Font License 1.1) — `@fontsource-variable/jetbrains-mono`, `@fontsource-variable/plus-jakarta-sans`, `@fontsource-variable/source-serif-4`. Bundled locally; the app does not fetch fonts from a CDN.
+- **Zustand** (MIT) — `zustand`. Application store.
+- **Framer Motion** (MIT) — `framer-motion`. Micro-animations and layout transitions.
 - **Lucide** (ISC) — `lucide-react`. Icon library.
-- **TipTap** (MIT) — `@tiptap/react`, `@tiptap/starter-kit`,
-  `@tiptap/pm`, `@tiptap/extension-collaboration`,
-  `@tiptap/extension-highlight`, `@tiptap/extension-placeholder`,
-  `@tiptap/extension-underline`. Docs-studio rich-text editing.
-- **ProseMirror** (MIT) — `prosemirror-*` (via `@tiptap/pm`). The editor
-  core beneath TipTap.
-- **Yjs** (MIT) — `yjs`. CRDT document state for live human + AI
-  collaborative editing in the Docs studio.
-- **Excalidraw** (MIT) — `@excalidraw/excalidraw`. Whiteboard & diagram
-  engine. Copyright Excalidraw.
+- **TipTap** (MIT) — `@tiptap/core`, `@tiptap/pm`, `@tiptap/starter-kit`, `@tiptap/extension-highlight`, `@tiptap/extension-placeholder`, `@tiptap/extension-underline`. Docs-studio rich-text editing (ProseMirror-based).
+- **Excalidraw** (MIT) — `@excalidraw/excalidraw`. Whiteboard & diagram engine. Copyright Excalidraw.
 - **Recharts** (MIT) — `recharts`. Interactive charts for generative UI.
-- **Mermaid** (MIT) — `mermaid`. Text-to-diagram rendering
-  (whiteboard / inline diagrams).
-- **KaTeX** (MIT) — `katex`, `rehype-katex`, `remark-math`. Math
-  rendering in chat and documents.
-- **React Markdown** (MIT) — `react-markdown`, `remark-gfm`. Markdown
-  rendering in chat and documents.
-- **Playwright Core** (Apache-2.0) — `playwright-core`, CDP QA harness
-  only (`scripts/ui-qa.mjs`, `AGENT_UI_TESTING.md`); not shipped in the
-  app bundle.
+- **Mermaid** (MIT) — `mermaid`. Text-to-diagram rendering.
+- **KaTeX** (MIT) — `katex`, `rehype-katex`, `remark-math`. Math rendering in chat and documents.
+- **React Markdown** (MIT) — `react-markdown`, `remark-gfm`. Markdown rendering in chat and documents.
+- **Playwright Core** (Apache-2.0) — `playwright-core`, QA harness only (`scripts/`); not shipped in the app bundle.
 
-## Architectural Inspiration & Planned Engines
+## Architectural inspiration
 
-Per `OPEN_SOURCE_BLUEPRINT.md` §3, the following permissively licensed
-projects are credited. Where no code is bundled, clean-room patterns
-were reimplemented in Rust/TypeScript; where code is bundled, the
-license above governs.
+Early research into reference projects (and which licenses permit borrowing or adapting their patterns) is retained in [`docs/reference/OPEN_SOURCE_BLUEPRINT.md`](docs/reference/OPEN_SOURCE_BLUEPRINT.md). Notable positions from that audit, still in effect:
 
-- **OfficeCLI** (`iOfficeAI/OfficeCLI`, Apache-2.0) — inspiration for preserving
-  OOXML document structure. Kotoba uses its native Rust Office engine.
-  Copyright iOfficeAI.
-- **OpenUI** (`thesysdev/open-intelligent-ui`, MIT) — inspiration for inline
-  generative UI. Kotoba renders its own widget schema in React.
-  Copyright Thesys.
-- **Excalidraw** (MIT) — see Frontend; also the architectural choice
-  for the whiteboard engine (chosen over the commercial tldraw SDK).
-- **FortuneSheet** (MIT) — inspiration for the Sheets studio. Kotoba uses
-  a native spreadsheet grid and Rust workbook engine.
-  Copyright FortuneSheet contributors.
-- **TipTap / ProseMirror / Yjs** (MIT) — see Frontend; the Docs-studio
-  collaborative-editing foundation.
-- **Tauri** (MIT / Apache-2.0) — see above; desktop shell.
-- **whisper.cpp / whisper-rs** (MIT / Unlicense) — local offline
-  speech-to-text backend planned for M5 voice dictation
-  (`ggml-tiny.en` / `ggml-base.en` weights). Cloud STT via
-  OpenAI-compatible `/audio/transcriptions` is implemented in M5/M6.
-- **Hermes Agent** (`NousResearch/hermes-agent`, MIT) — SQLite FTS5
-  cross-session memory patterns and editable "what the assistant
-  remembers" panel.
-- **Eigent** (`eigent-ai/eigent`, Apache-2.0) — Project → Conversation →
-  Artifacts hierarchy, human-in-the-loop approvals, and scheduled
-  recurring workflows.
-- **GenOffice** (`genspark-ai/genoffice`, Apache-2.0) — byte-preserving
-  Office edit patterns and PDF reader / tracked-changes UX.
-- **AionUi** (`iOfficeAI/AionUi`, Apache-2.0) — local-first SQLite state
-  design, unified multi-format preview, MCP tool governance.
-- **OpenWork** (`different-ai/openwork`, MIT core only) — centralized
-  local MCP Server Hub with simple toggleable plugin UX (M6 MCP hub).
-  Nothing from OpenWork `/ee` (proprietary) was used.
-- **LobsterAI** (`netease-youdao/LobsterAI`, MIT) — strict privilege
-  boundary between UI renderer and OS-level execution.
-- **CopilotKit / AG-UI** (MIT) — typed event-streaming protocol
-  inspiration (`TEXT_DELTA`, `TOOL_CALL_START`, etc. over Tauri
-  events).
+- **Cherry Studio** (AGPL-3.0) — no code copied; clean-room UX inspiration only.
+- **tldraw** (commercial) — not used; Excalidraw (MIT) is the whiteboard engine.
+- **OpenWork `/ee`** (proprietary) — never used; only the MIT-licensed core concept informed the MCP hub design.
+- **OfficeCLI follow-up paths** — Kotoba uses its native Rust Office engine; see the blueprint for the original analysis.
 
-## Explicitly Excluded
+## Adding dependencies
 
-- **Cherry Studio** (`CherryHQ/cherry-studio`, AGPL-3.0) — **no code copied**;
-  clean-room UX inspiration only.
-- **tldraw** (commercial) — excluded; **Excalidraw** (MIT) is the chosen
-  whiteboard engine.
-- **OpenWork `/ee`** (proprietary) — never touched.
-- **Univer XLSX import/export bridge** (commercial) — excluded.
-  Kotoba's native workbook engine handles `.xlsx` import and export.
+Before adding a Rust or npm dependency:
 
-## License Strategy Note (v2)
-
-Kotoba `v0.1.4` is licensed `AGPL-3.0-only`. Strong copyleft protects the
-commons but can trigger legal review or block distribution in hospital,
-enterprise, and defense procurement. The recorded **v2 decision** is to
-relicense the Kotoba codebase to **Apache-2.0** to maximize enterprise and
-defense adoption. Full rationale and deployer-facing wording are in
-`SECURITY.md` §9.
-
-The decision is not self-executing: until copyright holders approve and
-`LICENSE`, `package.json`, and `src-tauri/Cargo.toml` are updated, the
-repository legally remains `AGPL-3.0-only`. Every bundled third-party
-dependency listed above is permissive; the AGPL-licensed **Cherry Studio**
-and the commercial `tldraw` / `Univer` bridge remain explicitly excluded.
-
-## License Compliance
-
-CI must fail on copyleft / commercial-only additions:
-`cargo deny check licenses` and an npm `license-checker` equivalent
-(see `OPEN_SOURCE_BLUEPRINT.md` §3). New Rust or npm dependencies must
-be reviewed against the permissive allow-list (MIT / Apache-2.0 / ISC /
-BSD) before merging, and this file updated in the same change. Such a
-dependency is a release blocker for both the `AGPL-3.0-only` v0.1.4 line
-and the planned `Apache-2.0` v2 line.
+1. Check its license against this ledger — permissive licenses (MIT / Apache-2.0 / ISC / BSD / OFL for fonts) only; copyleft (GPL/AGPL) or commercial-only packages are a release blocker unless the maintainers explicitly approve an exception here.
+2. Update this file in the same change.
+3. Bring any license/attestation CI gate into agreement with the new entry.

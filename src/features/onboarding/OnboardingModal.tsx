@@ -543,7 +543,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
   const handleConnect = async () => {
     if (!selected || busy) return;
     if (selected.needsKey && !apiKey.trim()) {
-      setErr("Paste your key to continue — it stays on this computer.");
+      setErr("Paste your key to continue — it is stored in this computer's credential store.");
       return;
     }
     setBusy(true);
@@ -992,7 +992,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                 </div>
 
                 <p className="text-center text-[11.5px] leading-[16px]" style={{ color: "var(--muted)" }}>
-                  Your keys and logins stay on this computer — Kotoba never sends them anywhere else.
+                  Kotoba stores credentials in your system credential store and sends them to your selected provider to authenticate requests.
                 </p>
               </div>
             )}
@@ -1388,7 +1388,7 @@ const OnboardingModalInner: React.FC<OnboardingModalProps> = ({
                       </button>
                     </div>
                     <p className="mt-[4px] text-[11px] leading-[15px]" style={{ color: "var(--muted)" }}>
-                      Find it on your account page. It never leaves this computer.
+                      Find it on your provider’s account page. Kotoba stores it in your system credential store and uses it to authenticate requests to the configured endpoint.
                     </p>
                   </div>
                 )}

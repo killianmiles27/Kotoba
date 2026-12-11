@@ -1,9 +1,10 @@
 import React, { useRef, useState } from "react";
-import { AlertTriangle, Check, Download, Moon, RotateCcw, Sun, Trash2, Upload } from "lucide-react";
+import { AlertTriangle, Check, Download, Moon, RotateCcw, Sun, Upload } from "lucide-react";
 import { useKotobaStore } from "../../lib/store";
 import { ACETATE_BINDER_THEME } from "../../theme/builtinThemes";
 import { downloadThemeManifest } from "../../theme/themeEngine";
 import { validateThemeManifest, type ThemeExtensionManifest } from "../../theme/themeSchema";
+import { ConfirmDeleteButton } from "../../components/ConfirmDeleteButton";
 
 const MODES = [
   {
@@ -364,16 +365,14 @@ export const ThemesPanel = React.memo(function ThemesPanel() {
                 >
                   <Download className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void removeCustomTheme(custom.id)}
-                  aria-label={`Remove ${custom.name}`}
+                <ConfirmDeleteButton
+                  ariaLabel={`Remove ${custom.name}`}
+                  confirmAriaLabel={`Confirm removal of ${custom.name}`}
                   title="Remove custom theme"
-                  data-testid={`theme-remove-${custom.id}`}
+                  testId={`theme-remove-${custom.id}`}
+                  onConfirm={() => void removeCustomTheme(custom.id)}
                   className="kt-btn-icon flex h-[26px] w-[26px] items-center justify-center hover:text-[var(--danger)]"
-                >
-                  <Trash2 className="h-[13px] w-[13px]" strokeWidth={1.75} aria-hidden="true" />
-                </button>
+                />
               </span>
             </div>
           ))}

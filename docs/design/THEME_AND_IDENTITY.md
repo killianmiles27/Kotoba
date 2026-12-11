@@ -1,3 +1,5 @@
+> **Historical design document.** These pre-launch naming and theme proposals are superseded by [`DESIGN.md`](../../DESIGN.md) and [`PRODUCT.md`](../../PRODUCT.md) at the repository root. Retained for design history.
+
 # Brand Names, Visual Themes & Reactive ASCII Background Spec
 
 This document proposes **app name ideas**, **retro-modern logo concepts**, **3 distinct visual theme directions**, and the **complete technical specification for the opt-in Contextual Reactive ASCII/Kana Background Engine**.

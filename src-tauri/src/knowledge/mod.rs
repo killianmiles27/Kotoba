@@ -440,7 +440,7 @@ fn extract_xlsx_text(path: &Path) -> Result<String, String> {
     let mut sheet_names: Vec<String> = Vec::new();
     for idx in 0..archive.len() {
         if let Ok(entry) = archive.by_index(idx) {
-            let name = entry.name().to_string();
+            let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
             if name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml") {
                 sheet_names.push(name);
             }
@@ -688,7 +688,7 @@ fn extract_pptx_text(path: &Path) -> Result<String, String> {
     let mut slide_names: Vec<String> = Vec::new();
     for idx in 0..archive.len() {
         if let Ok(entry) = archive.by_index(idx) {
-            let name = entry.name().to_string();
+            let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
             if name.starts_with("ppt/slides/slide") && name.ends_with(".xml") {
                 slide_names.push(name);
             }
@@ -1742,7 +1742,7 @@ mod tests {
             use std::io::Write;
             zip.start_file(
                 "word/document.xml",
-                zip::write::FileOptions::<()>::default(),
+                zip::write::SimpleFileOptions::default(),
             )
             .unwrap();
             zip.write_all(b"<?xml version=\"1.0\"?><w:document><w:body><w:p><w:r><w:t>Alpha beta</w:t></w:r></w:p></w:body></w:document>")
@@ -2018,7 +2018,7 @@ mod tests {
             let mut zip = zip::ZipWriter::new(file);
             zip.start_file(
                 "word/document.xml",
-                zip::write::FileOptions::<()>::default(),
+                zip::write::SimpleFileOptions::default(),
             )
             .unwrap();
             // > MAX_ZIP_ENTRY_BYTES of highly compressible zeros.

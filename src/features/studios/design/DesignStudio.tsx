@@ -19,6 +19,7 @@ import { useKotobaStore } from "../../../lib/store";
 import type { Artifact, ExportResult } from "../../../lib/types";
 import { openPathInDefaultApp } from "../../../lib/ipc";
 import { AgentCursorOverlay } from "../../../components/AgentCursorOverlay";
+import { useMenuKeyboard } from "../../../app/useMenuKeyboard";
 
 interface DesignToast {
   message: string;
@@ -192,6 +193,17 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
   const [toast, setToast] = useState<DesignToast | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportTriggerRef = useRef<HTMLButtonElement | null>(null);
+  // APG menu-button behaviour (roving tabindex, arrows/typeahead, focus
+  // return) shared with the composer menus. The format menu hangs off the
+  // split button's chevron, not the primary "Export" button.
+  const exportMenu = useMenuKeyboard({
+    open: exportOpen,
+    containerRef: exportMenuRef,
+    triggerRef: exportTriggerRef,
+    onRequestOpen: () => setExportOpen(true),
+    onRequestClose: () => setExportOpen(false),
+  });
 
   useEffect(() => {
     setHtml(initial.html);
@@ -230,24 +242,6 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingCode]);
-
-  useEffect(() => {
-    if (!exportOpen) return;
-    const handlePointerDown = (event: PointerEvent) => {
-      if (exportMenuRef.current && !exportMenuRef.current.contains(event.target as Node)) {
-        setExportOpen(false);
-      }
-    };
-    const handleKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setExportOpen(false);
-    };
-    window.addEventListener("pointerdown", handlePointerDown);
-    window.addEventListener("keydown", handleKey);
-    return () => {
-      window.removeEventListener("pointerdown", handlePointerDown);
-      window.removeEventListener("keydown", handleKey);
-    };
-  }, [exportOpen]);
 
   const showToast = (message: string, path?: string) => {
     setToast({ message, path });
@@ -430,7 +424,7 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
               <span>Source</span>
             </button>
 
-            <div ref={exportMenuRef} className="relative flex items-center">
+            <div ref={exportMenuRef} className="relative flex items-center" onBlur={exportMenu.onWrapperBlur}>
               <button
                 type="button"
                 onClick={() => void handleExport("html")}
@@ -444,10 +438,13 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setExportOpen((open) => !open)}
+                ref={exportTriggerRef}
+                onClick={exportMenu.onTriggerClick}
+                onKeyDown={exportMenu.onTriggerKeyDown}
                 aria-label="Choose export format"
                 aria-haspopup="menu"
                 aria-expanded={exportOpen}
+                aria-controls="design-export-menu"
                 data-testid="export-menu-btn"
                 className="kt-btn-secondary flex h-[28px] w-[24px] shrink-0 items-center justify-center rounded-l-none rounded-r-[6px]"
                 style={{ border: "1px solid var(--border-strong)", borderLeft: "none" }}
@@ -456,8 +453,10 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
               </button>
               {exportOpen && (
                 <div
+                  id="design-export-menu"
                   role="menu"
                   aria-label="Export formats"
+                  onKeyDown={exportMenu.onMenuKeyDown}
                   className="absolute top-[32px] right-0 z-50 w-[228px] rounded-[6px] p-[4px]"
                   style={{
                     backgroundColor: "var(--surface-solid)",
@@ -472,6 +471,7 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
                     Export artboard
                   </div>
                   <button
+                    {...exportMenu.getItemProps(0)}
                     type="button"
                     role="menuitem"
                     data-testid="export-html-item"
@@ -488,6 +488,7 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
                     </span>
                   </button>
                   <button
+                    {...exportMenu.getItemProps(1)}
                     type="button"
                     role="menuitem"
                     data-testid="export-svg-btn"
@@ -504,6 +505,7 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
                     </span>
                   </button>
                   <button
+                    {...exportMenu.getItemProps(2)}
                     type="button"
                     role="menuitem"
                     data-testid="export-pdf-btn"
@@ -520,6 +522,7 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
                     </span>
                   </button>
                   <button
+                    {...exportMenu.getItemProps(3)}
                     type="button"
                     role="menuitem"
                     data-testid="export-png-btn"
@@ -536,6 +539,7 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
                     </span>
                   </button>
                   <button
+                    {...exportMenu.getItemProps(4)}
                     type="button"
                     role="menuitem"
                     data-testid="export-print-btn"
