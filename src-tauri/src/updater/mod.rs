@@ -1284,9 +1284,8 @@ mod tests {
             InstallerKind::Msi => "Kotoba_0.1.7_x64_en-US.msi",
             InstallerKind::Nsis => "Kotoba_0.1.7_x64-setup.exe",
         };
-        let installer =
-            std::path::PathBuf::from(r"C:\Users\Thepr\AppData\Local\Temp\kotoba-updates")
-                .join(asset_name);
+        let update_dir = Path::new(r"C:\Users\Test User\AppData\Local\Temp\kotoba-updates");
+        let installer = update_dir.join(asset_name);
         let relaunch = Path::new(r"C:\Program Files\Kotoba\kotoba.exe");
         build_windows_installer_script(
             installer.as_path(),
@@ -1294,7 +1293,7 @@ mod tests {
             kind,
             if with_relaunch { Some(relaunch) } else { None },
             4242,
-            Path::new(r"C:\Users\Thepr\AppData\Local\Temp\kotoba-updates\install-result.json"),
+            &update_dir.join("install-result.json"),
             Some("0.1.7"),
         )
     }

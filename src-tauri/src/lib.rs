@@ -17,6 +17,7 @@ pub mod office;
 pub mod policy;
 pub mod providers;
 pub mod qa;
+pub mod quick_assistant;
 pub mod scheduler;
 pub mod secrets;
 pub mod sandbox;
@@ -436,6 +437,14 @@ pub fn run() {
             commands::resolve_human_help,
             commands::truncate_messages_from,
             commands::fork_conversation_from,
+            commands::list_conversation_snapshots,
+            commands::restore_conversation_snapshot,
+            quick_assistant::get_quick_assistant_config,
+            quick_assistant::save_quick_assistant_config,
+            quick_assistant::open_quick_assistant,
+            quick_assistant::hide_quick_assistant,
+            quick_assistant::quit_quick_assistant,
+            quick_assistant::continue_in_main_workspace,
             commands::create_artifact,
             commands::get_artifact,
             commands::update_artifact,

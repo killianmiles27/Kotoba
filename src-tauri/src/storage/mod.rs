@@ -19,6 +19,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use self::encryption::{LegalHold, LegalHoldRegistry};
 use crate::providers::airgap::DeploymentProfile;
@@ -57,7 +58,168 @@ fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// A recoverable snapshot of a conversation tail (A05 reversible
+/// regeneration/edits). `payload_json` is the JSON array of `Message` rows
+/// starting at `anchor_message_id` (the first truncated message) through the
+/// end of the conversation at capture time, in `rowid` order.
+/// `anchor_offset` is how many messages preceded the anchor when the
+/// snapshot was taken, so restoring can find the same logical turn even
+/// after the anchor row itself was deleted and re-sent with a fresh id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationSnapshot {
+    pub id: String,
+    pub conversation_id: String,
+    pub anchor_message_id: String,
+    pub anchor_offset: i64,
+    pub payload_json: String,
+    pub created_at: String,
+}
 
+fn payload_json_of(messages: &[Message]) -> String {
+    serde_json::to_string(messages).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Persist `payload` as a conversation snapshot unless an identical payload
+/// for the same turn is already stored (switching versions back and forth
+/// must not mint duplicate snapshots). No-op for an empty tail.
+fn insert_snapshot_tx(
+    conn: &Connection,
+    conversation_id: &str,
+    anchor_offset: i64,
+    payload: &[Message],
+    now: &str,
+) -> Result<(), StorageError> {
+    let Some(first) = payload.first() else {
+        return Ok(());
+    };
+    let payload_json = payload_json_of(payload);
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversation_snapshots WHERE conversation_id = ?1 AND anchor_offset = ?2 AND payload_json = ?3)",
+        params![conversation_id, anchor_offset, payload_json],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        conn.execute(
+            "INSERT INTO conversation_snapshots (id, conversation_id, anchor_message_id, anchor_offset, payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![new_id(), conversation_id, first.id, anchor_offset, payload_json, now],
+        )?;
+    }
+    Ok(())
+}
+
+
+/// Scope of a memory (C03). `None`/`None` is personal (visible in every
+/// project/conversation); a project id restricts visibility to that
+/// project; a conversation id restricts it to that exact conversation.
+/// Legacy rows (pre-C03) have NULL scope columns and read as personal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryScope {
+    #[serde(default)] pub project_id: Option<String>,
+    #[serde(default)] pub conversation_id: Option<String>,
+}
+impl MemoryScope {
+    pub fn personal() -> Self { Self::default() }
+    pub fn project(project_id: impl Into<String>) -> Self { Self { project_id: Some(project_id.into()), conversation_id: None } }
+    pub fn conversation(conversation_id: impl Into<String>, project_id: Option<String>) -> Self { Self { project_id, conversation_id: Some(conversation_id.into()) } }
+    pub fn is_personal(&self) -> bool { self.project_id.is_none() && self.conversation_id.is_none() }
+    pub fn label(&self) -> &'static str {
+        if self.conversation_id.is_some() { "conversation" } else if self.project_id.is_some() { "project" } else { "personal" }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopedMemoryItem { pub memory: MemoryItem, pub scope: MemoryScope }
+#[derive(Debug, Clone)]
+pub struct MemoryRetrievalQuery {
+    pub query: String,
+    pub project_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub limit: usize,
+    pub include_personal: bool,
+    pub exclude_temporary: bool,
+}
+impl Default for MemoryRetrievalQuery {
+    fn default() -> Self { Self { query: String::new(), project_id: None, conversation_id: None, limit: 20, include_personal: true, exclude_temporary: true } }
+}
+impl MemoryRetrievalQuery {
+    pub fn new(query: impl Into<String>) -> Self { Self { query: query.into(), ..Default::default() } }
+    pub fn for_project(query: impl Into<String>, project_id: impl Into<String>) -> Self { Self { query: query.into(), project_id: Some(project_id.into()), ..Default::default() } }
+    pub fn for_conversation(query: impl Into<String>, conversation_id: impl Into<String>, project_id: Option<String>) -> Self { Self { query: query.into(), conversation_id: Some(conversation_id.into()), project_id, ..Default::default() } }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoredMemory {
+    pub memory: MemoryItem,
+    pub scope: MemoryScope,
+    pub scope_label: String,
+    pub score: f64,
+    pub token_score: f64,
+    pub trigram_score: f64,
+    pub recency_score: f64,
+    pub scope_priority: f64,
+}
+/// Outcome of purging local artefacts of a temporary chat (C04).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TemporaryChatCleanupReport {
+    pub messages_deindexed: usize,
+    pub attachments_deleted: usize,
+    pub memories_forgotten: usize,
+}
+/// Pure C04 gate: temporary chats are never indexed/searched/remembered
+/// locally. This controls only local Kotoba storage; it cannot retract
+/// or guarantee deletion of data already sent to a remote provider.
+pub fn should_index_conversation(is_temporary: bool) -> bool { !is_temporary }
+pub fn memory_tokens(text: &str) -> Vec<String> {
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_string).collect()
+}
+fn memory_token_set(text: &str) -> std::collections::HashSet<String> { memory_tokens(text).into_iter().collect() }
+fn memory_trigrams(text: &str) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for tok in memory_tokens(text) {
+        let padded = format!("#{tok}#");
+        let chars: Vec<char> = padded.chars().collect();
+        if chars.len() >= 3 { for w in chars.windows(3) { out.insert(w.iter().collect()); } } else { out.insert(padded); }
+    }
+    out
+}
+fn jaccard(a: &std::collections::HashSet<String>, b: &std::collections::HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() { return 0.0; }
+    a.intersection(b).count() as f64 / a.union(b).count() as f64
+}
+fn recency_score_for(updated_at: &str) -> f64 {
+    // 30-day half-life-ish boost in [0,0.15]; unparseable dates get 0.
+    let Ok(ts) = chrono::DateTime::parse_from_rfc3339(updated_at) else { return 0.0 };
+    let age_days = (chrono::Utc::now() - ts.with_timezone(&chrono::Utc)).num_seconds() as f64 / 86400.0;
+    if age_days <= 0.0 { 0.15 } else { 0.15 * (-age_days / 90.0).exp() }
+}
+/// Pure relevance score (C03): token F1 + char-trigram Jaccard + recency.
+/// Returns (total_without_scope, token, trigram, recency). Updated-at is
+/// the memory row's timestamp; scope priority is added by the caller.
+pub fn score_memory_text(query: &str, content: &str, category: &str, updated_at: &str) -> (f64, f64, f64, f64) {
+    let q = memory_token_set(query); let d = memory_token_set(content);
+    let token = if q.is_empty() || d.is_empty() { 0.0 } else {
+        let inter = q.intersection(&d).count() as f64;
+        let p = inter / d.len() as f64; let r = inter / q.len() as f64;
+        if p + r == 0.0 { 0.0 } else { 2.0 * p * r / (p + r) }
+    };
+    // Category words count as document tokens too (small effect).
+    let trigram = jaccard(&memory_trigrams(query), &memory_trigrams(&format!("{content} {category}")));
+    let recency = recency_score_for(updated_at);
+    (0.60 * token + 0.40 * trigram + recency, token, trigram, recency)
+}
+fn memory_scope_eligible(scope: &MemoryScope, q: &MemoryRetrievalQuery) -> bool {
+    if scope.conversation_id.is_some() {
+        return q.conversation_id.as_deref() == scope.conversation_id.as_deref();
+    }
+    if scope.project_id.is_some() {
+        // Project-scoped memories NEVER leak into another (or no) project.
+        return q.project_id.as_deref() == scope.project_id.as_deref();
+    }
+    q.include_personal
+}
+fn memory_scope_priority(scope: &MemoryScope, q: &MemoryRetrievalQuery) -> f64 {
+    if scope.conversation_id.is_some() && q.conversation_id == scope.conversation_id { 0.10 }
+    else if scope.project_id.is_some() && q.project_id == scope.project_id { 0.06 }
+    else if scope.is_personal() { 0.02 } else { 0.0 }
+}
 /// Tokenise a free-text query into a safe FTS5 MATCH expression: every
 /// whitespace token becomes a quoted phrase (`"token"`) and the terms are
 /// OR-ed. Quotes inside a token are doubled to `""` (FTS5 escaping).
@@ -198,6 +360,39 @@ impl Database {
     fn migrate(&self) -> Result<(), StorageError> {
         let conn = self.lock_conn();
         schema::migrate(&conn)?;
+        // C03/C04 (additive, backward compatible): optional memory scope +
+        // temporary-conversation flag. Existing rows get NULL scope (personal)
+        // and is_temporary=0, so every pre-existing method keeps working.
+        // Columns are added here (not schema.rs) and only when missing.
+        for (table, column, ddl) in [
+            ("memories", "scope", "ALTER TABLE memories ADD COLUMN scope TEXT"),
+            ("memories", "project_id", "ALTER TABLE memories ADD COLUMN project_id TEXT"),
+            ("memories", "conversation_id", "ALTER TABLE memories ADD COLUMN conversation_id TEXT"),
+            ("conversations", "is_temporary", "ALTER TABLE conversations ADD COLUMN is_temporary INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let cols: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.filter_map(|r| r.ok()).collect();
+            drop(stmt);
+            if !cols.iter().any(|c| c == column) {
+                conn.execute(ddl, [])?;
+            }
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(project_id, conversation_id); CREATE INDEX IF NOT EXISTS idx_memories_conversation ON memories(conversation_id);")?;
+        // A05: reversible regeneration snapshots live beside the messages
+        // they replace, so a failed/cancelled replacement (or an app exit
+        // mid-send) can restore the original tail after a restart.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS conversation_snapshots (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                anchor_message_id TEXT NOT NULL,
+                anchor_offset INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_conversation_snapshots_conv
+                ON conversation_snapshots(conversation_id, created_at);",
+        )?;
         Ok(())
     }
 
@@ -474,7 +669,10 @@ impl Database {
         let match_expr = fts_literal_and_query(q);
         if match_expr.is_empty() { return Ok(Vec::new()); }
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare("SELECT m.conversation_id, c.title, m.id, m.role, snippet(messages_fts, 0, '...', '...', '...', 12), m.created_at FROM messages_fts f JOIN messages m ON m.rowid = f.rowid JOIN conversations c ON c.id = m.conversation_id WHERE messages_fts MATCH ?1 ORDER BY m.created_at DESC LIMIT 50")?;
+        // C04: temporary conversations are excluded from local search even
+        // though the insert trigger still writes FTS rows for live turns.
+        // (Local storage only — this says nothing about provider retention.)
+        let mut stmt = conn.prepare("SELECT m.conversation_id, c.title, m.id, m.role, snippet(messages_fts, 0, '...', '...', '...', 12), m.created_at FROM messages_fts f JOIN messages m ON m.rowid = f.rowid JOIN conversations c ON c.id = m.conversation_id WHERE messages_fts MATCH ?1 AND COALESCE(c.is_temporary, 0) = 0 ORDER BY m.created_at DESC LIMIT 50")?;
         let rows = stmt.query_map(params![match_expr], |row| Ok(SearchHit { conversation_id: row.get(0)?, conversation_title: row.get(1)?, message_id: row.get(2)?, role: row.get(3)?, snippet: row.get(4)?, created_at: row.get(5)? }))?;
         let mut out = Vec::new();
         for r in rows { out.push(r?); }
@@ -605,6 +803,11 @@ impl Database {
     /// The `messages_fts_delete` AFTER DELETE trigger keeps `messages_fts`
     /// in sync, so no manual FTS cleanup is needed. Returns the number of
     /// deleted message rows.
+    ///
+    /// A05: the tail being deleted is first persisted as a
+    /// `conversation_snapshots` row in the SAME transaction, so the
+    /// original answer and every subsequent turn stay recoverable even if
+    /// the replacement send then fails, is cancelled, or the app exits.
     pub fn truncate_messages_from(&self, conversation_id: &str, message_id: &str) -> Result<usize, StorageError> {
         let now = now_iso();
         let mut conn = self.lock_conn();
@@ -620,6 +823,34 @@ impl Database {
             }
             Err(e) => return Err(StorageError::Db(e)),
         };
+        // Snapshot BEFORE deleting: same turn position (`anchor_offset`)
+        // lets a later restore find this turn after a re-send created
+        // fresh message ids at the same offset.
+        let anchor_offset: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND rowid < ?2",
+            params![conversation_id, target_rowid],
+            |row| row.get(0),
+        )?;
+        let tail: Vec<Message> = {
+            let mut stmt = tx.prepare("SELECT id, conversation_id, role, content, thinking, tool_calls_json, created_at FROM messages WHERE conversation_id = ?1 AND rowid >= ?2 ORDER BY rowid ASC")?;
+            let rows = stmt.query_map(params![conversation_id, target_rowid], |row| {
+                Ok(Message {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    role: row.get(2)?,
+                    content: row.get(3)?,
+                    thinking: row.get(4)?,
+                    tool_calls_json: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+        insert_snapshot_tx(&tx, conversation_id, anchor_offset, &tail, &now)?;
         let deleted = tx.execute(
             "DELETE FROM messages WHERE conversation_id = ?1 AND rowid >= ?2",
             params![conversation_id, target_rowid],
@@ -630,6 +861,127 @@ impl Database {
         )?;
         tx.commit()?;
         Ok(deleted)
+    }
+
+    /// List a conversation's reversible-edit snapshots, oldest first.
+    /// Payloads are JSON `Message` arrays (see [`ConversationSnapshot`]
+    /// above); the frontend parses them to offer previous/next version
+    /// switching per turn.
+    pub fn list_conversation_snapshots(&self, conversation_id: &str) -> Result<Vec<ConversationSnapshot>, StorageError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare("SELECT id, conversation_id, anchor_message_id, anchor_offset, payload_json, created_at FROM conversation_snapshots WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC")?;
+        let rows = stmt.query_map(params![conversation_id], |row| {
+            Ok(ConversationSnapshot {
+                id: row.get(0)?,
+                conversation_id: row.get(1)?,
+                anchor_message_id: row.get(2)?,
+                anchor_offset: row.get(3)?,
+                payload_json: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Restore a snapshot in place of the current tail at the snapshot's
+    /// `anchor_offset`, returning the full transcript afterwards.
+    ///
+    /// The outgoing tail is itself snapshotted first (deduped), so version
+    /// switching is symmetric and reversible: restoring the previous
+    /// version preserves the version being left. Restoring the snapshot
+    /// that is already live is a no-op. Message ids and timestamps from
+    /// the payload are re-inserted verbatim (the rows were deleted on
+    /// capture, so no primary-key collision is possible). FTS stays in
+    /// sync via the insert/delete triggers.
+    pub fn restore_conversation_snapshot(&self, conversation_id: &str, snapshot_id: &str) -> Result<Vec<Message>, StorageError> {
+        let now = now_iso();
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let (anchor_offset, payload_json): (i64, String) = match tx.query_row(
+            "SELECT anchor_offset, payload_json FROM conversation_snapshots WHERE id = ?1 AND conversation_id = ?2",
+            params![snapshot_id, conversation_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ) {
+            Ok(v) => v,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return Err(StorageError::Message(format!("snapshot not found: {snapshot_id} in conversation {conversation_id}")));
+            }
+            Err(e) => return Err(StorageError::Db(e)),
+        };
+        let payload: Vec<Message> = serde_json::from_str(&payload_json)
+            .map_err(|e| StorageError::Message(format!("corrupt snapshot payload {snapshot_id}: {e}")))?;
+        // Current rows with rowids, so the tail starting at the snapshot's
+        // turn offset can be located even though ids changed on re-send.
+        let current_rows: Vec<(i64, Message)> = {
+            let mut stmt = tx.prepare("SELECT rowid, id, conversation_id, role, content, thinking, tool_calls_json, created_at FROM messages WHERE conversation_id = ?1 ORDER BY rowid ASC")?;
+            let rows = stmt.query_map(params![conversation_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    Message {
+                        id: row.get(1)?,
+                        conversation_id: row.get(2)?,
+                        role: row.get(3)?,
+                        content: row.get(4)?,
+                        thinking: row.get(5)?,
+                        tool_calls_json: row.get(6)?,
+                        created_at: row.get(7)?,
+                    },
+                ))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+        let offset = anchor_offset.max(0) as usize;
+        let current_tail: Vec<Message> = current_rows.iter().skip(offset).map(|(_, m)| m.clone()).collect();
+        if payload_json_of(&current_tail) != payload_json {
+            // Capture the outgoing version first so switching back is
+            // possible, then replace the tail with the snapshot payload.
+            insert_snapshot_tx(&tx, conversation_id, anchor_offset, &current_tail, &now)?;
+            if let Some(&(tail_rowid, _)) = current_rows.get(offset) {
+                tx.execute(
+                    "DELETE FROM messages WHERE conversation_id = ?1 AND rowid >= ?2",
+                    params![conversation_id, tail_rowid],
+                )?;
+            }
+            for msg in &payload {
+                tx.execute(
+                    "INSERT INTO messages (id, conversation_id, role, content, thinking, tool_calls_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![msg.id, conversation_id, msg.role, msg.content, msg.thinking, msg.tool_calls_json, msg.created_at],
+                )?;
+            }
+        }
+        tx.execute(
+            "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
+            params![now, conversation_id],
+        )?;
+        let restored: Vec<Message> = {
+            let mut stmt = tx.prepare("SELECT id, conversation_id, role, content, thinking, tool_calls_json, created_at FROM messages WHERE conversation_id = ?1 ORDER BY rowid ASC")?;
+            let rows = stmt.query_map(params![conversation_id], |row| {
+                Ok(Message {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    role: row.get(2)?,
+                    content: row.get(3)?,
+                    thinking: row.get(4)?,
+                    tool_calls_json: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+        tx.commit()?;
+        Ok(restored)
     }
 
     /// Fork `conversation_id` up to and including `up_to_message_id`.
@@ -1106,6 +1458,155 @@ impl Database {
         Ok(())
     }
 
+    // -- C03 scoped memories + C04 temporary chats ------------------------
+    // Backwards compatible: add_memory/update_memory/delete_memory/list_memories
+    // above are untouched; legacy rows have NULL scope (= personal).
+    fn conv_is_temporary(conn: &Connection, conversation_id: &str) -> bool {
+        conn.query_row("SELECT COALESCE(is_temporary,0) FROM conversations WHERE id = ?1", params![conversation_id], |r| r.get::<_, i64>(0)).optional().ok().flatten().is_some_and(|v| v != 0)
+    }
+    fn read_scoped_memory(conn: &Connection, id: &str) -> Result<ScopedMemoryItem, StorageError> {
+        let mut stmt = conn.prepare("SELECT id, content, category, created_at, updated_at, project_id, conversation_id FROM memories WHERE id = ?1")?;
+        stmt.query_row(params![id], |row| Ok(ScopedMemoryItem {
+            memory: MemoryItem { id: row.get(0)?, content: row.get(1)?, category: row.get(2)?, created_at: row.get(3)?, updated_at: row.get(4)? },
+            scope: MemoryScope { project_id: row.get(5)?, conversation_id: row.get(6)? },
+        })).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => StorageError::Message(format!("memory not found: {id}")), other => StorageError::Db(other) })
+    }
+    /// Add a memory under an explicit scope. Refuses conversation scope
+    /// pointing at a temporary conversation (C04: temp chats do not seed
+    /// durable local memory).
+    pub fn add_memory_scoped(&self, content: &str, category: &str, scope: &MemoryScope) -> Result<ScopedMemoryItem, StorageError> {
+        let content = content.trim().to_string();
+        if content.is_empty() { return Err(StorageError::Message("memory content must not be empty".to_string())); }
+        let category = if category.trim().is_empty() { "general".to_string() } else { category.trim().to_string() };
+        let id = new_id(); let now = now_iso();
+        let conn = self.lock_conn();
+        if let Some(cid) = &scope.conversation_id {
+            if Self::conv_is_temporary(&conn, cid) { return Err(StorageError::Message(format!("conversation {cid} is temporary: refusing to store scoped memory"))); }
+        }
+        conn.execute("INSERT INTO memories (id, content, category, created_at, updated_at, scope, project_id, conversation_id) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7)", params![id, content, category, now, scope.label(), scope.project_id, scope.conversation_id])?;
+        Self::read_scoped_memory(&conn, &id)
+    }
+    /// Correct a memory in place and (re)assign its scope. Use to fix a
+    /// wrong fact or to move a memory between personal/project/conversation.
+    pub fn correct_memory_scoped(&self, id: &str, content: &str, category: &str, scope: &MemoryScope) -> Result<ScopedMemoryItem, StorageError> {
+        let content = content.trim().to_string();
+        if content.is_empty() { return Err(StorageError::Message("memory content must not be empty".to_string())); }
+        let category = if category.trim().is_empty() { "general".to_string() } else { category.trim().to_string() };
+        let now = now_iso(); let conn = self.lock_conn();
+        if let Some(cid) = &scope.conversation_id {
+            if Self::conv_is_temporary(&conn, cid) { return Err(StorageError::Message(format!("conversation {cid} is temporary: refusing to store scoped memory"))); }
+        }
+        let n = conn.execute("UPDATE memories SET content=?1, category=?2, updated_at=?3, scope=?4, project_id=?5, conversation_id=?6 WHERE id=?7", params![content, category, now, scope.label(), scope.project_id, scope.conversation_id, id])?;
+        if n == 0 { return Err(StorageError::Message(format!("memory not found: {id}"))); }
+        Self::read_scoped_memory(&conn, id)
+    }
+    /// Forget one memory; returns whether a row existed.
+    pub fn forget_memory(&self, id: &str) -> Result<bool, StorageError> {
+        let conn = self.lock_conn();
+        Ok(conn.execute("DELETE FROM memories WHERE id=?1", params![id])? > 0)
+    }
+    pub fn forget_memories_for_project(&self, project_id: &str) -> Result<usize, StorageError> {
+        let conn = self.lock_conn();
+        Ok(conn.execute("DELETE FROM memories WHERE project_id=?1", params![project_id])?)
+    }
+    pub fn forget_memories_for_conversation(&self, conversation_id: &str) -> Result<usize, StorageError> {
+        let conn = self.lock_conn();
+        Ok(conn.execute("DELETE FROM memories WHERE conversation_id=?1", params![conversation_id])?)
+    }
+    /// Relevance-scored retrieval over ALL eligible memories (not just the
+    /// 20 most recently updated, which is what callers previously did with
+    /// `list_memories().take(20)`). Scoring: token overlap (0.60) +
+    /// char-trigram Jaccard (0.40) + recency boost + scope priority.
+    /// Eligibility: personal always (unless include_personal=false);
+    /// project-scoped only for that project; conversation-scoped only for
+    /// that conversation; memories of temporary conversations excluded
+    /// when exclude_temporary (default). Empty query = recency order.
+    pub fn retrieve_relevant_memories(&self, q: &MemoryRetrievalQuery) -> Result<Vec<ScoredMemory>, StorageError> {
+        let limit = q.limit.clamp(1, 200);
+        let (rows, temp_ids): (Vec<(MemoryItem, MemoryScope)>, std::collections::HashSet<String>) = {
+            let conn = self.lock_conn();
+            let mut stmt = conn.prepare("SELECT id, content, category, created_at, updated_at, project_id, conversation_id FROM memories")?;
+            let mapped = stmt.query_map([], |row| Ok((MemoryItem { id: row.get(0)?, content: row.get(1)?, category: row.get(2)?, created_at: row.get(3)?, updated_at: row.get(4)? }, MemoryScope { project_id: row.get(5)?, conversation_id: row.get(6)? })))?;
+            let mut rows = Vec::new(); for r in mapped { rows.push(r?); }
+            drop(stmt);
+            let mut tstmt = conn.prepare("SELECT id FROM conversations WHERE COALESCE(is_temporary,0) != 0")?;
+            let trows = tstmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut temps = std::collections::HashSet::new(); for r in trows { temps.insert(r?); }
+            (rows, temps)
+        };
+        let query_trim = q.query.trim();
+        let mut scored: Vec<ScoredMemory> = Vec::new();
+        for (memory, scope) in rows {
+            if q.exclude_temporary {
+                if let Some(cid) = &scope.conversation_id { if temp_ids.contains(cid) { continue; } }
+            }
+            if !memory_scope_eligible(&scope, q) { continue; }
+            let priority = memory_scope_priority(&scope, q);
+            let (base, token, trigram, recency) = if query_trim.is_empty() {
+                (recency_score_for(&memory.updated_at), 0.0, 0.0, recency_score_for(&memory.updated_at))
+            } else {
+                score_memory_text(query_trim, &memory.content, &memory.category, &memory.updated_at)
+            };
+            if !query_trim.is_empty() && token == 0.0 && trigram == 0.0 { continue; }
+            let label = scope.label().to_string();
+            scored.push(ScoredMemory { score: base + priority, memory, scope, scope_label: label, token_score: token, trigram_score: trigram, recency_score: recency, scope_priority: priority });
+        }
+        scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.memory.updated_at.cmp(&a.memory.updated_at)).then_with(|| a.memory.id.cmp(&b.memory.id)));
+        scored.truncate(limit);
+        Ok(scored)
+    }
+    pub fn retrieve_relevant_memories_for(&self, query: &str, project_id: Option<String>, conversation_id: Option<String>, limit: usize) -> Result<Vec<ScoredMemory>, StorageError> {
+        self.retrieve_relevant_memories(&MemoryRetrievalQuery { query: query.to_string(), project_id, conversation_id, limit, ..Default::default() })
+    }
+    // -- C04 temporary chats (LOCAL storage only) --------------------------
+    // Honesty: this controls only local Kotoba storage — FTS indexing,
+    // workspace search and memory retrieval. It does NOT retract, delete
+    // or otherwise govern copies a remote/provider model retained.
+    pub fn is_temporary_conversation(&self, conversation_id: &str) -> bool {
+        let conn = self.lock_conn(); Self::conv_is_temporary(&conn, conversation_id)
+    }
+    pub fn create_temporary_conversation(&self, input: CreateConversationInput) -> Result<Conversation, StorageError> {
+        let id = new_id(); let now = now_iso();
+        let title = input.title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Temporary chat".to_string());
+        let conn = self.lock_conn();
+        conn.execute("INSERT INTO conversations (id, title, project_id, pinned, model_id, created_at, updated_at, is_temporary) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?5, 1)", params![id, title, input.project_id, input.model_id, now])?;
+        Ok(Conversation { id, title, project_id: input.project_id, pinned: false, model_id: input.model_id, created_at: now.clone(), updated_at: now })
+    }
+    /// Mark/unmark a conversation temporary. Marking de-indexes its
+    /// messages from local FTS immediately (and search/memory exclude it
+    /// thereafter); unmarking re-indexes its messages locally.
+    pub fn set_conversation_temporary(&self, conversation_id: &str, temporary: bool) -> Result<Conversation, StorageError> {
+        let now = now_iso(); let conn = self.lock_conn();
+        let n = conn.execute("UPDATE conversations SET is_temporary=?1, updated_at=?2 WHERE id=?3", params![temporary as i64, now, conversation_id])?;
+        if n == 0 { return Err(StorageError::Message(format!("conversation not found: {conversation_id}"))); }
+        if temporary {
+            conn.execute("DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE conversation_id=?1)", params![conversation_id])?;
+        } else {
+            conn.execute("INSERT INTO messages_fts (rowid, content) SELECT m.rowid, m.content FROM messages m WHERE m.conversation_id=?1 AND m.rowid NOT IN (SELECT rowid FROM messages_fts)", params![conversation_id])?;
+        }
+        let mut stmt = conn.prepare("SELECT id, title, project_id, pinned, model_id, created_at, updated_at FROM conversations WHERE id=?1")?;
+        stmt.query_row(params![conversation_id], |row| Ok(Conversation { id: row.get(0)?, title: row.get(1)?, project_id: row.get(2)?, pinned: row.get::<_, i64>(3)? != 0, model_id: row.get(4)?, created_at: row.get(5)?, updated_at: row.get(6)? })).map_err(|e| match e { rusqlite::Error::QueryReturnedNoRows => StorageError::Message(format!("conversation not found: {conversation_id}")), other => StorageError::Db(other) })
+    }
+    /// Delete local attachment rows/payloads of a temporary conversation.
+    /// Errors if the conversation is not temporary (guards normal chats).
+    /// Does not delete the user's original source files on disk.
+    pub fn cleanup_temporary_attachments(&self, conversation_id: &str) -> Result<usize, StorageError> {
+        let conn = self.lock_conn();
+        if !Self::conv_is_temporary(&conn, conversation_id) { return Err(StorageError::Message(format!("conversation {conversation_id} is not temporary: refusing attachment cleanup"))); }
+        Ok(conn.execute("DELETE FROM attachments WHERE conversation_id=?1", params![conversation_id])?)
+    }
+    /// Purge local traces of a temporary chat: de-index its messages from
+    /// FTS, delete its attachments, forget its scoped memories. Message
+    /// and conversation rows themselves remain until the caller deletes
+    /// the conversation. Local only (see honesty note above).
+    pub fn cleanup_temporary_chat(&self, conversation_id: &str) -> Result<TemporaryChatCleanupReport, StorageError> {
+        let conn = self.lock_conn();
+        if !Self::conv_is_temporary(&conn, conversation_id) { return Err(StorageError::Message(format!("conversation {conversation_id} is not temporary: refusing temporary-chat cleanup"))); }
+        let deindexed = conn.execute("DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE conversation_id=?1)", params![conversation_id])?;
+        let attachments = conn.execute("DELETE FROM attachments WHERE conversation_id=?1", params![conversation_id])?;
+        let memories = conn.execute("DELETE FROM memories WHERE conversation_id=?1", params![conversation_id])?;
+        Ok(TemporaryChatCleanupReport { messages_deindexed: deindexed, attachments_deleted: attachments, memories_forgotten: memories })
+    }
     // -- MCP servers (M6 plugin hub) --------------------------------------
 
     pub fn list_mcp_servers(&self) -> Result<Vec<McpServer>, StorageError> {
@@ -1607,6 +2108,32 @@ impl Database {
         Ok(fused.into_iter().map(|(_, _, h)| h).collect())
     }
 
+    /// C05 scored retrieval: loads this project's chunks and ranks them
+    /// with `crate::knowledge` keyword+trigram+synonym scoring, returning
+    /// source passage offsets/citations. Strictly project-scoped; chunks
+    /// deleted/refreshed in the DB (see add/delete_knowledge_file) cannot
+    /// resurface here because ranking runs over live rows only.
+    pub fn search_project_knowledge_scored(&self, project_id: &str, query: &str, limit: usize) -> Result<Vec<crate::knowledge::ScoredKnowledgeHit>, StorageError> {
+        if limit == 0 || query.trim().is_empty() { return Ok(Vec::new()); }
+        let rows: Vec<(String, String, String, i64, String, String)> = {
+            let conn = self.lock_conn();
+            let mut stmt = conn.prepare("SELECT kf.id, kf.filename, kc.id, kc.chunk_index, kc.content, kf.extracted_text FROM knowledge_chunks kc JOIN knowledge_files kf ON kf.id = kc.file_id WHERE kc.project_id = ?1 ORDER BY kf.filename ASC, kc.chunk_index ASC")?;
+            let mapped = stmt.query_map(params![project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?)))?;
+            let mut out = Vec::new(); for r in mapped { out.push(r?); } out
+        };
+        let mut chunks: Vec<crate::knowledge::KnowledgeChunkInput> = Vec::with_capacity(rows.len());
+        for (file_id, filename, chunk_id, chunk_index, content, extracted_text) in rows {
+            let mut c = crate::knowledge::KnowledgeChunkInput::new(chunk_id, project_id, file_id, filename, chunk_index, content.clone());
+            // Source passage offsets into the file's extracted text when
+            // the chunk is locatable there; otherwise chunk-local.
+            if !extracted_text.is_empty() {
+                let (s, e) = crate::knowledge::find_passage_offset(&extracted_text, &content);
+                c.byte_start = s; c.byte_end = e;
+            }
+            chunks.push(c);
+        }
+        Ok(crate::knowledge::search_knowledge_chunks(&chunks, project_id, query, limit))
+    }
     /// Re-point a project at a local folder mount (`None` clears the path).
     /// Returns the updated project row.
     pub fn update_project_path(&self, project_id: &str, path: Option<String>) -> Result<Project, StorageError> {
@@ -2255,6 +2782,197 @@ mod replace_provider_models_tests {
             .unwrap();
         assert_eq!(readded.len(), 1);
         assert_ne!(readded[0].id, kept_id);
+    }
+}
+
+#[cfg(test)]
+mod a05_message_snapshot_tests {
+    use super::*;
+
+    fn payload_contents(snapshot: &ConversationSnapshot) -> Vec<(String, String)> {
+        let messages: Vec<Message> = serde_json::from_str(&snapshot.payload_json).unwrap();
+        messages.iter().map(|m| (m.role.clone(), m.content.clone())).collect()
+    }
+
+    #[test]
+    fn truncate_snapshots_tail_before_deleting() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let conv = db.create_conversation(CreateConversationInput { title: Some("Snap chat".to_string()), project_id: None, model_id: None }).unwrap();
+        let _m1 = db.insert_message(&conv.id, "user", "q1 keep").unwrap();
+        let _m2 = db.insert_message(&conv.id, "assistant", "a1 keep").unwrap();
+        let m3 = db.insert_message(&conv.id, "user", "q2 original").unwrap();
+        let m4 = db.insert_message(&conv.id, "assistant", "a2 original").unwrap();
+        let _m5 = db.insert_message(&conv.id, "user", "q3 subsequent").unwrap();
+        // Truncating from q2 must retain q2..end as a recoverable snapshot.
+        assert_eq!(db.truncate_messages_from(&conv.id, &m3.id).unwrap(), 3);
+        assert_eq!(db.list_messages(&conv.id).unwrap().len(), 2);
+        let snapshots = db.list_conversation_snapshots(&conv.id).unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].anchor_message_id, m3.id);
+        assert_eq!(snapshots[0].anchor_offset, 2);
+        assert_eq!(
+            payload_contents(&snapshots[0]),
+            vec![
+                ("user".to_string(), "q2 original".to_string()),
+                ("assistant".to_string(), "a2 original".to_string()),
+                ("user".to_string(), "q3 subsequent".to_string()),
+            ]
+        );
+        let _ = m4;
+    }
+
+    #[test]
+    fn restore_snapshot_replaces_tail_and_switching_is_reversible() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let conv = db.create_conversation(CreateConversationInput { title: Some("Version chat".to_string()), project_id: None, model_id: None }).unwrap();
+        db.insert_message(&conv.id, "user", "q1").unwrap();
+        db.insert_message(&conv.id, "assistant", "a1").unwrap();
+        let q2 = db.insert_message(&conv.id, "user", "q2").unwrap();
+        let a2 = db.insert_message(&conv.id, "assistant", "a2 original").unwrap();
+        // Regenerate: truncate (snapshots the original tail), then a fresh
+        // user+assistant pair lands at the same offset with new ids.
+        db.truncate_messages_from(&conv.id, &q2.id).unwrap();
+        db.insert_message(&conv.id, "user", "q2").unwrap();
+        let regen = db.insert_message(&conv.id, "assistant", "a2 regenerated").unwrap();
+        let original = db.list_conversation_snapshots(&conv.id).unwrap();
+        assert_eq!(original.len(), 1);
+        // Switch to previous version: original answer restored verbatim.
+        let restored = db.restore_conversation_snapshot(&conv.id, &original[0].id).unwrap();
+        assert_eq!(restored.len(), 4);
+        assert_eq!(restored[3].content, "a2 original");
+        assert_eq!(restored[2].id, q2.id);
+        assert_eq!(restored[3].id, a2.id);
+        // The regenerated version was captured on the way out.
+        let both = db.list_conversation_snapshots(&conv.id).unwrap();
+        assert_eq!(both.len(), 2);
+        let regen_snap = both.iter().find(|s| s.id != original[0].id).expect("outgoing snapshot");
+        assert_eq!(regen_snap.anchor_offset, 2);
+        assert_eq!(payload_contents(regen_snap)[1].1, "a2 regenerated");
+        let _ = regen;
+        // Switch forward again: regenerated answer returns, and restoring
+        // must not mint a duplicate snapshot of the original tail.
+        let forward = db.restore_conversation_snapshot(&conv.id, &regen_snap.id).unwrap();
+        assert_eq!(forward[3].content, "a2 regenerated");
+        assert_eq!(db.list_conversation_snapshots(&conv.id).unwrap().len(), 2);
+        // Restoring the live version is a no-op.
+        let again = db.restore_conversation_snapshot(&conv.id, &regen_snap.id).unwrap();
+        assert_eq!(again.len(), 4);
+        assert_eq!(db.list_conversation_snapshots(&conv.id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn restore_rejects_unknown_or_foreign_snapshot() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let conv = db.create_conversation(CreateConversationInput { title: Some("Err chat".to_string()), project_id: None, model_id: None }).unwrap();
+        let q = db.insert_message(&conv.id, "user", "only turn").unwrap();
+        db.truncate_messages_from(&conv.id, &q.id).unwrap();
+        let snap = db.list_conversation_snapshots(&conv.id).unwrap()[0].clone();
+        let other = db.create_conversation(CreateConversationInput { title: Some("Other".to_string()), project_id: None, model_id: None }).unwrap();
+        assert!(db.restore_conversation_snapshot(&other.id, &snap.id).is_err());
+        assert!(db.restore_conversation_snapshot(&conv.id, "missing-id").is_err());
+        // The valid restore still works after the failed attempts.
+        let restored = db.restore_conversation_snapshot(&conv.id, &snap.id).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].content, "only turn");
+    }
+}
+
+#[cfg(test)]
+mod c03_c04_c05_tests {
+    use super::*;
+    fn proj(db: &Database, name: &str) -> Project {
+        db.create_project(CreateProjectInput { name: name.to_string(), path: None, color: None }).unwrap()
+    }
+    #[test]
+    fn c03_retrieves_relevant_older_memory_beyond_twenty() {
+        let db = Database::open_in_memory().unwrap();
+        let relevant = db.add_memory("User keeps a quixotic zephyr notebook for sailing", "general").unwrap();
+        for i in 0..25 { db.add_memory(&format!("filler memo {i} about cooking pasta"), "general").unwrap(); }
+        // Legacy path would miss it: it is outside the 20 most recent.
+        assert!(!db.list_memories().unwrap().iter().take(20).any(|m| m.id == relevant.id));
+        let hits = db.retrieve_relevant_memories(&MemoryRetrievalQuery::new("quixotic zephyr notebook")).unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].memory.id, relevant.id);
+        assert!(hits[0].token_score > 0.0 && hits[0].trigram_score > 0.0);
+        // Correction + forgetting cleanly.
+        let corrected = db.correct_memory_scoped(&relevant.id, "User keeps a quixotic zephyr notebook for rowing", "hobby", &MemoryScope::personal()).unwrap();
+        assert!(corrected.memory.content.contains("rowing"));
+        assert!(db.forget_memory(&relevant.id).unwrap());
+        assert!(!db.forget_memory(&relevant.id).unwrap());
+        assert!(db.retrieve_relevant_memories(&MemoryRetrievalQuery::new("quixotic zephyr")).unwrap().is_empty());
+    }
+    #[test]
+    fn c03_contradictory_facts_isolated_across_projects() {
+        let db = Database::open_in_memory().unwrap();
+        let a = proj(&db, "Alpha"); let b = proj(&db, "Beta");
+        db.add_memory_scoped("deployment region for the service is eu-west-1", "fact", &MemoryScope::project(&a.id)).unwrap();
+        let bb = db.add_memory_scoped("deployment region for the service is us-east-1", "fact", &MemoryScope::project(&b.id)).unwrap();
+        db.add_memory("prefers concise summaries", "general").unwrap();
+        let ha = db.retrieve_relevant_memories(&MemoryRetrievalQuery::for_project("deployment region service", &a.id)).unwrap();
+        assert!(ha.iter().any(|h| h.memory.content.contains("eu-west-1")), "A hit missing: {ha:?}");
+        assert!(!ha.iter().any(|h| h.memory.content.contains("us-east-1")), "cross-project leakage into A: {ha:?}");
+        let hb = db.retrieve_relevant_memories(&MemoryRetrievalQuery::for_project("deployment region service", &b.id)).unwrap();
+        assert!(hb.iter().any(|h| h.memory.content.contains("us-east-1")));
+        assert!(!hb.iter().any(|h| h.memory.content.contains("eu-west-1")));
+        // No project context: neither project-scoped fact leaks out.
+        let hn = db.retrieve_relevant_memories(&MemoryRetrievalQuery::new("deployment region service")).unwrap();
+        assert!(!hn.iter().any(|h| h.scope.project_id.is_some()));
+        // Forgetting project B leaves A intact.
+        assert_eq!(db.forget_memories_for_project(&b.id).unwrap(), 1);
+        let _ = bb;
+        assert!(db.retrieve_relevant_memories(&MemoryRetrievalQuery::for_project("deployment region service", &b.id)).unwrap().iter().all(|h| !h.memory.content.contains("us-east-1")));
+        assert!(!db.retrieve_relevant_memories(&MemoryRetrievalQuery::for_project("deployment region service", &a.id)).unwrap().is_empty());
+    }
+    #[test]
+    fn c03_c04_temporary_chat_excluded_from_search_and_memory() {
+        let db = Database::open_in_memory().unwrap();
+        let conv = db.create_conversation(CreateConversationInput { title: Some("temp".into()), project_id: None, model_id: None }).unwrap();
+        db.insert_message(&conv.id, "user", "tempsecretxylophone plans").unwrap();
+        db.add_attachment(Some(conv.id.clone()), None, "note.txt", "text/plain", None, "tempsecretxylophone attachment", None, 10).unwrap();
+        db.add_memory_scoped("tempsecretxylophone preference", "general", &MemoryScope::conversation(&conv.id, None)).unwrap();
+        assert_eq!(db.search_messages("tempsecretxylophone").unwrap().len(), 1);
+        db.set_conversation_temporary(&conv.id, true).unwrap();
+        assert!(db.is_temporary_conversation(&conv.id));
+        assert!(db.search_messages("tempsecretxylophone").unwrap().is_empty(), "temporary chat leaked into local search");
+        assert!(db.retrieve_relevant_memories(&MemoryRetrievalQuery::for_conversation("tempsecretxylophone", &conv.id, None)).unwrap().is_empty(), "temporary memory leaked");
+        assert!(db.add_memory_scoped("another tempsecretxylophone", "general", &MemoryScope::conversation(&conv.id, None)).is_err());
+        // Unmarking re-indexes locally again.
+        db.set_conversation_temporary(&conv.id, false).unwrap();
+        assert!(!db.search_messages("tempsecretxylophone").unwrap().is_empty());
+        db.set_conversation_temporary(&conv.id, true).unwrap();
+        let report = db.cleanup_temporary_chat(&conv.id).unwrap();
+        // messages_deindexed may be 0 here: re-marking temporary already de-indexed (idempotent).
+        assert!(report.attachments_deleted >= 1 && report.memories_forgotten >= 1, "report: {report:?}");
+        assert!(db.list_attachments_for_conversation(&conv.id).unwrap().is_empty());
+        // Fresh temporary conversations are excluded from the start.
+        let t = db.create_temporary_conversation(CreateConversationInput { title: None, project_id: None, model_id: None }).unwrap();
+        db.insert_message(&t.id, "user", "borntempsecretwombat").unwrap();
+        assert!(db.search_messages("borntempsecretwombat").unwrap().is_empty());
+        assert_eq!(db.cleanup_temporary_attachments(&t.id).unwrap(), 0);
+    }
+    #[test]
+    fn c05_storage_scored_knowledge_paraphrase_and_removal_isolation() {
+        let db = Database::open_in_memory().unwrap();
+        let a = proj(&db, "KnowA"); let b = proj(&db, "KnowB");
+        let text_a = "Purchasing groceries in Paris can be expensive during August.";
+        db.add_knowledge_file_with_chunks(&a.id, "paris.md", Some("paris.md".into()), text_a, &[text_a.to_string()]).unwrap();
+        let text_b = "Quantum computing chromatic aberration notes.";
+        db.add_knowledge_file_with_chunks(&b.id, "paris.md", Some("paris.md".into()), text_b, &[text_b.to_string()]).unwrap();
+        let hits = db.search_project_knowledge_scored(&a.id, "acheter nourriture Paris", 10).unwrap();
+        assert!(!hits.is_empty(), "paraphrase/synonym query missed");
+        assert_eq!(hits[0].filename, "paris.md");
+        assert_eq!(&text_a[hits[0].citation.byte_start..hits[0].citation.byte_end], text_a);
+        assert!(db.search_project_knowledge_scored(&b.id, "acheter nourriture Paris", 10).unwrap().iter().all(|h| h.project_id == b.id));
+        // Refresh same path in A: old chunk gone, B untouched.
+        let text_a2 = "Completely new geology content about basalt";
+        db.add_knowledge_file_with_chunks(&a.id, "paris.md", Some("paris.md".into()), text_a2, &[text_a2.to_string()]).unwrap();
+        assert!(db.search_project_knowledge_scored(&a.id, "acheter nourriture Paris", 10).unwrap().is_empty());
+        assert!(!db.search_project_knowledge_scored(&a.id, "basalt geology", 10).unwrap().is_empty());
+        // Delete in A never removes/resurfaces via B.
+        let files_b = db.list_knowledge_files(&b.id).unwrap();
+        db.delete_knowledge_file(&files_b[0].id.clone()).unwrap();
+        assert!(db.search_project_knowledge_scored(&b.id, "quantum chromatic", 10).unwrap().is_empty());
+        assert!(!db.search_project_knowledge_scored(&a.id, "basalt geology", 10).unwrap().is_empty());
     }
 }
 

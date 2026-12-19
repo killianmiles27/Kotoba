@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 // Wave 1 office subsystems. These are additive: every pre-existing public
 // export in this module remains unchanged.
 pub mod docx_redline;
+pub mod export_policy;
 pub mod safety;
 pub mod xlsx_engine;
 

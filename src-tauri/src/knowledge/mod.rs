@@ -39,7 +39,7 @@ const MAX_ZIP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PDF_STREAM_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Extraction result for a single file. `byte_size` is the on-disk size.
-/// `image_base64` is only populated for bounded images (see [`MAX_IMAGE_BYTES`]).
+/// `image_base64` is populated for validated images within [`MAX_IMAGE_BYTES`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct ExtractedFile {
     pub filename: String,
@@ -47,6 +47,80 @@ pub struct ExtractedFile {
     pub extracted_text: String,
     pub image_base64: Option<String>,
     pub byte_size: usize,
+}
+
+/// True when `mime` identifies an image MIME type.
+pub fn is_image_mime(mime: &str) -> bool {
+    mime.trim().to_ascii_lowercase().starts_with("image/")
+}
+
+/// Actionable error message for an image that exceeds [`MAX_IMAGE_BYTES`].
+pub fn image_too_large_error(filename: &str, bytes: u64) -> String {
+    let max_mib = MAX_IMAGE_BYTES / (1024 * 1024);
+    if bytes > MAX_IMAGE_BYTES {
+        let actual_mib = (bytes as f64) / (1024.0 * 1024.0);
+        if actual_mib < (max_mib as f64) + 0.05 {
+            format!(
+                "Image '{filename}' is {bytes} bytes, which exceeds the {max_mib} MiB ({MAX_IMAGE_BYTES} byte) limit. Resize or compress the image and try again."
+            )
+        } else {
+            format!(
+                "Image '{filename}' is {actual_mib:.1} MiB, which exceeds the {max_mib} MiB limit. Resize or compress the image and try again."
+            )
+        }
+    } else {
+        format!(
+            "Image '{filename}' exceeds the {max_mib} MiB limit. Resize or compress the image and try again."
+        )
+    }
+}
+
+/// Detect the image MIME type from file header magic bytes.
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        Some("image/png")
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+/// Validate image size, non-emptiness, and magic bytes against `expected_mime`.
+pub fn validate_image_bytes(
+    bytes: &[u8],
+    expected_mime: &str,
+    filename: &str,
+) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err(format!(
+            "Image '{filename}' is empty — choose a valid PNG, JPEG, or WebP file."
+        ));
+    }
+    if (bytes.len() as u64) > MAX_IMAGE_BYTES {
+        return Err(image_too_large_error(filename, bytes.len() as u64));
+    }
+    let normalized_expected = expected_mime.trim().to_ascii_lowercase();
+    let expected = if normalized_expected == "image/jpg" {
+        "image/jpeg"
+    } else {
+        normalized_expected.as_str()
+    };
+    let Some(detected) = detect_image_mime(bytes) else {
+        return Err(format!(
+            "Image '{filename}' is corrupted, unreadable, or not a valid PNG, JPEG, or WebP image."
+        ));
+    };
+    if is_image_mime(expected) && detected != expected {
+        return Err(format!(
+            "Image '{filename}' has mismatched format: expected {expected}, but file contents are {detected}."
+        ));
+    }
+    Ok(())
 }
 
 /// MIME type for a (lower-cased) extension, `None` when unsupported.
@@ -114,6 +188,11 @@ pub fn extract_file_from_path(path: &Path) -> Result<ExtractedFile, String> {
         .map(|m| m.len() as usize)
         .unwrap_or(0);
 
+    let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp");
+    if is_image && (byte_size as u64) > MAX_IMAGE_BYTES {
+        return Err(image_too_large_error(&filename, byte_size as u64));
+    }
+
     let extracted_text = match ext.as_str() {
         "txt" | "md" | "csv" | "tsv" | "json" | "xml" => {
             let bytes = read_file_bytes(path, MAX_TEXT_READ_BYTES)?;
@@ -140,16 +219,22 @@ pub fn extract_file_from_path(path: &Path) -> Result<ExtractedFile, String> {
         _ => unreachable!("mime checked above"),
     };
 
-    // Image base64 payload (bounded): kept separate so large images never
-    // bloat the DB or the prompt. Oversized images yield `None` (not an
-    // error) so the attachment row can still be stored without the payload.
-    let image_base64 = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
-        if (byte_size as u64) > MAX_IMAGE_BYTES {
-            None
-        } else {
-            let bytes = read_file_bytes(path, MAX_IMAGE_BYTES)?;
-            Some(base64_encode(&bytes))
+    // Image base64 payload (bounded & validated): never store an attachment row
+    // with an empty or unreadable image payload as if it were ready.
+    let image_base64 = if is_image {
+        let bytes = match read_file_bytes(path, MAX_IMAGE_BYTES) {
+            Ok(bytes) => bytes,
+            Err(err) if err.starts_with("file too large") => {
+                return Err(image_too_large_error(&filename, byte_size as u64));
+            }
+            Err(err) => return Err(err),
+        };
+        validate_image_bytes(&bytes, mime_type, &filename)?;
+        let encoded = base64_encode(&bytes);
+        if encoded.is_empty() {
+            return Err(format!("Image '{filename}' produced an empty payload."));
         }
+        Some(encoded)
     } else {
         None
     };
@@ -1348,6 +1433,246 @@ pub fn rrf_fuse_ids(fts_ids: &[String], vec_ids: &[String], k: f32) -> Vec<(Stri
 }
 
 // ---------------------------------------------------------------------------
+// C05 scored project-knowledge retrieval (pure, offline, no new crates)
+// ---------------------------------------------------------------------------
+/// Fold common Latin diacritics + lowercase so e.g. `santé`, `sueno`
+/// (sueño) and `groß` compare equal to their ASCII forms.
+fn fold_latin_char(c: char, out: &mut String) {
+    // Lowercase first so uppercase accented letters (È, À…) also fold.
+    let c = c.to_lowercase().next().unwrap_or(c);
+    match c {
+        'à'|'á'|'â'|'ã'|'ä'|'å'|'ā'|'ă'|'ą' => out.push('a'),
+        'è'|'é'|'ê'|'ë'|'ē'|'ĕ'|'ė'|'ę'|'ě' => out.push('e'),
+        'ì'|'í'|'î'|'ï'|'ĩ'|'ī'|'ĭ'|'į'|'ı' => out.push('i'),
+        'ò'|'ó'|'ô'|'õ'|'ö'|'ø'|'ō'|'ŏ'|'ő' => out.push('o'),
+        'ù'|'ú'|'û'|'ü'|'ũ'|'ū'|'ŭ'|'ů'|'ű'|'ų' => out.push('u'),
+        'ý'|'ÿ' => out.push('y'), 'ñ'|'ń'|'ņ'|'ň' => out.push('n'),
+        'ç'|'ć'|'ĉ'|'ċ'|'č' => out.push('c'), 'ß' => out.push_str("ss"),
+        'æ' => out.push_str("ae"), 'œ' => out.push_str("oe"),
+        'ś'|'ŝ'|'ş'|'š' => out.push('s'), 'ź'|'ż'|'ž' => out.push('z'),
+        'ğ'|'ĝ'|'ġ'|'ģ' => out.push('g'), 'ĺ'|'ļ'|'ľ'|'ŀ'|'ł' => out.push('l'),
+        'ŕ'|'ŗ'|'ř' => out.push('r'), 'ď'|'đ'|'ð' => out.push('d'),
+        'ť'|'ŧ' => out.push('t'), 'ķ' => out.push('k'), 'ĥ'|'ħ' => out.push('h'),
+        'ĵ' => out.push('j'),
+        _ => { for lc in c.to_lowercase() { out.push(lc); } }
+    }
+}
+pub fn normalize_knowledge_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() { fold_latin_char(c, &mut out); }
+    out
+}
+fn knowledge_tokens(text: &str) -> Vec<String> {
+    normalize_knowledge_text(text).split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_string).collect()
+}
+fn is_knowledge_stopword(t: &str) -> bool {
+    matches!(t, "the"|"a"|"an"|"and"|"or"|"of"|"to"|"in"|"on"|"is"|"are"|"was"|"were"|"how"|"what"|"why"|"when"|"where"|"which"|"who"|"do"|"does"|"did"|"le"|"la"|"les"|"de"|"des"|"du"|"et"|"est"|"un"|"une"|"au"|"aux"|"el"|"los"|"las"|"en"|"y"|"es"|"una"|"uno"|"der"|"die"|"das"|"und"|"ist"|"ein"|"eine"|"il"|"lo"|"gli"|"di"|"e"|"o")
+}
+fn content_tokens(text: &str) -> Vec<String> {
+    let all = knowledge_tokens(text);
+    let kept: Vec<String> = all.iter().filter(|t| t.chars().count() >= 2 && !is_knowledge_stopword(t)).cloned().collect();
+    if kept.is_empty() { all } else { kept }
+}
+/// Small multilingual synonym map: token -> canonical token. Deliberately
+/// narrow and deterministic; unknown tokens map to themselves.
+pub fn synonym_canonical(token: &str) -> &str {
+    match token {
+        "buy"|"buys"|"buying"|"bought"|"purchase"|"purchasing"|"purchased"|"acheter"|"achete"|"comprar"|"compra"|"kaufen"|"kauft"|"acquistare"|"acquista" => "buy",
+        "food"|"foods"|"groceries"|"grocery"|"aliment"|"aliments"|"nourriture"|"comida"|"essen"|"lebensmittel"|"alimento"|"cibo" => "food",
+        "sleep"|"sleeping"|"sleeps"|"asleep"|"somnolence"|"sommeil"|"dormir"|"dort"|"sueno"|"schlaf"|"schlafen"|"schlaft"|"sonno"|"dormire" => "sleep",
+        "memory"|"memories"|"memoire"|"memoria"|"recuerdo"|"erinnerung"|"gedachtnis" => "memory",
+        "price"|"pricing"|"priced"|"cost"|"costs"|"costing"|"prix"|"precio"|"kosten"|"preis"|"tarif"|"prezzo" => "price",
+        "doctor"|"doctors"|"physician"|"medecin"|"medico"|"arzt"|"docteur"|"dottore" => "doctor",
+        "child"|"children"|"enfant"|"enfants"|"nino"|"ninos"|"kind"|"kinder"|"kid"|"kids"|"bambino" => "child",
+        "work"|"working"|"works"|"travail"|"trabajo"|"arbeit"|"arbeitet"|"lavoro" => "work",
+        "study"|"studying"|"studies"|"learn"|"learning"|"learned"|"etudier"|"estudiar"|"lernen"|"lernt"|"apprendre"|"aprendiz"|"studiare"|"imparare" => "study",
+        "fast"|"rapid"|"rapide"|"rapido"|"rapida"|"schnell"|"veloce" => "fast",
+        "health"|"healthy"|"sante"|"salud"|"gesundheit"|"gesund"|"salute" => "health",
+        "home"|"house"|"maison"|"casa"|"haus"|"hogar"|"zuhause" => "home",
+        "help"|"helps"|"helping"|"aide"|"aider"|"ayuda"|"hilfe"|"aiuto"|"assistance" => "help",
+        "big"|"large"|"grand"|"grande"|"gros"|"grosse"|"gross"|"gran" => "big",
+        "expensive"|"cheres"|"chere"|"caro"|"teuer" => "expensive",
+        other => other,
+    }
+}
+fn knowledge_trigrams(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for tok in content_tokens(text) {
+        let padded = format!("#{tok}#"); let chars: Vec<char> = padded.chars().collect();
+        if chars.len() >= 3 { for w in chars.windows(3) { out.insert(w.iter().collect()); } } else { out.insert(padded); }
+    }
+    out
+}
+fn set_f1(query: &HashSet<String>, doc: &HashSet<String>) -> f64 {
+    if query.is_empty() || doc.is_empty() { return 0.0; }
+    let inter = query.intersection(doc).count() as f64;
+    let p = inter / doc.len() as f64; let r = inter / query.len() as f64;
+    if p + r == 0.0 { 0.0 } else { 2.0 * p * r / (p + r) }
+}
+/// Component scores for one (query, text) pair (C05).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnowledgeTextScore {
+    pub combined: f64, pub keyword_score: f64, pub trigram_score: f64,
+    pub synonym_score: f64, pub embedding_score: f64,
+}
+pub fn score_knowledge_text(query: &str, text: &str) -> KnowledgeTextScore {
+    let q_raw: HashSet<String> = content_tokens(query).into_iter().collect();
+    let d_raw: HashSet<String> = content_tokens(text).into_iter().collect();
+    let q_can: HashSet<String> = q_raw.iter().map(|t| synonym_canonical(t).to_string()).collect();
+    let d_can: HashSet<String> = d_raw.iter().map(|t| synonym_canonical(t).to_string()).collect();
+    let keyword = set_f1(&q_can, &d_can);
+    let synonym = if q_can.is_empty() { 0.0 } else { q_can.intersection(&d_can).count() as f64 / q_can.len() as f64 };
+    let qt = knowledge_trigrams(query); let dt = knowledge_trigrams(text);
+    let trigram = if qt.is_empty() || dt.is_empty() { 0.0 } else { qt.intersection(&dt).count() as f64 / qt.union(&dt).count() as f64 };
+    let raw_f1 = set_f1(&q_raw, &d_raw);
+    let embedding = cosine_similarity(&embed_local_text(query), &embed_local_text(text)).clamp(0.0, 1.0) as f64;
+    // Canonical (synonym-expanded) keyword dominates; trigrams carry
+    // typos/paraphrase morphology; embedding is a weak fuzzy tie-break.
+    let combined = (0.45 * keyword + 0.15 * raw_f1 + 0.25 * trigram + 0.15 * embedding).clamp(0.0, 1.0);
+    KnowledgeTextScore { combined, keyword_score: keyword, trigram_score: trigram, synonym_score: synonym, embedding_score: embedding }
+}
+/// One chunk to index/search. `byte_start`/`byte_end` are source-passage
+/// offsets (bytes into the file's extracted text); 0..content.len() when
+/// the source text is unknown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnowledgeChunkInput {
+    pub chunk_id: String, pub project_id: String, pub file_id: String,
+    pub filename: String, pub chunk_index: i64, pub content: String,
+    pub byte_start: usize, pub byte_end: usize,
+}
+impl KnowledgeChunkInput {
+    pub fn new(chunk_id: impl Into<String>, project_id: impl Into<String>, file_id: impl Into<String>, filename: impl Into<String>, chunk_index: i64, content: impl Into<String>) -> Self {
+        let content = content.into(); let end = content.len();
+        Self { chunk_id: chunk_id.into(), project_id: project_id.into(), file_id: file_id.into(), filename: filename.into(), chunk_index, content, byte_start: 0, byte_end: end }
+    }
+}
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KnowledgeCitation {
+    pub filename: String, pub chunk_index: i64,
+    pub byte_start: usize, pub byte_end: usize,
+    pub char_start: usize, pub char_end: usize,
+    pub label: String,
+}
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScoredKnowledgeHit {
+    pub chunk_id: String, pub project_id: String, pub file_id: String,
+    pub filename: String, pub chunk_index: i64, pub content: String, pub snippet: String,
+    pub score: f64, pub keyword_score: f64, pub trigram_score: f64, pub synonym_score: f64, pub embedding_score: f64,
+    pub byte_start: usize, pub byte_end: usize, pub citation: KnowledgeCitation,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocatedChunk { pub content: String, pub byte_start: usize, pub byte_end: usize, pub char_start: usize, pub char_end: usize }
+/// Locate each chunk in `source` sequentially (byte + char offsets).
+/// Chunks not found verbatim get the cursor position (still monotonic).
+pub fn locate_chunks(source: &str, chunks: &[String]) -> Vec<LocatedChunk> {
+    let mut cursor = 0usize; let mut out = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let (bs, be) = match source[cursor..].find(chunk.as_str()) {
+            Some(rel) => (cursor + rel, cursor + rel + chunk.len()),
+            None => match source.find(chunk.as_str()) { Some(p) => (p, p + chunk.len()), None => (cursor.min(source.len()), cursor.min(source.len())) },
+        };
+        let cs = source[..bs.min(source.len())].chars().count();
+        let ce = source[..be.min(source.len())].chars().count();
+        cursor = be;
+        out.push(LocatedChunk { content: chunk.clone(), byte_start: bs, byte_end: be, char_start: cs, char_end: ce });
+    }
+    out
+}
+pub fn find_passage_offset(source: &str, passage: &str) -> (usize, usize) {
+    match source.find(passage) { Some(p) => (p, p + passage.len()), None => (0, passage.len().min(source.len())) }
+}
+fn knowledge_snippet(content: &str, query: &str) -> String {
+    let chars: Vec<char> = content.chars().collect();
+    if chars.len() <= 240 { return content.to_string(); }
+    let lower = normalize_knowledge_text(content);
+    let mut best = 0usize;
+    for tok in content_tokens(query) {
+        if let Some(pos) = lower.find(&tok) { best = lower[..pos].chars().count(); break; }
+    }
+    let start = best.saturating_sub(80); let end = (start + 240).min(chars.len());
+    let mut s: String = chars[start..end].iter().collect();
+    if start > 0 { s = format!("...{s}"); } if end < chars.len() { s.push_str("..."); }
+    s
+}
+fn make_hit(chunk: &KnowledgeChunkInput, score: &KnowledgeTextScore) -> ScoredKnowledgeHit {
+    let byte_start = chunk.byte_start; let byte_end = chunk.byte_end.max(byte_start);
+    let cs = byte_start_to_char(chunk, byte_start); let ce = byte_start_to_char(chunk, byte_end);
+    let citation = KnowledgeCitation { filename: chunk.filename.clone(), chunk_index: chunk.chunk_index, byte_start, byte_end, char_start: cs, char_end: ce, label: format!("{}#chunk {} [{}..{}]", chunk.filename, chunk.chunk_index, byte_start, byte_end) };
+    ScoredKnowledgeHit { chunk_id: chunk.chunk_id.clone(), project_id: chunk.project_id.clone(), file_id: chunk.file_id.clone(), filename: chunk.filename.clone(), chunk_index: chunk.chunk_index, content: chunk.content.clone(), snippet: knowledge_snippet(&chunk.content, ""), score: score.combined, keyword_score: score.keyword_score, trigram_score: score.trigram_score, synonym_score: score.synonym_score, embedding_score: score.embedding_score, byte_start, byte_end, citation }
+}
+fn byte_start_to_char(chunk: &KnowledgeChunkInput, byte_offset: usize) -> usize {
+    // When offsets are chunk-local (byte_start at 0 for a fresh chunk) this
+    // is exact; for source offsets it is clamped into the chunk span.
+    let local = byte_offset.saturating_sub(chunk.byte_start).min(chunk.content.len());
+    chunk.content[..local].chars().count()
+}
+/// Stateless scored search over a slice. Strictly filters to `project_id`:
+/// a chunk from any other project can never be returned.
+pub fn search_knowledge_chunks(chunks: &[KnowledgeChunkInput], project_id: &str, query: &str, limit: usize) -> Vec<ScoredKnowledgeHit> {
+    if limit == 0 || query.trim().is_empty() { return Vec::new(); }
+    let mut hits: Vec<ScoredKnowledgeHit> = Vec::new();
+    for chunk in chunks.iter().filter(|c| c.project_id == project_id) {
+        let score = score_knowledge_text(query, &chunk.content);
+        if score.combined <= 0.03 { continue; }
+        let mut hit = make_hit(chunk, &score);
+        hit.snippet = knowledge_snippet(&chunk.content, query);
+        hits.push(hit);
+    }
+    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.chunk_index.cmp(&b.chunk_index)).then_with(|| a.chunk_id.cmp(&b.chunk_id)));
+    hits.truncate(limit);
+    hits
+}
+/// Stateful per-project index (C05). Keyed by (project_id, chunk_id), so
+/// the same chunk/file id in two projects never collides. Removal deletes
+/// the entry outright — forgotten chunks cannot resurface, including
+/// after another project's file is refreshed.
+#[derive(Debug, Default, Clone)]
+pub struct ProjectKnowledgeIndex { chunks: HashMap<(String, String), KnowledgeChunkInput> }
+impl ProjectKnowledgeIndex {
+    pub fn new() -> Self { Self::default() }
+    pub fn len(&self) -> usize { self.chunks.len() }
+    pub fn is_empty(&self) -> bool { self.chunks.is_empty() }
+    pub fn upsert_chunk(&mut self, chunk: KnowledgeChunkInput) {
+        self.chunks.insert((chunk.project_id.clone(), chunk.chunk_id.clone()), chunk);
+    }
+    /// Replace ALL chunks of one file in one project (refresh). Chunks of
+    /// the same file id in OTHER projects are untouched. Chunk ids are
+    /// deterministic (`{file_id}:{index}`) within the project.
+    pub fn refresh_file(&mut self, project_id: &str, file_id: &str, filename: &str, chunks: &[String]) -> usize {
+        self.remove_file(project_id, file_id);
+        for (i, content) in chunks.iter().enumerate() {
+            self.upsert_chunk(KnowledgeChunkInput::new(format!("{file_id}:{i}"), project_id, file_id, filename, i as i64, content.clone()));
+        }
+        chunks.len()
+    }
+    /// Index a file from its full source text + chunks, recording the
+    /// source byte/char passage offsets of every chunk.
+    pub fn refresh_file_from_source(&mut self, project_id: &str, file_id: &str, filename: &str, source: &str, chunks: &[String]) -> usize {
+        self.remove_file(project_id, file_id);
+        for (i, loc) in locate_chunks(source, chunks).iter().enumerate() {
+            let mut c = KnowledgeChunkInput::new(format!("{file_id}:{i}"), project_id, file_id, filename, i as i64, loc.content.clone());
+            c.byte_start = loc.byte_start; c.byte_end = loc.byte_end;
+            self.upsert_chunk(c);
+        }
+        chunks.len()
+    }
+    pub fn remove_file(&mut self, project_id: &str, file_id: &str) -> usize {
+        let before = self.chunks.len();
+        self.chunks.retain(|(pid, _), c| !(pid == project_id && c.file_id == file_id));
+        before - self.chunks.len()
+    }
+    pub fn remove_project(&mut self, project_id: &str) -> usize {
+        let before = self.chunks.len();
+        self.chunks.retain(|(pid, _), _| pid != project_id);
+        before - self.chunks.len()
+    }
+    pub fn clear(&mut self) { self.chunks.clear(); }
+    pub fn search_project(&self, project_id: &str, query: &str, limit: usize) -> Vec<ScoredKnowledgeHit> {
+        let scoped: Vec<KnowledgeChunkInput> = self.chunks.values().filter(|c| c.project_id == project_id).cloned().collect();
+        search_knowledge_chunks(&scoped, project_id, query, limit)
+    }
+}
+// ---------------------------------------------------------------------------
 // Base64 (RFC 4648, standard alphabet, pure std)
 // ---------------------------------------------------------------------------
 
@@ -2051,5 +2376,137 @@ mod tests {
         // Under the cap the same helper still inflates correctly.
         let small = zlib_compress(b"BT (ok) Tj ET");
         assert_eq!(try_inflate(&small).unwrap(), b"BT (ok) Tj ET");
+    }
+
+    fn png_bytes(total_len: usize) -> Vec<u8> {
+        let header = b"\x89PNG\r\n\x1a\n";
+        let mut buf = header.to_vec();
+        buf.resize(total_len.max(header.len()), 0);
+        buf
+    }
+
+    fn jpeg_bytes(total_len: usize) -> Vec<u8> {
+        let header = b"\xFF\xD8\xFF\xE0";
+        let mut buf = header.to_vec();
+        buf.resize(total_len.max(header.len()), 0);
+        buf
+    }
+
+    fn webp_bytes(total_len: usize) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(total_len.max(12));
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(b"WEBP");
+        buf.resize(total_len.max(12), 0);
+        buf
+    }
+
+    #[test]
+    fn image_validation_accepts_valid_png_jpeg_webp() {
+        assert!(validate_image_bytes(&png_bytes(16), "image/png", "a.png").is_ok());
+        assert!(validate_image_bytes(&jpeg_bytes(16), "image/jpeg", "b.jpg").is_ok());
+        assert!(validate_image_bytes(&jpeg_bytes(16), "image/jpg", "b.jpg").is_ok());
+        assert!(validate_image_bytes(&webp_bytes(16), "image/webp", "c.webp").is_ok());
+    }
+
+    #[test]
+    fn image_validation_rejects_empty_corrupt_and_mismatched() {
+        let empty = validate_image_bytes(b"", "image/png", "empty.png").unwrap_err();
+        assert!(empty.contains("empty"), "got: {empty}");
+
+        let corrupt = validate_image_bytes(b"not really a png", "image/png", "bad.png").unwrap_err();
+        assert!(corrupt.contains("corrupted") || corrupt.contains("not a valid"), "got: {corrupt}");
+
+        let wrong_ext = validate_image_bytes(&jpeg_bytes(16), "image/png", "lies.png").unwrap_err();
+        assert!(wrong_ext.contains("mismatched format"), "got: {wrong_ext}");
+        assert!(wrong_ext.contains("image/jpeg"), "got: {wrong_ext}");
+
+        let gif_as_png = validate_image_bytes(b"GIF89a\x01\x00", "image/png", "anim.png").unwrap_err();
+        assert!(gif_as_png.contains("image/gif"), "got: {gif_as_png}");
+    }
+
+    #[test]
+    fn image_extract_below_at_and_above_max_bytes() {
+        let dir = std::env::temp_dir().join(format!("kotoba-image-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let below = dir.join("below.png");
+        std::fs::write(&below, png_bytes(1024)).unwrap();
+        let extracted_below = extract_file_from_path(&below).unwrap();
+        assert_eq!(extracted_below.mime_type, "image/png");
+        assert!(extracted_below.image_base64.as_deref().is_some_and(|s| !s.is_empty()));
+
+        let exact = dir.join("exact.png");
+        std::fs::write(&exact, png_bytes(MAX_IMAGE_BYTES as usize)).unwrap();
+        let extracted_exact = extract_file_from_path(&exact).unwrap();
+        assert_eq!(extracted_exact.byte_size, MAX_IMAGE_BYTES as usize);
+        assert!(extracted_exact.image_base64.as_deref().is_some_and(|s| !s.is_empty()));
+
+        let over = dir.join("over.png");
+        std::fs::write(&over, png_bytes(MAX_IMAGE_BYTES as usize + 1)).unwrap();
+        let err = extract_file_from_path(&over).unwrap_err();
+        assert!(err.contains("4 MiB"), "got: {err}");
+        assert!(err.to_ascii_lowercase().contains("resize"), "got: {err}");
+        assert!(err.to_ascii_lowercase().contains("compress"), "got: {err}");
+
+        let empty = dir.join("empty.jpg");
+        std::fs::write(&empty, b"").unwrap();
+        let err = extract_file_from_path(&empty).unwrap_err();
+        assert!(err.contains("empty"), "got: {err}");
+
+        let corrupt = dir.join("corrupt.webp");
+        std::fs::write(&corrupt, b"corrupt webp bytes").unwrap();
+        let err = extract_file_from_path(&corrupt).unwrap_err();
+        assert!(err.contains("corrupted") || err.contains("not a valid"), "got: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c05_paraphrase_synonym_and_trigram_scoring() {
+        // Multilingual paraphrase: French query vs English chunk.
+        let s = score_knowledge_text("acheter de la nourriture à Paris", "buy food in Paris at the market");
+        assert!(s.synonym_score > 0.5, "synonym: {s:?}");
+        assert!(s.combined > 0.25, "combined: {s:?}");
+        let unrelated = score_knowledge_text("acheter de la nourriture à Paris", "quantum chromodynamics lecture notes");
+        assert!(s.combined > unrelated.combined);
+        // Typo resilience comes from trigrams.
+        let typo = score_knowledge_text("retrival augmented", "retrieval augmented generation");
+        assert!(typo.trigram_score > 0.2, "trigram: {typo:?}");
+        assert!(typo.combined > 0.2);
+        // Diacritic folding.
+        assert_eq!(normalize_knowledge_text("Santé CRÈME"), "sante creme");
+        assert_eq!(synonym_canonical("sommeil"), "sleep");
+    }
+
+    #[test]
+    fn c05_index_offsets_citations_and_removal_isolation() {
+        let mut idx = ProjectKnowledgeIndex::new();
+        let source_a = "Intro sentence. Buying groceries in Paris is costly in August. Outro.";
+        let chunks_a = vec!["Buying groceries in Paris is costly in August.".to_string()];
+        idx.refresh_file_from_source("proj-a", "file-1", "paris.md", source_a, &chunks_a);
+        idx.refresh_file("proj-b", "file-1", "paris.md", &["Quantum computing lecture notes".to_string()]);
+        let hits = idx.search_project("proj-a", "acheter nourriture Paris", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].project_id, "proj-a");
+        assert_eq!(&source_a[hits[0].citation.byte_start..hits[0].citation.byte_end], chunks_a[0].as_str());
+        assert!(hits[0].citation.label.contains("paris.md") && hits[0].citation.label.contains("chunk 0"));
+        assert!(hits[0].score > 0.0);
+        // Cross-project: B never sees A's chunk and vice versa.
+        assert!(idx.search_project("proj-b", "acheter nourriture Paris", 10).iter().all(|h| h.project_id == "proj-b"));
+        assert!(idx.search_project("proj-b", "quantum computing", 10).iter().all(|h| h.content.contains("Quantum")));
+        // Removal in A: gone forever, B unaffected (same file id).
+        assert_eq!(idx.remove_file("proj-a", "file-1"), 1);
+        assert!(idx.search_project("proj-a", "acheter nourriture Paris", 10).is_empty());
+        assert!(!idx.search_project("proj-b", "quantum computing", 10).is_empty());
+        // Refreshing B does not resurrect A's removed file.
+        idx.refresh_file("proj-b", "file-1", "paris.md", &["Quantum computing lecture notes v2".to_string()]);
+        assert!(idx.search_project("proj-a", "acheter nourriture Paris", 10).is_empty());
+        assert!(idx.search_project("proj-b", "quantum computing lecture", 10).iter().all(|h| h.content.contains("v2")));
+        // Stateless helper enforces the same project filter.
+        let slice = vec![KnowledgeChunkInput::new("c1", "proj-a", "f", "x.md", 0, "buy food in paris"), KnowledgeChunkInput::new("c1", "proj-b", "f", "x.md", 0, "buy food in paris")];
+        let only_b = search_knowledge_chunks(&slice, "proj-b", "buy food paris", 10);
+        assert_eq!(only_b.len(), 1); assert_eq!(only_b[0].project_id, "proj-b");
     }
 }

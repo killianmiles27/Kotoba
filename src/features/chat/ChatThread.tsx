@@ -9,8 +9,10 @@ import "katex/dist/katex.min.css";
 import { motion, AnimatePresence, MotionConfig, type TargetAndTransition, type Transition } from "framer-motion";
 import {
   ChevronDown,
+  ChevronLeft,
   ChevronUp,
   ChevronRight,
+  Undo2,
   Copy,
   Check,
   ArrowDown,
@@ -29,16 +31,26 @@ import {
 } from "lucide-react";
 import type { Artifact, Message } from "../../lib/types";
 import {
+  messageTailKey,
+  parseSnapshotPayload,
   useConversationStreamError,
   useConversationStreaming,
   useIsConversationStreaming,
   useKotobaStore,
+  type MessageSnapshot,
   type StreamingState,
   type ToolCallRecord,
 } from "../../lib/store";
 import { openExternalUrl, openPathInDefaultApp } from "../../lib/ipc";
 import { KotobaLogo } from "../../theme/KotobaLogo";
 import { WidgetRenderer, MermaidBlock } from "../openui/WidgetRenderer";
+import {
+  analyzeAssistantContent,
+  buildCleanCopy,
+  buildStudioHandoff,
+  type StudioHandoff,
+  type StudioHandoffTarget,
+} from "../../lib/studioHandoff";
 
 interface ChatThreadProps {
   messages: Message[];
@@ -76,6 +88,9 @@ interface RowAttachment {
  * `.filter(...)` result) on every streaming render.
  */
 const EMPTY_ATTACHMENTS: RowAttachment[] = [];
+
+/** Stable empty-snapshots identity (see EMPTY_ATTACHMENTS). */
+const EMPTY_SNAPSHOTS: MessageSnapshot[] = [];
 
 function parseToolCalls(json: string | null): ToolCallRecord[] {
   if (!json) return [];
@@ -1007,6 +1022,84 @@ const InlineArtifactCard: React.FC<{ artifact: Artifact; onOpen: (id: string) =>
   );
 };
 
+/**
+ * A05 version state for one turn: the distinct snapshot versions plus the
+ * live tail (which may not be snapshotted yet, represented by `null`).
+ */
+interface TurnVersionInfo {
+  snapshotIds: (string | null)[];
+  currentIndex: number;
+  total: number;
+}
+
+/**
+ * Previous/next version switching plus Undo for a regenerated or edited
+ * turn. Restoring a version snapshots the outgoing tail first, so every
+ * step here is reversible. Rendered only when a turn actually has more
+ * than one version.
+ */
+const VersionSwitcher: React.FC<{
+  info: TurnVersionInfo;
+  restoring: boolean;
+  onRestoreVersion: (snapshotId: string) => void;
+  testIdPrefix: string;
+}> = ({ info, restoring, onRestoreVersion, testIdPrefix }) => {
+  const prevId = info.currentIndex > 0 ? info.snapshotIds[info.currentIndex - 1] : null;
+  const nextId =
+    info.currentIndex < info.total - 1 ? info.snapshotIds[info.currentIndex + 1] : null;
+  return (
+    <div
+      className="mt-[6px] flex items-center gap-[2px]"
+      aria-label="Response versions"
+      data-testid={`${testIdPrefix}-versions`}
+    >
+      <button
+        type="button"
+        disabled={!prevId || restoring}
+        onClick={() => prevId && onRestoreVersion(prevId)}
+        aria-label="Previous version"
+        title="Previous version"
+        data-testid={`${testIdPrefix}-version-prev`}
+        className="kt-btn-secondary flex h-[24px] w-[24px] items-center justify-center disabled:opacity-40"
+      >
+        <ChevronLeft className="h-[13px] w-[13px]" strokeWidth={1.75} />
+      </button>
+      <span
+        className="font-mono-code min-w-[34px] text-center text-[11px] leading-[16px] tabular-nums"
+        style={{ color: "var(--muted)" }}
+        aria-live="polite"
+      >
+        {info.currentIndex + 1} / {info.total}
+      </span>
+      <button
+        type="button"
+        disabled={!nextId || restoring}
+        onClick={() => nextId && onRestoreVersion(nextId)}
+        aria-label="Next version"
+        title="Next version"
+        data-testid={`${testIdPrefix}-version-next`}
+        className="kt-btn-secondary flex h-[24px] w-[24px] items-center justify-center disabled:opacity-40"
+      >
+        <ChevronRight className="h-[13px] w-[13px]" strokeWidth={1.75} />
+      </button>
+      {prevId ? (
+        <button
+          type="button"
+          disabled={restoring}
+          onClick={() => onRestoreVersion(prevId)}
+          aria-label="Undo — restore previous version"
+          title="Undo — restore the previous version and its later turns"
+          data-testid={`${testIdPrefix}-version-undo`}
+          className="kt-btn-secondary ml-[4px] flex h-[24px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium disabled:opacity-50"
+        >
+          <Undo2 className="h-[12px] w-[12px]" strokeWidth={1.8} />
+          <span>{restoring ? "Restoring…" : "Undo"}</span>
+        </button>
+      ) : null}
+    </div>
+  );
+};
+
 interface UserMessageRowProps {
   msg: Message;
   attachments: RowAttachment[];
@@ -1024,6 +1117,9 @@ interface UserMessageRowProps {
   onEditTextChange: React.Dispatch<React.SetStateAction<string>>;
   onEditSave: (messageId: string, rawText: string) => void;
   onFork: (msg: Message) => void;
+  versionInfo: TurnVersionInfo | null;
+  restoringVersion: boolean;
+  onRestoreVersion: (snapshotId: string) => void;
 }
 
 const UserMessageRow: React.FC<UserMessageRowProps> = memo(({
@@ -1043,6 +1139,9 @@ const UserMessageRow: React.FC<UserMessageRowProps> = memo(({
   onEditTextChange,
   onEditSave,
   onFork,
+  versionInfo,
+  restoringVersion,
+  onRestoreVersion,
 }) => {
   // Internal tags ([PLAN_MODE], [Deep Research Mode: …]) are transport detail:
   // render them as small Wren chips above the bubble, never as raw prompt text.
@@ -1151,7 +1250,7 @@ const UserMessageRow: React.FC<UserMessageRowProps> = memo(({
           >
             {body}
           </div>
-          {/* Quiet hover action row: Edit & Resend + Fork */}
+          {/* Quiet hover action row: Edit & Resend + Start new chat from here */}
           <div className="mt-[4px] flex h-[24px] items-center gap-[2px] opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
             <button
               type="button"
@@ -1173,8 +1272,8 @@ const UserMessageRow: React.FC<UserMessageRowProps> = memo(({
               type="button"
               onClick={() => void onFork(msg)}
               disabled={isStreaming || isForking}
-              aria-label="Fork conversation from this message"
-              title="Fork a new conversation from this message"
+              aria-label="Start new chat from here"
+              title="Start new chat from here"
               data-testid={`fork-${msg.id}`}
               className="kt-btn-secondary flex h-[24px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium disabled:opacity-50"
             >
@@ -1182,9 +1281,17 @@ const UserMessageRow: React.FC<UserMessageRowProps> = memo(({
                 className={`h-[12px] w-[12px] ${isForking ? "animate-spin" : ""}`}
                 strokeWidth={1.8}
               />
-              <span>{isForked ? "Forked" : "Fork"}</span>
+              <span>{isForked ? "New chat started" : "Start new chat from here"}</span>
             </button>
           </div>
+          {versionInfo && versionInfo.total > 1 && (
+            <VersionSwitcher
+              info={versionInfo}
+              restoring={restoringVersion}
+              onRestoreVersion={onRestoreVersion}
+              testIdPrefix={`user-${msg.id}`}
+            />
+          )}
         </>
       )}
     </motion.div>
@@ -1200,17 +1307,22 @@ interface AssistantMessageRowProps {
   isHighlighted: boolean;
   isStreaming: boolean;
   canRegenerate: boolean;
-  isCopied: boolean;
+  copiedKind: "formatted" | "plain" | "raw" | null;
   isRegenerating: boolean;
   isForking: boolean;
   isForked: boolean;
   activeModelName: string;
   artifactsForRow: Artifact[] | undefined;
   live: StreamingState | undefined;
-  onCopy: (id: string, text: string) => void;
+  onFormattedCopy: (id: string, text: string) => void;
+  onPlainCopy: (id: string, text: string) => void;
+  onHandoff: (target: StudioHandoffTarget, messageId: string, content: string) => void;
   onRegenerate: (id: string) => void;
   onFork: (msg: Message) => void;
   onOpenArtifact: (id: string) => void;
+  versionInfo: TurnVersionInfo | null;
+  restoringVersion: boolean;
+  onRestoreVersion: (snapshotId: string) => void;
 }
 
 const AssistantMessageRow: React.FC<AssistantMessageRowProps> = memo(({
@@ -1221,23 +1333,32 @@ const AssistantMessageRow: React.FC<AssistantMessageRowProps> = memo(({
   isHighlighted,
   isStreaming,
   canRegenerate,
-  isCopied,
+  copiedKind,
   isRegenerating,
   isForking,
   isForked,
   activeModelName,
   artifactsForRow,
   live,
-  onCopy,
+  onFormattedCopy,
+  onPlainCopy,
+  onHandoff,
   onRegenerate,
   onFork,
   onOpenArtifact,
+  versionInfo,
+  restoringVersion,
+  onRestoreVersion,
 }) => {
   const isLastAssistant = live !== undefined;
   const displayContent = live ? live.text : msg.content;
   const displayThinking = live ? live.thinking : msg.thinking ?? "";
   const displayTools = live ? live.toolCalls : parseToolCalls(msg.tool_calls_json);
   const rowArtifacts = artifactsForRow ?? [];
+  // D01: classify the finished answer once (table / outline / prose) so the
+  // row can offer Open in Sheets / Send to Slides only when they apply.
+  // Pure string work — no model call, no re-parse of the rendered Markdown.
+  const contentAnalysis = useMemo(() => analyzeAssistantContent(displayContent), [displayContent]);
   const hasRenderableBody = Boolean(
     displayContent ||
       displayThinking ||
@@ -1320,29 +1441,89 @@ const AssistantMessageRow: React.FC<AssistantMessageRowProps> = memo(({
 
         {/* Quiet hover/focus action row (zero clutter at rest) */}
         {!isLastAssistant && displayContent && (
-          <div className="mt-[8px] flex h-[28px] items-center gap-[2px] opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
+          <div className="mt-[8px] flex min-h-[28px] flex-wrap items-center gap-[2px] opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
             <button
               type="button"
-              onClick={() => void onCopy(msg.id, displayContent)}
-              aria-label={isCopied ? "Copied to clipboard" : "Copy response"}
+              onClick={() => void onFormattedCopy(msg.id, displayContent)}
+              aria-label={copiedKind === "formatted" ? "Formatted answer copied" : "Copy with formatting"}
+              title="Copy with formatting (clean HTML + plain text, no Markdown fences)"
+              data-testid={`formatted-copy-${msg.id}`}
               className="kt-btn-secondary flex h-[26px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium"
             >
-              {isCopied ? (
+              {copiedKind === "formatted" ? (
                 <>
-                  <Check
-                    className="h-[13px] w-[13px]"
-                    strokeWidth={2}
-                    style={{ color: "var(--presence-mint)" }}
-                  />
+                  <Check className="h-[13px] w-[13px]" strokeWidth={2} style={{ color: "var(--presence-mint)" }} />
                   <span style={{ color: "var(--presence-mint)" }}>Copied</span>
                 </>
               ) : (
                 <>
                   <Copy className="h-[13px] w-[13px]" strokeWidth={1.7} />
-                  <span>Copy</span>
+                  <span>Formatted copy</span>
                 </>
               )}
             </button>
+            <button
+              type="button"
+              onClick={() => void onPlainCopy(msg.id, displayContent)}
+              aria-label={copiedKind === "plain" ? "Plain text copied" : "Copy as plain text"}
+              title="Copy as clean plain text"
+              data-testid={`plain-copy-${msg.id}`}
+              className="kt-btn-secondary flex h-[26px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium"
+            >
+              {copiedKind === "plain" ? (
+                <>
+                  <Check className="h-[13px] w-[13px]" strokeWidth={2} style={{ color: "var(--presence-mint)" }} />
+                  <span style={{ color: "var(--presence-mint)" }}>Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-[13px] w-[13px]" strokeWidth={1.7} />
+                  <span>Plain text copy</span>
+                </>
+              )}
+            </button>
+            <span
+              aria-hidden="true"
+              className="mx-[2px] h-[12px] w-px"
+              style={{ backgroundColor: "var(--border)" }}
+            />
+            <button
+              type="button"
+              onClick={() => onHandoff("doc", msg.id, displayContent)}
+              aria-label="Edit this answer in Docs"
+              title="Edit in Docs — opens a new document from this answer, keeping a link back to this chat turn"
+              data-testid={`studio-handoff-doc-${msg.id}`}
+              className="kt-btn-secondary flex h-[26px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium"
+            >
+              <FileText className="h-[13px] w-[13px]" strokeWidth={1.7} />
+              <span>Edit in Docs</span>
+            </button>
+            {contentAnalysis.hasTable && (
+              <button
+                type="button"
+                onClick={() => onHandoff("sheet", msg.id, displayContent)}
+                aria-label="Open this table in Sheets"
+                title="Open in Sheets — extracts the table rows and columns from this answer"
+                data-testid={`studio-handoff-sheet-${msg.id}`}
+                className="kt-btn-secondary flex h-[26px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium"
+              >
+                <Table2 className="h-[13px] w-[13px]" strokeWidth={1.7} />
+                <span>Open in Sheets</span>
+              </button>
+            )}
+            {contentAnalysis.hasOutline && (
+              <button
+                type="button"
+                onClick={() => onHandoff("slides", msg.id, displayContent)}
+                aria-label="Send this outline to Slides"
+                title="Send to Slides — one slide per outline section"
+                data-testid={`studio-handoff-slides-${msg.id}`}
+                className="kt-btn-secondary flex h-[26px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium"
+              >
+                <Presentation className="h-[13px] w-[13px]" strokeWidth={1.7} />
+                <span>Send to Slides</span>
+              </button>
+            )}
             <span
               aria-hidden="true"
               className="mx-[2px] h-[12px] w-px"
@@ -1376,8 +1557,8 @@ const AssistantMessageRow: React.FC<AssistantMessageRowProps> = memo(({
               type="button"
               onClick={() => void onFork(msg)}
               disabled={isStreaming || isForking}
-              aria-label="Fork conversation from this message"
-              title="Fork a new conversation from this message"
+              aria-label="Start new chat from here"
+              title="Start new chat from here"
               data-testid={`fork-${msg.id}`}
               className="kt-btn-secondary flex h-[26px] items-center gap-[5px] px-[8px] text-[12px] leading-[16px] font-medium disabled:opacity-50"
             >
@@ -1385,9 +1566,17 @@ const AssistantMessageRow: React.FC<AssistantMessageRowProps> = memo(({
                 className={`h-[13px] w-[13px] ${isForking ? "animate-spin" : ""}`}
                 strokeWidth={1.7}
               />
-              <span>{isForked ? "Forked" : "Fork"}</span>
+              <span>{isForked ? "New chat started" : "Start new chat from here"}</span>
             </button>
           </div>
+        )}
+        {!isLastAssistant && versionInfo && versionInfo.total > 1 && (
+          <VersionSwitcher
+            info={versionInfo}
+            restoring={restoringVersion}
+            onRestoreVersion={onRestoreVersion}
+            testIdPrefix={`assistant-${msg.id}`}
+          />
         )}
       </div>
     </motion.article>
@@ -1445,6 +1634,7 @@ interface TranscriptRowsProps {
   editText: string;
   highlightId: string | null;
   copiedId: string | null;
+  copiedKind: "formatted" | "plain" | "raw" | null;
   regeneratingId: string | null;
   forkingId: string | null;
   forkedId: string | null;
@@ -1453,10 +1643,15 @@ interface TranscriptRowsProps {
   onCancelEdit: () => void;
   onEditTextChange: React.Dispatch<React.SetStateAction<string>>;
   onEditSave: (messageId: string, rawText: string) => void;
-  onCopy: (id: string, text: string) => void;
+  onFormattedCopy: (id: string, text: string) => void;
+  onPlainCopy: (id: string, text: string) => void;
+  onHandoff: (target: StudioHandoffTarget, messageId: string, content: string) => void;
   onRegenerate: (id: string) => void;
   onFork: (msg: Message) => void;
   onOpenArtifact: (id: string) => void;
+  messageSnapshots: MessageSnapshot[];
+  restoringSnapshotId: string | null;
+  onRestoreVersion: (snapshotId: string) => void;
 }
 
 const TranscriptRows = memo(function TranscriptRows({
@@ -1471,6 +1666,7 @@ const TranscriptRows = memo(function TranscriptRows({
   editText,
   highlightId,
   copiedId,
+  copiedKind,
   regeneratingId,
   forkingId,
   forkedId,
@@ -1479,10 +1675,15 @@ const TranscriptRows = memo(function TranscriptRows({
   onCancelEdit,
   onEditTextChange,
   onEditSave,
-  onCopy,
+  onFormattedCopy,
+  onPlainCopy,
+  onHandoff,
   onRegenerate,
   onFork,
   onOpenArtifact,
+  messageSnapshots,
+  restoringSnapshotId,
+  onRestoreVersion,
 }: TranscriptRowsProps) {
   const total = messages.length;
   const [win, setWin] = useState<{ key: string | null; count: number }>(() => ({
@@ -1497,6 +1698,46 @@ const TranscriptRows = memo(function TranscriptRows({
   }
   const rendered = Math.min(Math.max(win.count, 0), total);
   const start = Math.max(0, total - rendered);
+
+  // A05: per-turn version state. A turn is anchored at its user message;
+  // snapshots at that offset (with an assistant reply) plus the live tail
+  // form the version list. The live tail is matched by content key, not
+  // row id, because a re-send mints fresh ids at the same offset.
+  const { userIndexBefore, versionsByOffset } = useMemo(() => {
+    const before: number[] = new Array(messages.length).fill(-1);
+    let lastUser = -1;
+    for (let i = 0; i < messages.length; i += 1) {
+      before[i] = lastUser;
+      if (messages[i].role === "user") lastUser = i;
+    }
+    const snapshotsByOffset = new Map<number, { id: string; key: string }[]>();
+    for (const snapshot of messageSnapshots) {
+      const payload = parseSnapshotPayload(snapshot);
+      if (!payload.some((m) => m.role === "assistant")) continue;
+      const entry = { id: snapshot.id, key: messageTailKey(payload) };
+      const list = snapshotsByOffset.get(snapshot.anchor_offset);
+      if (list) list.push(entry);
+      else snapshotsByOffset.set(snapshot.anchor_offset, [entry]);
+    }
+    const byOffset = new Map<number, TurnVersionInfo>();
+    for (const [offset, entries] of snapshotsByOffset) {
+      const distinct: { id: string; key: string }[] = [];
+      for (const entry of entries) {
+        if (!distinct.some((d) => d.key === entry.key)) distinct.push(entry);
+      }
+      const snapshotIds: (string | null)[] = distinct.map((d) => d.id);
+      const liveKey = messageTailKey(messages.slice(offset));
+      let currentIndex = distinct.findIndex((d) => d.key === liveKey);
+      if (currentIndex === -1) {
+        snapshotIds.push(null);
+        currentIndex = snapshotIds.length - 1;
+      }
+      if (snapshotIds.length > 1) {
+        byOffset.set(offset, { snapshotIds, currentIndex, total: snapshotIds.length });
+      }
+    }
+    return { userIndexBefore: before, versionsByOffset: byOffset };
+  }, [messages, messageSnapshots]);
 
   useEffect(() => {
     if (rendered >= total) return;
@@ -1559,6 +1800,9 @@ const TranscriptRows = memo(function TranscriptRows({
               onEditTextChange={onEditTextChange}
               onEditSave={onEditSave}
               onFork={onFork}
+              versionInfo={versionsByOffset.get(idx) ?? null}
+              restoringVersion={restoringSnapshotId !== null}
+              onRestoreVersion={onRestoreVersion}
             />
           );
         }
@@ -1571,16 +1815,22 @@ const TranscriptRows = memo(function TranscriptRows({
           isHighlighted: highlightId === msg.id,
           isStreaming,
           canRegenerate: Boolean(hasPrecedingUser[idx] && !isStreaming),
-          isCopied: copiedId === msg.id,
+          copiedKind: copiedId === msg.id ? copiedKind : null,
           isRegenerating: regeneratingId === msg.id,
           isForking: forkingId === msg.id,
           isForked: forkedId === msg.id,
           activeModelName,
           artifactsForRow: isLastMsg ? convArtifacts : undefined,
-          onCopy,
+          onFormattedCopy,
+          onPlainCopy,
+          onHandoff,
           onRegenerate,
           onFork,
           onOpenArtifact,
+          versionInfo:
+            userIndexBefore[idx] >= 0 ? (versionsByOffset.get(userIndexBefore[idx]) ?? null) : null,
+          restoringVersion: restoringSnapshotId !== null,
+          onRestoreVersion,
         };
         return isLastMsg ? (
           <LiveAssistantRow
@@ -1608,29 +1858,44 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
     attachmentsByConversation,
     conversations,
     activeConversationId,
+    openArtifactId,
     openArtifact,
+    createNewArtifact,
     models,
     selectedModelId,
     sendMessage,
     editAndResendMessage,
     regenerateFromMessage,
     forkAtMessage,
+    restoreMessageSnapshot,
   } = useKotobaStore(
     useShallow((s) => ({
       artifacts: s.artifacts,
       attachmentsByConversation: s.attachmentsByConversation,
       conversations: s.conversations,
       activeConversationId: s.activeConversationId,
+      openArtifactId: s.openArtifactId,
       openArtifact: s.openArtifact,
+      createNewArtifact: s.createNewArtifact,
       models: s.models,
       selectedModelId: s.selectedModelId,
       sendMessage: s.sendMessage,
       editAndResendMessage: s.editAndResendMessage,
       regenerateFromMessage: s.regenerateFromMessage,
       forkAtMessage: s.forkAtMessage,
+      restoreMessageSnapshot: s.restoreMessageSnapshot,
     })),
   );
+  const messageSnapshots =
+    useKotobaStore((s) =>
+      activeConversationId
+        ? s.messageSnapshotsByConversation[activeConversationId]
+        : undefined,
+    ) ?? EMPTY_SNAPSHOTS;
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedKind, setCopiedKind] = useState<"formatted" | "plain" | "raw" | null>(null);
+  // D01: a prepared handoff waiting on the "replace open studio?" warning.
+  const [pendingHandoff, setPendingHandoff] = useState<StudioHandoff | null>(null);
   // Two cheap, primitive subscriptions instead of the whole turn object: the
   // thread shell (action bar, find pill, error banner, scroll bookkeeping)
   // must not re-render on every stream commit. The live text is rendered by
@@ -1642,6 +1907,7 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
   const [editText, setEditText] = useState("");
   const [forkingId, setForkingId] = useState<string | null>(null);
   const [forkedId, setForkedId] = useState<string | null>(null);
+  const [restoringSnapshotId, setRestoringSnapshotId] = useState<string | null>(null);
   const [exported, setExported] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
@@ -1877,19 +2143,92 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
     }
   };
 
-  const handleCopy = useCallback(async (id: string, text: string) => {
+  const markCopied = useCallback((id: string, kind: "formatted" | "plain" | "raw") => {
+    setCopiedId(id);
+    setCopiedKind(kind);
+    setTimeout(() => {
+      setCopiedId(null);
+      setCopiedKind(null);
+    }, 1500);
+  }, []);
+
+  // D03: Formatted copy writes sanitized HTML + clean plain text together
+  // (paste targets pick what they understand); plain copy is fences-free
+  // text with links/lists preserved. Both fall back to plain text.
+  const handleFormattedCopy = useCallback(async (id: string, text: string) => {
+    const { plainText, html } = buildCleanCopy(text);
     try {
-      await navigator.clipboard.writeText(text);
-      setCopiedId(id);
-      setTimeout(() => setCopiedId(null), 1500);
+      if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            "text/html": new Blob([html], { type: "text/html" }),
+            "text/plain": new Blob([plainText], { type: "text/plain" }),
+          }),
+        ]);
+      } else {
+        await navigator.clipboard.writeText(plainText);
+      }
+      markCopied(id, "formatted");
+    } catch {
+      try {
+        await navigator.clipboard.writeText(plainText);
+        markCopied(id, "formatted");
+      } catch {
+        // ignore clipboard errors
+      }
+    }
+  }, [markCopied]);
+
+  const handlePlainCopy = useCallback(async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(buildCleanCopy(text).plainText);
+      markCopied(id, "plain");
     } catch {
       // ignore clipboard errors
     }
-  }, []);
+  }, [markCopied]);
 
-  /* Regenerate truncates the preceding user prompt (and everything after
-     it) and re-sends it via the store, so the response is replaced cleanly
-     in place instead of duplicated. */
+  // D01: one-click handoff. Pure conversion of the finished answer (no
+  // model call); creates + opens the Studio artifact. When another studio
+  // is already open, ask first so the open work is never silently replaced.
+  const executeHandoff = useCallback(async (handoff: StudioHandoff) => {
+    setActionError(null);
+    setPendingHandoff(null);
+    try {
+      await createNewArtifact({
+        conversation_id: activeConversationId,
+        kind: handoff.kind,
+        title: handoff.title,
+        content_json: handoff.contentJson,
+      });
+    } catch (err) {
+      setActionError(
+        err instanceof Error && err.message.trim()
+          ? `Could not open this answer in the studio: ${err.message}`
+          : "Could not open this answer in the studio. Your chat is unchanged.",
+      );
+    }
+  }, [activeConversationId, createNewArtifact]);
+
+  const handleHandoffRequest = useCallback(
+    (target: StudioHandoffTarget, messageId: string, content: string) => {
+      const handoff = buildStudioHandoff(content, target, {
+        messageId,
+        conversationId: activeConversationId,
+      });
+      if (openArtifactId) {
+        setPendingHandoff(handoff);
+      } else {
+        void executeHandoff(handoff);
+      }
+    },
+    [activeConversationId, openArtifactId, executeHandoff],
+  );
+
+  /* Regeneration is reversible (A05): the store snapshots the prompt turn
+     and every later turn BEFORE truncating, then re-sends the prompt. A
+     provider failure or stop restores the snapshot; afterwards the
+     version switcher/Undo can still go back. */
   const handleRegenerate = useCallback(async (assistantId: string) => {
     if (!activeConversationId || isStreaming) return;
     setActionError(null);
@@ -1933,8 +2272,8 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
     setHighlightId(null);
   }, []);
 
-  // --- Edit & Resend (user messages): truncates from the edited message
-  // and re-sends the new content via the store (clean in-place replace).
+  // --- Edit & Resend (user messages): snapshots from the edited message
+  // first (reversible, A05), then truncates and re-sends the new content.
   // Takes explicit (id, text) so the callback stays referentially stable
   // across keystrokes/streaming frames and memoized rows can bail out. ---
   const handleEditSave = useCallback(async (messageId: string, rawText: string) => {
@@ -1970,8 +2309,28 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
     setEditingId(null);
   }, []);
 
-  // --- Fork/Branch: copies real message rows up to this message into a
-  // new conversation (store.forkAtMessage) and switches to it. ---
+  // --- Version switching (A05): restore a snapshotted turn tail in place.
+  // The outgoing tail is snapshotted by the restore itself, so go/undo are
+  // symmetric. Failures stay inline. ---
+  const handleRestoreVersion = useCallback(async (snapshotId: string) => {
+    if (!activeConversationId || isStreaming || restoringSnapshotId) return;
+    setActionError(null);
+    setRestoringSnapshotId(snapshotId);
+    try {
+      await restoreMessageSnapshot(activeConversationId, snapshotId);
+    } catch (err) {
+      setActionError(
+        err instanceof Error && err.message.trim()
+          ? `Could not restore this version: ${err.message}`
+          : "Could not restore this version. Your current chat is unchanged.",
+      );
+    } finally {
+      setRestoringSnapshotId(null);
+    }
+  }, [activeConversationId, isStreaming, restoringSnapshotId, restoreMessageSnapshot]);
+
+  // --- Start new chat from here: copies real message rows up to this
+  // message into a new conversation (store.forkAtMessage) and switches. ---
   const handleFork = useCallback(async (msg: Message) => {
     if (!activeConversationId || isStreaming || forkingId) return;
     setActionError(null);
@@ -1984,8 +2343,8 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
       // Say it inline instead of pretending the fork happened.
       setActionError(
         err instanceof Error && err.message.trim()
-          ? `Could not fork this conversation: ${err.message}`
-          : "Could not fork this conversation. You are still in the original chat.",
+          ? `Could not start a new chat from here: ${err.message}`
+          : "Could not start a new chat from here. You are still in the original chat.",
       );
     } finally {
       setForkingId(null);
@@ -2199,6 +2558,7 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
               editText={editText}
               highlightId={highlightId}
               copiedId={copiedId}
+              copiedKind={copiedKind}
               regeneratingId={regeneratingId}
               forkingId={forkingId}
               forkedId={forkedId}
@@ -2207,10 +2567,15 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
               onCancelEdit={handleCancelEdit}
               onEditTextChange={setEditText}
               onEditSave={handleEditSave}
-              onCopy={handleCopy}
+              onFormattedCopy={handleFormattedCopy}
+              onPlainCopy={handlePlainCopy}
+              onHandoff={handleHandoffRequest}
               onRegenerate={handleRegenerate}
               onFork={handleFork}
               onOpenArtifact={openArtifact}
+              messageSnapshots={messageSnapshots}
+              restoringSnapshotId={restoringSnapshotId}
+              onRestoreVersion={handleRestoreVersion}
             />
 
             {planAwaitingApproval && (
@@ -2233,6 +2598,46 @@ const ChatThreadComponent: React.FC<ChatThreadProps> = ({
                   Sends your approval and runs the plan.
                 </span>
               </motion.div>
+            )}
+
+            {pendingHandoff && (
+              <div
+                role="alertdialog"
+                aria-label="Replace the open studio?"
+                data-testid="studio-handoff-confirm"
+                className="mt-[14px] flex flex-wrap items-center justify-between gap-[8px] rounded-[6px] px-[10px] py-[6px] text-[12px] leading-[17px]"
+                style={{
+                  backgroundColor: "var(--surface-2)",
+                  color: "var(--ink)",
+                  border: "1px solid var(--border-strong)",
+                }}
+              >
+                <span className="min-w-0">
+                  Open this answer in{" "}
+                  {pendingHandoff.target === "doc" ? "Docs" : pendingHandoff.target === "sheet" ? "Sheets" : "Slides"}?
+                  {openArtifactId
+                    ? ` This will replace "${artifacts.find((a) => a.id === openArtifactId)?.title ?? "the studio"}" currently open in the studio pane.`
+                    : ""}
+                </span>
+                <span className="flex shrink-0 items-center gap-[4px]">
+                  <button
+                    type="button"
+                    onClick={() => setPendingHandoff(null)}
+                    data-testid="studio-handoff-cancel"
+                    className="kt-btn-secondary flex h-[24px] shrink-0 items-center px-[8px] text-[11px] leading-[16px] font-medium"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void executeHandoff(pendingHandoff)}
+                    data-testid="studio-handoff-replace"
+                    className="kt-btn-primary kt-press flex h-[24px] shrink-0 items-center px-[8px] text-[11px] leading-[16px] font-medium"
+                  >
+                    Replace open studio
+                  </button>
+                </span>
+              </div>
             )}
 
             {actionError && (

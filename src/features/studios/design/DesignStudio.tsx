@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "framer-motion";
 import {
   Palette,
@@ -113,6 +113,69 @@ function parseDesign(contentJson: string, fallbackTitle: string): DesignPayload 
   };
 }
 
+// D05-SAVE-STATE-BEGIN
+/** Pure save-state machine for the Design artboard (dirty/saving/saved/error). */
+export type DesignSaveStatus = "idle" | "dirty" | "saving" | "saved" | "error";
+
+export interface DesignSaveState {
+  status: DesignSaveStatus;
+  savedHtml: string;
+  pendingHtml: string | null;
+  error: string | null;
+}
+
+export type DesignSaveEvent =
+  | { type: "edit"; html: string }
+  | { type: "save-start"; html: string }
+  | { type: "save-ok"; html: string }
+  | { type: "save-error"; html: string; error: string }
+  | { type: "retry" }
+  | { type: "reset"; html: string };
+
+export function createDesignSaveState(savedHtml: string): DesignSaveState {
+  return { status: "idle", savedHtml, pendingHtml: null, error: null };
+}
+
+export function isDesignSaveDirty(state: DesignSaveState): boolean {
+  return state.pendingHtml !== null && state.pendingHtml !== state.savedHtml;
+}
+
+export function designSaveLabel(status: DesignSaveStatus): string {
+  switch (status) {
+    case "dirty": return "Unsaved changes";
+    case "saving": return "Saving";
+    case "saved": return "Saved";
+    case "error": return "Save failed";
+    default: return "";
+  }
+}
+
+export function designSaveReducer(state: DesignSaveState, event: DesignSaveEvent): DesignSaveState {
+  switch (event.type) {
+    case "reset":
+      return createDesignSaveState(event.html);
+    case "edit": {
+      if (event.html === state.savedHtml) {
+        return { ...state, status: state.savedHtml ? "saved" : "idle", pendingHtml: null, error: null };
+      }
+      return { ...state, status: "dirty", pendingHtml: event.html, error: null };
+    }
+    case "save-start":
+      return { ...state, status: "saving", pendingHtml: event.html, error: null };
+    case "save-ok": {
+      const stillPending = state.pendingHtml !== null && state.pendingHtml !== event.html ? state.pendingHtml : null;
+      return { status: stillPending ? "dirty" : "saved", savedHtml: event.html, pendingHtml: stillPending, error: null };
+    }
+    case "save-error":
+      return { ...state, status: "error", pendingHtml: event.html, error: event.error };
+    case "retry":
+      return state.pendingHtml ? { ...state, status: "saving", error: null } : state;
+    default:
+      return state;
+  }
+}
+// D05-SAVE-STATE-END
+
 interface DesignStudioProps {
   artifact: Artifact;
   fullscreen: boolean;
@@ -186,6 +249,95 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
     [artifact.content_json, artifact.title],
   );
   const [html, setHtml] = useState(initial.html);
+  // D05 durable saves: visible dirty/saving/saved/error state (matching
+  // Sheets/Slides), a debounced autosave, and flushed pending writes on
+  // unmount / studio switch / tab hide / window unload. A failed save keeps
+  // its pending HTML so the header Retry can land it later.
+  const [saveState, setSaveState] = useState<DesignSaveState>(() => createDesignSaveState(initial.html));
+  const saveStateRef = useRef<DesignSaveState>(saveState);
+  const htmlRef = useRef(initial.html);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const artifactBaseRef = useRef<{ id: string; payload: DesignPayload }>({ id: artifact.id, payload: initial });
+  const prevArtifactBaseRef = useRef<{ id: string; payload: DesignPayload }>({ id: artifact.id, payload: initial });
+
+  const applySaveEvent = (event: DesignSaveEvent) => {
+    const next = designSaveReducer(saveStateRef.current, event);
+    saveStateRef.current = next;
+    setSaveState(next);
+  };
+
+  const showToast = (message: string, path?: string) => {
+    setToast({ message, path });
+    setTimeout(() => setToast((c) => (c?.message === message ? null : c)), path ? 9000 : 3000);
+  };
+
+  /** Append one write to the chain; the chain keeps accepting writes after a failure. */
+  const enqueueSave = useCallback(
+    (artifactId: string, contentJson: string, saveVersion: boolean): Promise<void> => {
+      const next: Promise<void> = saveChainRef.current.then(async () => {
+        await saveArtifact(artifactId, { content_json: contentJson, save_version: saveVersion });
+      });
+      saveChainRef.current = next.catch(() => undefined);
+      return next;
+    },
+    [saveArtifact],
+  );
+
+  const flushPendingSave = async (opts?: { saveVersion?: boolean; force?: boolean }): Promise<boolean> => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const state = saveStateRef.current;
+    const htmlToSave = state.pendingHtml ?? htmlRef.current;
+    const base = artifactBaseRef.current;
+    if (!htmlToSave) return true;
+    if (htmlToSave === state.savedHtml && !opts?.force) return true;
+    applySaveEvent({ type: "save-start", html: htmlToSave });
+    try {
+      await enqueueSave(base.id, JSON.stringify({ ...base.payload, html: htmlToSave }), opts?.saveVersion ?? false);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      if (artifactBaseRef.current.id !== base.id) return false;
+      applySaveEvent({ type: "save-error", html: htmlToSave, error: message });
+      showToast(`Could not save your artboard: ${message}`);
+      return false;
+    }
+    if (artifactBaseRef.current.id !== base.id) return true;
+    applySaveEvent({ type: "save-ok", html: htmlToSave });
+    // A newer edit landed while this write was in flight: keep autosaving it.
+    if (isDesignSaveDirty(saveStateRef.current)) {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = setTimeout(() => {
+        saveTimerRef.current = null;
+        void flushRef.current();
+      }, 700);
+    }
+    return true;
+  };
+  const flushRef = useRef(flushPendingSave);
+  flushRef.current = flushPendingSave;
+
+  const scheduleSave = () => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
+      void flushRef.current();
+    }, 700);
+  };
+
+  const handleHtmlChange = (value: string) => {
+    htmlRef.current = value;
+    setHtml(value);
+    applySaveEvent({ type: "edit", html: value });
+    if (value !== saveStateRef.current.savedHtml) scheduleSave();
+  };
+
+  const handleRetrySave = () => {
+    applySaveEvent({ type: "retry" });
+    void flushRef.current();
+  };
   // The source editor keeps the raw markup; only the injected preview is sanitized.
   const safeHtml = useMemo(() => sanitizeDesignHtml(html), [html]);
   const [zoom, setZoom] = useState(DEFAULT_ZOOM);
@@ -205,9 +357,74 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
     onRequestClose: () => setExportOpen(false),
   });
 
+  // Studio switch / external update: flush the outgoing artboard's pending
+  // edit first, then reset. Same-artifact external updates (agent writes,
+  // version restores, save echoes) are adopted only when there are no local
+  // unsaved edits, so an echo can never clobber typing in the source editor.
   useEffect(() => {
-    setHtml(initial.html);
+    const prev = prevArtifactBaseRef.current;
+    if (prev.id !== artifact.id) {
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      const pending = saveStateRef.current.pendingHtml;
+      if (pending !== null && pending !== saveStateRef.current.savedHtml) {
+        void enqueueSave(prev.id, JSON.stringify({ ...prev.payload, html: pending }), false).catch(() => undefined);
+      }
+      htmlRef.current = initial.html;
+      setHtml(initial.html);
+      applySaveEvent({ type: "reset", html: initial.html });
+      setEditingCode(false);
+    } else if (initial.html !== saveStateRef.current.savedHtml) {
+      const state = saveStateRef.current;
+      if (!isDesignSaveDirty(state) && htmlRef.current === state.savedHtml) {
+        htmlRef.current = initial.html;
+        setHtml(initial.html);
+        applySaveEvent({ type: "reset", html: initial.html });
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [artifact.id, initial.html]);
+
+  // Track the previous artifact's payload only after the switch effect above
+  // has had its chance to flush pending edits for it.
+  useEffect(() => {
+    prevArtifactBaseRef.current = { id: artifact.id, payload: initial };
+    artifactBaseRef.current = { id: artifact.id, payload: initial };
+  }, [artifact.id, initial]);
+
+  // D05: flush pending debounced writes when the tab hides or the window
+  // unloads (best-effort fire-and-forget through the same serialized chain).
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") void flushRef.current();
+    };
+    const onBeforeUnload = () => {
+      void flushRef.current();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
+  }, []);
+
+  // D05: unmount flush (studio switch away / pane close).
+  useEffect(
+    () => () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      const state = saveStateRef.current;
+      const pending = state.pendingHtml;
+      if (pending !== null && pending !== state.savedHtml) {
+        const base = artifactBaseRef.current;
+        void enqueueSave(base.id, JSON.stringify({ ...base.payload, html: pending }), false).catch(() => undefined);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
 
   const zoomIn = () => setZoom((z) => Math.min(MAX_ZOOM, Number((z + 0.1).toFixed(2))));
   const zoomOut = () => setZoom((z) => Math.max(MIN_ZOOM, Number((z - 0.1).toFixed(2))));
@@ -243,12 +460,6 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingCode]);
 
-  const showToast = (message: string, path?: string) => {
-    setToast({ message, path });
-    // Export toasts carry an action, so they stay long enough to be clicked.
-    setTimeout(() => setToast((c) => (c?.message === message ? null : c)), path ? 9000 : 3000);
-  };
-
   const showExportToast = (res: ExportResult) => {
     showToast(`Exported ${exportFileName(res.path)}`, res.path);
   };
@@ -264,10 +475,8 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
   };
 
   const handleSaveHtml = async () => {
-    await saveArtifact(artifact.id, {
-      content_json: JSON.stringify({ ...initial, html }),
-      save_version: true,
-    });
+    const ok = await flushPendingSave({ saveVersion: true, force: true });
+    if (!ok) return; // header shows "Save failed" with Retry; editor stays open
     setEditingCode(false);
     showToast("Artboard updated");
   };
@@ -405,6 +614,61 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
             >
               {initial.width}×{initial.height}
             </span>
+            {saveState.status !== "idle" && (
+              <>
+                <span
+                  data-testid="design-save-state"
+                  data-save-status={saveState.status}
+                  role="status"
+                  title={
+                    saveState.status === "error"
+                      ? `The last change could not be saved${saveState.error ? `: ${saveState.error}` : ""} — retry to save it again`
+                      : saveState.status === "dirty"
+                        ? "Unsaved changes — will save automatically"
+                        : saveState.status === "saving"
+                          ? "Saving your artboard…"
+                          : "Artboard saved"
+                  }
+                  className="font-mono-code flex shrink-0 items-center gap-[5px] text-[10px] leading-[14px] tracking-[0.08em] whitespace-nowrap"
+                  style={{
+                    color:
+                      saveState.status === "saved"
+                        ? "var(--presence-mint)"
+                        : saveState.status === "error"
+                          ? "var(--danger)"
+                          : "var(--muted)",
+                  }}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="h-[5px] w-[5px] shrink-0 rounded-full"
+                    style={{
+                      backgroundColor:
+                        saveState.status === "saved"
+                          ? "var(--presence-mint)"
+                          : saveState.status === "error"
+                            ? "var(--danger)"
+                            : saveState.status === "dirty"
+                              ? "var(--warning)"
+                              : "var(--presence)",
+                    }}
+                  />
+                  {designSaveLabel(saveState.status)}
+                </span>
+                {saveState.status === "error" && (
+                  <button
+                    type="button"
+                    onClick={handleRetrySave}
+                    data-testid="design-save-retry"
+                    aria-label="Retry saving the artboard"
+                    className="kt-btn-secondary flex h-[22px] shrink-0 items-center px-[7px] text-[11px] leading-[16px] font-medium whitespace-nowrap"
+                    style={{ border: "1px solid var(--danger)", color: "var(--danger)" }}
+                  >
+                    Retry
+                  </button>
+                )}
+              </>
+            )}
           </div>
 
           <div className="flex shrink-0 items-center gap-[4px]">
@@ -699,7 +963,7 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
               >
                 <textarea
                   value={html}
-                  onChange={(e) => setHtml(e.target.value)}
+                  onChange={(e) => handleHtmlChange(e.target.value)}
                   aria-label="Artboard HTML source"
                   className="font-mono-code min-h-[420px] flex-1 rounded-[4px] p-[12px] text-[13px] leading-[20px]"
                   style={{
@@ -711,7 +975,17 @@ export const DesignStudio: React.FC<DesignStudioProps> = ({
                 <div className="flex shrink-0 justify-end gap-[8px]">
                   <button
                     type="button"
-                    onClick={() => setEditingCode(false)}
+                    onClick={() => {
+                      if (saveTimerRef.current) {
+                        clearTimeout(saveTimerRef.current);
+                        saveTimerRef.current = null;
+                      }
+                      const saved = saveStateRef.current.savedHtml;
+                      htmlRef.current = saved;
+                      setHtml(saved);
+                      applySaveEvent({ type: "edit", html: saved });
+                      setEditingCode(false);
+                    }}
                     className="kt-btn-secondary h-[32px] shrink-0 px-[10px] text-[13px] leading-[18px] font-medium whitespace-nowrap"
                   >
                     Cancel

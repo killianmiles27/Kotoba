@@ -58,12 +58,12 @@ Direct dependencies are permissively licensed (MIT / Apache-2.0 / ISC / BSD, and
 
 ## Architectural inspiration
 
-Early research into reference projects (and which licenses permit borrowing or adapting their patterns) is retained in [`docs/reference/OPEN_SOURCE_BLUEPRINT.md`](docs/reference/OPEN_SOURCE_BLUEPRINT.md). Notable positions from that audit, still in effect:
+The following positions from an early licensing review still apply:
 
 - **Cherry Studio** (AGPL-3.0) — no code copied; clean-room UX inspiration only.
 - **tldraw** (commercial) — not used; Excalidraw (MIT) is the whiteboard engine.
 - **OpenWork `/ee`** (proprietary) — never used; only the MIT-licensed core concept informed the MCP hub design.
-- **OfficeCLI follow-up paths** — Kotoba uses its native Rust Office engine; see the blueprint for the original analysis.
+- **OfficeCLI follow-up paths** — Kotoba uses its native Rust Office engine.
 
 ## Adding dependencies
 

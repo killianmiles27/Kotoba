@@ -6,6 +6,8 @@
 mod agent_tools;
 pub use agent_tools::{GOLDFISH_REVIEW_PROMPT, SYSTEM_PROMPT};
 
+mod attachment_context;
+
 pub mod harness;
 pub use harness::*;
 
@@ -20,7 +22,8 @@ use crate::providers::{
     self, AssistantToolCall, LlmProvider, StreamEvent, UnifiedChatRequest, UnifiedMessage,
 };
 use crate::storage::{
-    Artifact, AttachmentRecord, Bootstrap, Conversation, CreateConversationInput,
+    Artifact, AttachmentRecord, Bootstrap, Conversation, ConversationSnapshot,
+    CreateConversationInput,
     CreateProjectInput, CreateScheduledTaskInput, KnowledgeFileRecord, McpServer, MemoryItem,
     Message, Model, Project, Provider, ScheduledTask, SearchHit, Skill, UpdateConversationPatch,
     UpsertMcpServerInput, UpsertProviderInput, UsageSummary,
@@ -573,6 +576,36 @@ pub async fn fork_conversation_from(
         .map_err(|e| e.to_string())
 }
 
+/// List the reversible-edit snapshots retained for a conversation
+/// (oldest first). Snapshots are captured atomically by
+/// `truncate_messages_from` before any tail is deleted, so a failed or
+/// cancelled regeneration/edit never destroys the original turns.
+#[tauri::command]
+pub async fn list_conversation_snapshots(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<Vec<ConversationSnapshot>, String> {
+    state
+        .db
+        .list_conversation_snapshots(&conversation_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Restore a snapshot in place of the current tail at its turn offset and
+/// return the full transcript. The outgoing tail is snapshotted first, so
+/// previous/next version switching is symmetric and reversible.
+#[tauri::command]
+pub async fn restore_conversation_snapshot(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    snapshot_id: String,
+) -> Result<Vec<Message>, String> {
+    state
+        .db
+        .restore_conversation_snapshot(&conversation_id, &snapshot_id)
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn delete_provider(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.db.delete_provider(&id).map_err(|e| e.to_string())?;
@@ -999,7 +1032,18 @@ fn image_parts_for_turn(attachments: &[AttachmentRecord]) -> Vec<providers::Imag
 
 /// Short note appended to a message whose images were stripped because the
 /// active model explicitly lacks the `vision` capability.
-const VISION_UNSUPPORTED_NOTE: &str = "[Note: image(s) omitted — the active model does not support image input (no `vision` capability).]";
+const VISION_UNSUPPORTED_NOTE: &str = "[Note: image(s) omitted — the active model does not support image input (no `vision` capability). Do not guess or pretend to see the omitted image(s).]";
+
+/// System-prompt notice appended when images are stripped for a text-only
+/// model so it explicitly informs the user instead of pretending to see them.
+const VISION_UNSUPPORTED_SYSTEM_NOTICE: &str = "\n\n## Vision Capability Notice\nAttached image(s) were omitted from this turn because the selected model does not support image input (`vision`). Tell the user clearly that you cannot see the image(s) and suggest switching to a vision-capable model — do not guess or pretend to see them.";
+
+fn append_vision_unsupported_system_notice(system_prompt: &mut Option<String>) {
+    let prompt = system_prompt.get_or_insert_with(String::new);
+    if !prompt.contains("Vision Capability Notice") {
+        prompt.push_str(VISION_UNSUPPORTED_SYSTEM_NOTICE);
+    }
+}
 
 /// Parse a stored `Model.capabilities` string.
 ///
@@ -1957,31 +2001,25 @@ pub async fn send_chat_message(
                 }
             }
         }
-        // #1: Conversation attachments — extracted text snippets (16k budget)
-        // stay available as document context. Image payloads are scoped to
-        // THIS turn: claim the attachments that no earlier user message has
+        // #1: Conversation attachments — fair multi-source text context scaled
+        // to the active model's context window (A02: every non-empty file gets
+        // a guaranteed slice, referenced/revised files get priority, oversized
+        // files retrieve query-matched passages or head+tail excerpts, and
+        // truncation metadata is emitted explicitly). Image payloads are scoped
+        // to THIS turn: claim the attachments that no earlier user message has
         // consumed and send only those, so an image uploaded for turn 1 is
         // never re-attached to every later text-only turn.
         let turn_attachments = db
             .claim_unclaimed_attachments(&conv_id, &user_message.id)
             .unwrap_or_default();
         if let Ok(attachments) = db.list_attachments_for_conversation(&conv_id) {
-            let mut text_budget: usize = 16_000;
-            let mut text_parts: Vec<String> = Vec::new();
-            for att in &attachments {
-                let text = att.extracted_text.trim();
-                if !text.is_empty() && text_budget > 0 {
-                    let mut take = text.len().min(text_budget);
-                    while take > 0 && !text.is_char_boundary(take) {
-                        take -= 1;
-                    }
-                    text_parts.push(format!("- {}: {}", att.filename, &text[..take]));
-                    text_budget = text_budget.saturating_sub(take);
-                }
-            }
-            if !text_parts.is_empty() {
+            if let Some(body) = attachment_context::build_attachment_context(
+                &attachments,
+                &effective_content,
+                context_window,
+            ) {
                 system_prompt.push_str("\n\n## Conversation Attachments\n");
-                system_prompt.push_str(&text_parts.join("\n"));
+                system_prompt.push_str(&body);
             }
         }
         let image_parts = image_parts_for_turn(&turn_attachments);
@@ -1994,7 +2032,11 @@ pub async fn send_chat_message(
         }
         // Vision capability gating: never send images to a model that
         // explicitly lacks `vision` (unknown/empty capabilities keep them).
-        strip_images_for_vision_unsupported(&mut messages, &model.capabilities);
+        if strip_images_for_vision_unsupported(&mut messages, &model.capabilities)
+            && !system_prompt.contains("Vision Capability Notice")
+        {
+            system_prompt.push_str(VISION_UNSUPPORTED_SYSTEM_NOTICE);
+        }
         // #7: Model-aware context compaction — keep long sessions under the
         // model's own context window instead of one hardcoded character
         // budget (which overflowed 32k local engines and wasted 200k cloud
@@ -2101,7 +2143,9 @@ pub async fn send_chat_message(
                 // call when the model explicitly lacks `vision` (both user
                 // attachments and `browser_screenshot` visual-inspection
                 // turns are covered here; see also the attach-time gates).
-                strip_images_for_vision_unsupported(&mut request.messages, &model.capabilities);
+                if strip_images_for_vision_unsupported(&mut request.messages, &model.capabilities) {
+                    append_vision_unsupported_system_notice(&mut request.system_prompt);
+                }
                 // Soft deadline: warn the model to wrap up while it still
                 // has 3 tool rounds left, instead of losing its work at
                 // the hard limit below.
@@ -2526,7 +2570,12 @@ pub async fn send_chat_message(
             {
                 let mut wrapup_request = request.clone();
                 wrapup_request.tools = Vec::new();
-                strip_images_for_vision_unsupported(&mut wrapup_request.messages, &model.capabilities);
+                if strip_images_for_vision_unsupported(
+                    &mut wrapup_request.messages,
+                    &model.capabilities,
+                ) {
+                    append_vision_unsupported_system_notice(&mut wrapup_request.system_prompt);
+                }
                 wrapup_request.messages.push(UnifiedMessage::text(
                     "user",
                     "This is the final wrap-up. Tool calling is now disabled — provide the complete final answer based on everything gathered so far.",
@@ -2751,7 +2800,9 @@ pub async fn run_chat_turn_headless(
     // interactive chat so any future image-bearing history/message can
     // never leak to a non-vision model. Images are otherwise retained
     // across tool rounds (stateless requests must re-send them).
-    strip_images_for_vision_unsupported(&mut request.messages, &model.capabilities);
+    if strip_images_for_vision_unsupported(&mut request.messages, &model.capabilities) {
+        append_vision_unsupported_system_notice(&mut request.system_prompt);
+    }
     let cancel = stream_guard.token_cloned();
     let _pending_approvals = state.pending_approvals.clone();
     let model = model.clone();
@@ -2788,7 +2839,9 @@ pub async fn run_chat_turn_headless(
                 context_window,
                 0,
             );
-            strip_images_for_vision_unsupported(&mut request.messages, &model.capabilities);
+            if strip_images_for_vision_unsupported(&mut request.messages, &model.capabilities) {
+                append_vision_unsupported_system_notice(&mut request.system_prompt);
+            }
             if round == MAX_ROUNDS - 3 {
                 request.messages.push(UnifiedMessage::text("user", "3 tool rounds remaining — finish gathering and create any requested artifacts/final response now."));
             }
@@ -2914,7 +2967,12 @@ pub async fn run_chat_turn_headless(
         {
             let mut wrapup_request = request.clone();
             wrapup_request.tools = Vec::new();
-            strip_images_for_vision_unsupported(&mut wrapup_request.messages, &model.capabilities);
+            if strip_images_for_vision_unsupported(
+                &mut wrapup_request.messages,
+                &model.capabilities,
+            ) {
+                append_vision_unsupported_system_notice(&mut wrapup_request.system_prompt);
+            }
             wrapup_request.messages.push(UnifiedMessage::text("user", "This is the final wrap-up. Tool calling is now disabled — provide the complete final answer based on everything gathered so far."));
             let (tx, mut rx) = tokio::sync::mpsc::channel(64);
             let mut wrapup_stream_error: Option<String> = None;
@@ -3442,6 +3500,59 @@ mod tests {
         ));
         assert!(messages[2].images.is_empty());
         assert!(messages[2].content.contains("does not support image input"));
+    }
+
+    #[test]
+    fn vision_unsupported_system_notice_is_clear_and_idempotent() {
+        let mut system_prompt = Some("Base system prompt.".to_string());
+        let mut messages = vec![msg_with_image("user", "describe this chart", 200)];
+        assert!(strip_images_for_vision_unsupported(&mut messages, r#"["tools"]"#));
+        append_vision_unsupported_system_notice(&mut system_prompt);
+        append_vision_unsupported_system_notice(&mut system_prompt);
+        let prompt = system_prompt.unwrap();
+        assert!(prompt.contains("Vision Capability Notice"));
+        assert!(prompt.contains("do not guess or pretend to see them"));
+        assert_eq!(prompt.matches("Vision Capability Notice").count(), 1);
+        assert!(messages[0].content.contains("Do not guess or pretend to see"));
+    }
+
+    #[test]
+    fn ensure_extracted_image_ready_rejects_empty_or_missing_payload() {
+        let missing = crate::knowledge::ExtractedFile {
+            filename: "huge.png".to_string(),
+            mime_type: "image/png".to_string(),
+            extracted_text: String::new(),
+            image_base64: None,
+            byte_size: (crate::knowledge::MAX_IMAGE_BYTES as usize) + 1024,
+        };
+        assert!(ensure_extracted_image_ready(&missing, "image/png").is_err());
+
+        let empty = crate::knowledge::ExtractedFile {
+            filename: "empty.webp".to_string(),
+            mime_type: "image/webp".to_string(),
+            extracted_text: String::new(),
+            image_base64: Some("   ".to_string()),
+            byte_size: 16,
+        };
+        assert!(ensure_extracted_image_ready(&empty, "image/webp").is_err());
+
+        let ok = crate::knowledge::ExtractedFile {
+            filename: "ok.png".to_string(),
+            mime_type: "image/png".to_string(),
+            extracted_text: String::new(),
+            image_base64: Some("iVBORw0KGgo=".to_string()),
+            byte_size: 16,
+        };
+        assert!(ensure_extracted_image_ready(&ok, "image/png").is_ok());
+
+        let doc = crate::knowledge::ExtractedFile {
+            filename: "notes.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            extracted_text: "hello".to_string(),
+            image_base64: None,
+            byte_size: 5,
+        };
+        assert!(ensure_extracted_image_ready(&doc, "text/plain").is_ok());
     }
 }
 
@@ -5127,12 +5238,51 @@ fn temp_upload_path(filename: &str, mime_type: &str) -> std::path::PathBuf {
     ))
 }
 
+fn ensure_extracted_image_ready(
+    extracted: &crate::knowledge::ExtractedFile,
+    stored_mime: &str,
+) -> Result<(), String> {
+    let is_image = crate::knowledge::is_image_mime(&extracted.mime_type)
+        || crate::knowledge::is_image_mime(stored_mime);
+    if !is_image {
+        return Ok(());
+    }
+    let has_payload = extracted
+        .image_base64
+        .as_ref()
+        .is_some_and(|payload| !payload.trim().is_empty());
+    if !has_payload {
+        return Err(format!(
+            "Image '{}' has no readable payload and cannot be attached. Try resizing, compressing, or re-saving it as PNG, JPEG, or WebP.",
+            extracted.filename
+        ));
+    }
+    Ok(())
+}
+
 fn extract_upload_bytes(
     bytes: Vec<u8>,
     filename: &str,
     mime_type: &str,
 ) -> Result<crate::knowledge::ExtractedFile, String> {
     let temp = temp_upload_path(filename, mime_type);
+    let ext = temp
+        .extension()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let expected_image_mime = if crate::knowledge::is_image_mime(mime_type) {
+        Some(mime_type)
+    } else {
+        match ext.as_str() {
+            "png" => Some("image/png"),
+            "jpg" | "jpeg" => Some("image/jpeg"),
+            "webp" => Some("image/webp"),
+            _ => None,
+        }
+    };
+    if let Some(expected_mime) = expected_image_mime {
+        crate::knowledge::validate_image_bytes(&bytes, expected_mime, filename)?;
+    }
     std::fs::write(&temp, &bytes).map_err(|e| format!("failed to stage upload: {e}"))?;
     let result = crate::knowledge::extract_file_from_path(&temp);
     let _ = std::fs::remove_file(&temp);
@@ -5151,6 +5301,7 @@ pub async fn attach_file(
         return Err("path must not be empty".into());
     }
     let extracted = crate::knowledge::extract_file_from_path(std::path::Path::new(&path_str))?;
+    ensure_extracted_image_ready(&extracted, &extracted.mime_type)?;
     state
         .db
         .add_attachment(
@@ -5188,6 +5339,7 @@ pub async fn attach_file_bytes(
             return Err("no file data provided".into());
         }
         let extracted = extract_upload_bytes(bytes, &filename, &mime_type)?;
+        ensure_extracted_image_ready(&extracted, &mime_type)?;
         return state
             .db
             .add_attachment(
@@ -5215,6 +5367,7 @@ pub async fn attach_file_bytes(
         } else {
             mime_type
         };
+        ensure_extracted_image_ready(&extracted, &stored_mime)?;
         return state
             .db
             .add_attachment(

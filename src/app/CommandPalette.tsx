@@ -21,6 +21,20 @@ import { useKotobaStore } from "../lib/store";
 import type { SearchHit } from "../lib/types";
 import type { DeploymentProfile } from "../lib/harnessTypes";
 import { useDialogFocus } from "../lib/useDialogFocus";
+import { readComposerDraft } from "../lib/composerDraft";
+import {
+  buildContinueItems,
+  buildSearchJumpTarget,
+  dedupeSearchHits,
+  filterSearchHitsByProject,
+  formatSearchHitDate,
+  getDefaultContinueStorage,
+  NO_PROJECT_FILTER,
+  readContinueResume,
+  recordContinueResume,
+  saveSearchJumpTarget,
+} from "../lib/continueResume";
+import { jumpToSearchHit } from "../features/search/LocalSearchPanel";
 
 type PaletteGroup = "Sessions" | "Files" | "Studios" | "Quick Actions";
 
@@ -28,6 +42,10 @@ interface PaletteItem {
   id: string;
   label: string;
   meta?: string;
+  /** Second line under the label (passage snippets). Rows stay compact. */
+  detail?: string;
+  /** Keep the palette mounted after running (e.g. “Show more passages”). */
+  keepOpen?: boolean;
   color: string;
   icon: React.ReactNode;
   /**
@@ -92,6 +110,10 @@ function studioMeta(kind: string): StudioMeta {
 
 const QUICK_STUDIOS = ["doc", "slides", "sheet", "design", "whiteboard"] as const;
 
+/** Passages revealed per step in the palette; “Show more” pages through the
+ *  rest instead of the old artificial four-hit pre-dedup truncation. */
+const PALETTE_PASSAGE_PAGE_SIZE = 8;
+
 function byRecency<T extends { updated_at: string }>(rows: T[]): T[] {
   return [...rows].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
 }
@@ -130,6 +152,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
   const {
     conversations,
     artifacts,
+    projects,
     openArtifact,
     activeConversationId,
     colorMode,
@@ -141,6 +164,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
     useShallow((s) => ({
       conversations: s.conversations,
       artifacts: s.artifacts,
+      projects: s.projects,
       openArtifact: s.openArtifact,
       activeConversationId: s.activeConversationId,
       colorMode: s.colorMode,
@@ -152,6 +176,8 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
   );
 
   const [query, setQuery] = useState("");
+  const [projectFilter, setProjectFilter] = useState<string>("all");
+  const [visibleHitCount, setVisibleHitCount] = useState(PALETTE_PASSAGE_PAGE_SIZE);
   const [workspaceHits, setWorkspaceHits] = useState<{ query: string; hits: SearchHit[] }>();
   const [activeIndex, setActiveIndex] = useState(0);
   // Async quick-actions: stay open with a crisp inline error on failure, and
@@ -170,6 +196,8 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
   useEffect(() => {
     if (!open) return;
     setQuery("");
+    setProjectFilter("all");
+    setVisibleHitCount(PALETTE_PASSAGE_PAGE_SIZE);
     setActiveIndex(0);
     setActionError(null);
     setBusyId(null);
@@ -192,7 +220,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
         await item.run();
         busyRef.current = false;
         setBusyId(null);
-        onClose();
+        if (!item.keepOpen) onClose();
       } catch (e) {
         busyRef.current = false;
         setBusyId(null);
@@ -235,26 +263,119 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
 
   // --- Build grouped, keyboard-navigable items -----------------------------
   const sessionItems: PaletteItem[] = [];
-  const seenConversationIds = new Set<string>();
+  const continueStorage = getDefaultContinueStorage();
+  const recordSelection = (conversationId: string, artifactId?: string | null) => {
+    recordContinueResume(continueStorage, { conversationId, artifactId: artifactId ?? null });
+  };
+  // Saved drafts per conversation, for the C01 Continue entry. Reads only
+  // the local draft store — a restart mid-edit surfaces here intact.
+  const draftTextById = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const c of conversations) {
+      const text = readComposerDraft(continueStorage, c.id).text;
+      if (text.trim().length > 0) map[c.id] = text;
+    }
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversations]);
+  const conversationProjectById = useMemo(() => {
+    const map = new Map<string, string | null>();
+    for (const c of conversations) map.set(c.id, c.project_id ?? null);
+    return map;
+  }, [conversations]);
+  const projectNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of projects) map.set(p.id, p.name);
+    return map;
+  }, [projects]);
 
+  // C01: with no query, the validated resume point leads Sessions. A dead
+  // snapshot (deleted chat / corrupt / empty install) simply yields no
+  // entry — the ordinary recent list below still serves the user.
+  if (q.length === 0) {
+    const [resumeItem] = buildContinueItems({
+      snapshot: readContinueResume(continueStorage),
+      conversations,
+      artifacts,
+      projects,
+      draftTextById,
+      limit: 1,
+      includeProjects: false,
+    });
+    if (resumeItem?.kind === "resume" && resumeItem.conversationId) {
+      const resumeConversationId = resumeItem.conversationId;
+      const resumeArtifactId = resumeItem.artifactId;
+      sessionItems.push({
+        id: `continue-${resumeConversationId}`,
+        label: `Continue: ${resumeItem.label}`,
+        meta: resumeItem.hasDraft ? "draft saved" : "where you left off",
+        color: "var(--presence-cyan)",
+        icon: <MessageSquare className="h-[14px] w-[14px]" strokeWidth={1.75} aria-hidden="true" />,
+        run: () => {
+          recordSelection(resumeConversationId, resumeArtifactId);
+          onSelectConversation(resumeConversationId);
+          if (resumeArtifactId) openArtifact(resumeArtifactId);
+        },
+      });
+    }
+  }
+
+  // C02: passages — de-duplicated by message (never by conversation, so
+  // repeated hits in one thread all stay), project-filtered, then paged
+  // with “Show more”. Each row shows conversation title, the snippet,
+  // and its date (+ project) and jumps to the exact message.
+  const visibleHitsForTitleDedup = new Set<string>();
   if (q.length >= 2 && workspaceHits?.query === trimmedQuery) {
-    workspaceHits.hits.slice(0, 4).forEach((hit) => {
-      if (seenConversationIds.has(hit.conversation_id)) return;
-      seenConversationIds.add(hit.conversation_id);
+    const projectFilteredHits = filterSearchHitsByProject(
+      dedupeSearchHits(workspaceHits.hits),
+      projectFilter,
+      conversationProjectById,
+    );
+    const visibleHits = projectFilteredHits.slice(0, visibleHitCount);
+    for (const hit of visibleHits) visibleHitsForTitleDedup.add(hit.conversation_id);
+    visibleHits.forEach((hit) => {
+      const hitProjectId = conversationProjectById.get(hit.conversation_id) ?? null;
+      const hitProjectName = hitProjectId ? projectNameById.get(hitProjectId) : undefined;
+      const hitDate = formatSearchHitDate(hit.created_at);
       sessionItems.push({
         id: `hit-${hit.message_id}`,
         label: hit.conversation_title,
-        meta: hit.snippet,
+        meta: [hitDate, hitProjectName].filter(Boolean).join(" · ") || "passage",
+        detail: hit.snippet,
         color: "var(--presence-cyan)",
         icon: <TextSearch className="h-[14px] w-[14px]" strokeWidth={1.75} aria-hidden="true" />,
-        run: () => onSelectConversation(hit.conversation_id),
+        run: () => {
+          const target = buildSearchJumpTarget(hit);
+          try {
+            saveSearchJumpTarget(window.sessionStorage, target);
+          } catch {
+            // Session storage unavailable — the DOM jump below still applies.
+          }
+          recordSelection(target.conversation_id);
+          onSelectConversation(target.conversation_id);
+          jumpToSearchHit(target);
+        },
       });
     });
+    if (projectFilteredHits.length > visibleHits.length) {
+      const remaining = projectFilteredHits.length - visibleHits.length;
+      sessionItems.push({
+        id: "passages-show-more",
+        label: "Show more passages",
+        meta: `${remaining} more local hit${remaining === 1 ? "" : "s"}`,
+        keepOpen: true,
+        color: "var(--presence-cyan)",
+        icon: <TextSearch className="h-[14px] w-[14px]" strokeWidth={1.75} aria-hidden="true" />,
+        run: () => setVisibleHitCount((count) => count + PALETTE_PASSAGE_PAGE_SIZE),
+      });
+    }
   }
 
+  const seenConversationIds = new Set<string>(visibleHitsForTitleDedup);
   firstMatches(recentConversations, q, q.length >= 2 ? 4 : 6)
     .forEach((c) => {
       if (seenConversationIds.has(c.id)) return;
+      if (q.length === 0 && sessionItems.some((item) => item.id === `continue-${c.id}`)) return;
       seenConversationIds.add(c.id);
       sessionItems.push({
         id: `session-${c.id}`,
@@ -262,7 +383,10 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
         meta: c.id === activeConversationId ? "active now" : "session",
         color: c.id === activeConversationId ? "var(--presence-cyan)" : "var(--ink-secondary)",
         icon: <MessageSquare className="h-[14px] w-[14px]" strokeWidth={1.75} aria-hidden="true" />,
-        run: () => onSelectConversation(c.id),
+        run: () => {
+          recordSelection(c.id);
+          onSelectConversation(c.id);
+        },
       });
     });
 
@@ -275,7 +399,12 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
         meta: studio.kindLabel,
         color: studio.color,
         icon: studio.icon,
-        run: () => openArtifact(a.id),
+        run: () => {
+          if (activeConversationId && (!a.conversation_id || a.conversation_id === activeConversationId)) {
+            recordSelection(activeConversationId, a.id);
+          }
+          openArtifact(a.id);
+        },
       };
     });
 
@@ -449,6 +578,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
                   onChange={(e) => {
                     const next = e.target.value;
                     setQuery(next);
+                    setVisibleHitCount(PALETTE_PASSAGE_PAGE_SIZE);
                     setActiveIndex(0);
                   }}
                   placeholder="Search sessions, artifacts, or run a command…"
@@ -497,6 +627,37 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
                   ESC
                 </button>
               </div>
+
+              {/* C02: passage project filter (local conversations only) */}
+              {trimmedQuery.length >= 2 && (
+                <div
+                  className="flex shrink-0 items-center gap-[8px] px-[14px] py-[6px]"
+                  style={{ borderBottom: "1px solid var(--border)", backgroundColor: "var(--bg-elevated)" }}
+                >
+                  <label className="flex items-center gap-[6px] text-[12px]" style={{ color: "var(--ink-secondary)" }}>
+                    Passages in
+                    <select
+                      value={projectFilter}
+                      onChange={(e) => {
+                        setProjectFilter(e.target.value);
+                        setVisibleHitCount(PALETTE_PASSAGE_PAGE_SIZE);
+                        setActiveIndex(0);
+                      }}
+                      aria-label="Filter passage hits by project"
+                      data-testid="command-palette-project-filter"
+                      className="rounded-[var(--radius-control)] px-[6px] py-[2px] text-[12px]"
+                      style={{ backgroundColor: "var(--surface-2)", border: "1px solid var(--border)", color: "var(--ink)" }}
+                    >
+                      <option value="all">All projects</option>
+                      <option value={NO_PROJECT_FILTER}>No project</option>
+                      {projects.map((p) => (
+                        <option key={p.id} value={p.id}>{p.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <span className="ml-auto text-[11px]" style={{ color: "var(--muted)" }}>Local passages only</span>
+                </div>
+              )}
 
               {/* Grouped results */}
               <div
@@ -573,7 +734,7 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
                             disabled={busyId !== null}
                             onMouseMove={() => setActiveIndex(index)}
                             onClick={() => runItem(item)}
-                            className="relative flex h-[34px] w-full items-center gap-[9px] rounded-[var(--radius-control)] px-[8px] text-left disabled:cursor-progress"
+                            className={`relative flex ${item.detail ? "min-h-[46px] py-[6px]" : "h-[34px]"} w-full items-center gap-[9px] rounded-[var(--radius-control)] px-[8px] text-left disabled:cursor-progress`}
                             style={{
                               backgroundColor: active ? "var(--surface-hover)" : "transparent",
                             }}
@@ -592,12 +753,26 @@ const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
                             >
                               {item.icon}
                             </span>
-                            <span
-                              className="min-w-0 flex-1 truncate text-[13px] leading-[18px]"
-                              style={{ color: active ? "var(--ink)" : "var(--ink-secondary)" }}
-                            >
-                              {item.label}
-                            </span>
+                            {item.detail ? (
+                              <span className="flex min-w-0 flex-1 flex-col">
+                                <span
+                                  className="truncate text-[13px] leading-[18px]"
+                                  style={{ color: active ? "var(--ink)" : "var(--ink-secondary)" }}
+                                >
+                                  {item.label}
+                                </span>
+                                <span className="truncate text-[11.5px] leading-[15px]" style={{ color: "var(--muted)" }}>
+                                  {item.detail}
+                                </span>
+                              </span>
+                            ) : (
+                              <span
+                                className="min-w-0 flex-1 truncate text-[13px] leading-[18px]"
+                                style={{ color: active ? "var(--ink)" : "var(--ink-secondary)" }}
+                              >
+                                {item.label}
+                              </span>
+                            )}
                             {item.meta && (
                               <span
                                 className="font-mono-code min-w-0 max-w-[46%] shrink-0 truncate text-[10.5px] leading-[14px]"

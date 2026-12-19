@@ -80,6 +80,7 @@ import {
   type SchedulerTaskDueEvent,
 } from "./ipc";
 import { compactConversation as ipcCompactConversation } from "./ipc/chat";
+import { invoke as tauriInvoke, isTauri } from "./ipc/core";
 import { resetBrowserSession as ipcResetBrowserSession } from "./ipc/workspace";
 import type {
   Artifact,
@@ -124,9 +125,20 @@ import type {
 import type { ThemeExtensionManifest } from "../theme/themeSchema";
 import { parseCustomThemesJson } from "../theme/themeEngine";
 import {
+  claimNextFollowUp,
+  clearConversationFollowUps,
+  enqueueFollowUp as enqueueFollowUpPure,
+  pauseQueuedFollowUps,
+  removeFollowUp as removeFollowUpPure,
+  requeuePausedFollowUp,
+  type QueuedFollowUp,
+  type QueuedFollowUpMap,
+} from "./queuedFollowUps";
+import {
   createStreamTurn,
   inferStreamPhase,
   isCancellationError,
+  isTerminalPhase,
   reduceStreamEvent,
   turnToViewState,
   viewToTurnState,
@@ -159,7 +171,9 @@ interface KotobaState {
   providers: Provider[];
   models: Model[];
   messagesByConversation: Record<string, Message[]>;
+  messageSnapshotsByConversation: Record<string, MessageSnapshot[]>;
   streamingByConversation: Record<string, StreamingState>;
+  queuedFollowUpsByConversation: QueuedFollowUpMap;
   attachmentsByConversation: Record<string, Attachment[]>;
   contextUsageByConv: Record<string, ContextUsageState>;
   selectedModelId: string | null;
@@ -264,7 +278,16 @@ interface KotobaState {
   editAndResendMessage: (conversationId: string, messageId: string, newContent: string) => Promise<void>;
   regenerateFromMessage: (conversationId: string, assistantMessageId: string) => Promise<void>;
   forkAtMessage: (conversationId: string, upToMessageId: string) => Promise<Conversation>;
+  loadMessageSnapshots: (conversationId: string) => Promise<void>;
+  restoreMessageSnapshot: (conversationId: string, snapshotId: string) => Promise<void>;
   cancelStream: (conversationId: string) => Promise<void>;
+  enqueueFollowUp: (
+    conversationId: string,
+    input: { rawText: string; text?: string; deepResearch?: boolean; planMode?: boolean },
+  ) => QueuedFollowUp | null;
+  removeQueuedFollowUp: (conversationId: string, followUpId?: string) => QueuedFollowUp | null;
+  stopAndSendFollowUp: (conversationId: string, followUpId?: string) => Promise<void>;
+  retryQueuedFollowUp: (conversationId: string, followUpId?: string) => Promise<void>;
   compactConversation: (conversationId: string) => Promise<ContextUsageState>;
   setSelectedModel: (modelId: string | null) => void;
   setDefaultModel: (modelId: string | null) => Promise<void>;
@@ -387,6 +410,23 @@ export type ToolCallRecord = StreamToolCall;
  */
 export interface StreamingState extends StreamViewState {
   phase?: StreamPhase;
+}
+
+/**
+ * A05: a recoverable snapshot of one conversation tail, captured by the
+ * backend in the same transaction that truncates it for a regeneration or
+ * edit (or kept in-memory in the browser fallback). `payload_json` parses
+ * to the original `Message[]` starting at `anchor_offset`, so previous/
+ * next version switching can restore the original answer AND every
+ * subsequent turn.
+ */
+export interface MessageSnapshot {
+  id: string;
+  conversation_id: string;
+  anchor_message_id: string;
+  anchor_offset: number;
+  payload_json: string;
+  created_at: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -716,7 +756,9 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
   providers: [],
   models: [],
   messagesByConversation: {},
+  messageSnapshotsByConversation: {},
   streamingByConversation: {},
+  queuedFollowUpsByConversation: {},
   attachmentsByConversation: {},
   contextUsageByConv: {},
   selectedModelId: null,
@@ -979,12 +1021,16 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
     // a streaming ghost, a TPS tracker, buffered deltas or a message list that
     // the UI could resurrect through a stale selector.
     dropTpsTracker(id);
+    browserMessageSnapshots.delete(id);
+    dispatchingFollowUpConvIds.delete(id);
     pendingStreamDeltas.delete(id);
     for (const [messageId] of streamedFinals) {
       if (messageId.startsWith(`${id}:`)) streamedFinals.delete(messageId);
     }
     set((s) => {
       const { [id]: _messages, ...messagesByConversation } = s.messagesByConversation;
+      const { [id]: _snapshots, ...messageSnapshotsByConversation } =
+        s.messageSnapshotsByConversation;
       const { [id]: _streaming, ...streamingByConversation } = s.streamingByConversation;
       const { [id]: _attachments, ...attachmentsByConversation } = s.attachmentsByConversation;
       const { [id]: _usage, ...contextUsageByConv } = s.contextUsageByConv;
@@ -993,7 +1039,12 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
         activeConversationId:
           s.activeConversationId === id ? null : s.activeConversationId,
         messagesByConversation,
+        messageSnapshotsByConversation,
         streamingByConversation,
+        queuedFollowUpsByConversation: clearConversationFollowUps(
+          s.queuedFollowUpsByConversation,
+          id,
+        ),
         attachmentsByConversation,
         contextUsageByConv,
       };
@@ -1105,6 +1156,9 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
     set((s) => ({
       messagesByConversation: { ...s.messagesByConversation, [conversationId]: messages },
     }));
+    // Snapshots survive restarts in the backend, so refresh them alongside
+    // the transcript; a snapshot-load failure must never block the chat.
+    await get().loadMessageSnapshots(conversationId).catch(() => undefined);
   },
 
   sendMessage: async (conversationId, content) => {
@@ -1172,6 +1226,12 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
           ...s.streamingByConversation,
           [conversationId]: toStreamingState(failed),
         },
+        queuedFollowUpsByConversation: pauseQueuedFollowUps(
+          s.queuedFollowUpsByConversation,
+          conversationId,
+          cancelled ? "stopped" : "error",
+          cancelled ? "Stopped before sending. Ready when you are." : raw,
+        ),
       }));
       // A real send failure must reach the caller: the composer only restores
       // the user's draft (and attachments) from its own catch block. A stop is
@@ -1189,9 +1249,34 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
     const trimmed = newContent.trim();
     if (!trimmed) return;
     if (get().streamingByConversation[conversationId]?.isStreaming) return;
-    await ipcTruncateMessagesFrom(conversationId, messageId);
-    await reloadAfterTruncate(conversationId);
-    await get().sendMessage(conversationId, trimmed);
+    const msgs = get().messagesByConversation[conversationId] ?? [];
+    const anchorOffset = msgs.findIndex((m) => m.id === messageId);
+    if (anchorOffset === -1) return;
+    // A05 reversible edit: capture the outgoing tail BEFORE truncating.
+    // In Tauri the backend snapshots atomically inside the truncate
+    // transaction; the browser fallback keeps the same snapshot in-memory.
+    if (!isTauri()) captureBrowserSnapshot(conversationId, anchorOffset, msgs.slice(anchorOffset));
+    try {
+      await ipcTruncateMessagesFrom(conversationId, messageId);
+      await reloadAfterTruncate(conversationId);
+      await get().loadMessageSnapshots(conversationId).catch(() => undefined);
+      await get().sendMessage(conversationId, trimmed);
+    } catch (err) {
+      // Provider/send failure: put the original tail back instead of
+      // leaving the user with a hole where their turns used to be.
+      await restoreLatestSnapshotForTurn(conversationId, anchorOffset).catch((restoreErr) =>
+        console.warn("[edit] failed to restore the previous version", restoreErr),
+      );
+      throw err;
+    }
+    // A cancelled send resolves (neutral `stopped` phase) rather than
+    // throwing, so restore explicitly: the original turns come back.
+    if (get().streamingByConversation[conversationId]?.phase === "stopped") {
+      await restoreLatestSnapshotForTurn(conversationId, anchorOffset).catch((restoreErr) =>
+        console.warn("[edit] failed to restore the previous version", restoreErr),
+      );
+    }
+    await get().loadMessageSnapshots(conversationId).catch(() => undefined);
   },
 
   regenerateFromMessage: async (conversationId, assistantMessageId) => {
@@ -1201,17 +1286,37 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
     if (idx === -1) return;
     let prompt: string | null = null;
     let promptId: string | null = null;
+    let anchorOffset = -1;
     for (let i = idx - 1; i >= 0; i -= 1) {
       if (msgs[i].role === "user") {
         prompt = msgs[i].content;
         promptId = msgs[i].id;
+        anchorOffset = i;
         break;
       }
     }
-    if (!prompt?.trim() || !promptId) return;
-    await ipcTruncateMessagesFrom(conversationId, promptId);
-    await reloadAfterTruncate(conversationId);
-    await get().sendMessage(conversationId, prompt.trim());
+    if (!prompt?.trim() || !promptId || anchorOffset === -1) return;
+    // A05 reversible regeneration: the original assistant response AND
+    // every subsequent turn are snapshotted before the truncate, never
+    // destroyed up-front. See `editAndResendMessage` for the restore paths.
+    if (!isTauri()) captureBrowserSnapshot(conversationId, anchorOffset, msgs.slice(anchorOffset));
+    try {
+      await ipcTruncateMessagesFrom(conversationId, promptId);
+      await reloadAfterTruncate(conversationId);
+      await get().loadMessageSnapshots(conversationId).catch(() => undefined);
+      await get().sendMessage(conversationId, prompt.trim());
+    } catch (err) {
+      await restoreLatestSnapshotForTurn(conversationId, anchorOffset).catch((restoreErr) =>
+        console.warn("[regenerate] failed to restore the previous version", restoreErr),
+      );
+      throw err;
+    }
+    if (get().streamingByConversation[conversationId]?.phase === "stopped") {
+      await restoreLatestSnapshotForTurn(conversationId, anchorOffset).catch((restoreErr) =>
+        console.warn("[regenerate] failed to restore the previous version", restoreErr),
+      );
+    }
+    await get().loadMessageSnapshots(conversationId).catch(() => undefined);
   },
 
   forkAtMessage: async (conversationId, upToMessageId) => {
@@ -1236,6 +1341,72 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
     return forked;
   },
 
+  loadMessageSnapshots: async (conversationId) => {
+    if (!isTauri()) {
+      const snapshots = browserMessageSnapshots.get(conversationId) ?? [];
+      set((s) => ({
+        messageSnapshotsByConversation: {
+          ...s.messageSnapshotsByConversation,
+          [conversationId]: snapshots,
+        },
+      }));
+      return;
+    }
+    const snapshots = await tauriInvoke<MessageSnapshot[]>("list_conversation_snapshots", {
+      conversationId,
+    });
+    set((s) => ({
+      messageSnapshotsByConversation: {
+        ...s.messageSnapshotsByConversation,
+        [conversationId]: snapshots,
+      },
+    }));
+  },
+
+  restoreMessageSnapshot: async (conversationId, snapshotId) => {
+    if (get().streamingByConversation[conversationId]?.isStreaming) return;
+    if (!isTauri()) {
+      const snapshots =
+        get().messageSnapshotsByConversation[conversationId] ??
+        browserMessageSnapshots.get(conversationId) ??
+        [];
+      const snapshot = snapshots.find((sn) => sn.id === snapshotId);
+      if (!snapshot) return;
+      const payload = parseSnapshotPayload(snapshot);
+      const current = get().messagesByConversation[conversationId] ?? [];
+      const outgoing = current.slice(snapshot.anchor_offset);
+      // Switching versions captures the outgoing tail (deduped), exactly
+      // like the backend, so prev/next stays symmetric in the fallback.
+      const nextSnapshots =
+        outgoing.length > 0 && messageTailKey(outgoing) !== messageTailKey(payload)
+          ? captureBrowserSnapshot(conversationId, snapshot.anchor_offset, outgoing)
+          : snapshots;
+      set((s) => ({
+        messagesByConversation: {
+          ...s.messagesByConversation,
+          [conversationId]: [...current.slice(0, snapshot.anchor_offset), ...payload],
+        },
+        messageSnapshotsByConversation: {
+          ...s.messageSnapshotsByConversation,
+          [conversationId]: nextSnapshots,
+        },
+      }));
+      return;
+    }
+    const messages = await tauriInvoke<Message[]>("restore_conversation_snapshot", {
+      conversationId,
+      snapshotId,
+    });
+    set((s) => ({
+      messagesByConversation: { ...s.messagesByConversation, [conversationId]: messages },
+    }));
+    // The restore captured the outgoing tail as a new snapshot; refresh so
+    // the version switcher can offer the way back immediately.
+    await get().loadMessageSnapshots(conversationId).catch((err) =>
+      console.warn("[snapshots] failed to refresh after restore", err),
+    );
+  },
+
   cancelStream: async (conversationId) => {
     // Optimistic stop: the guard banner and the composer's Stop button must
     // react the moment the user asks, not whenever the terminal event lands.
@@ -1254,9 +1425,74 @@ export const useKotobaStore = create<KotobaState>((set, get) => ({
           ...s.streamingByConversation,
           [conversationId]: toStreamingState(stopped),
         },
+        queuedFollowUpsByConversation: pauseQueuedFollowUps(
+          s.queuedFollowUpsByConversation,
+          conversationId,
+          "stopped",
+          "Stopped before sending. Ready when you are.",
+        ),
       };
     });
     await cancelChatStream(conversationId);
+  },
+
+  enqueueFollowUp: (conversationId, input) => {
+    const res = enqueueFollowUpPure(get().queuedFollowUpsByConversation, conversationId, input);
+    if (!res.enqueued) return null;
+    set({ queuedFollowUpsByConversation: res.map });
+    return res.enqueued;
+  },
+
+  removeQueuedFollowUp: (conversationId, followUpId) => {
+    const res = removeFollowUpPure(get().queuedFollowUpsByConversation, conversationId, followUpId);
+    if (!res.removed) return null;
+    set({ queuedFollowUpsByConversation: res.map });
+    return res.removed;
+  },
+
+  stopAndSendFollowUp: async (conversationId, followUpId) => {
+    if (!conversationId || dispatchingFollowUpConvIds.has(conversationId)) return;
+    const { map, removed } = removeFollowUpPure(
+      get().queuedFollowUpsByConversation,
+      conversationId,
+      followUpId,
+    );
+    if (!removed) return;
+    set({ queuedFollowUpsByConversation: map });
+    dispatchingFollowUpConvIds.add(conversationId);
+    try {
+      const isStreaming = Boolean(get().streamingByConversation[conversationId]?.isStreaming);
+      if (isStreaming) {
+        await get().cancelStream(conversationId).catch(() => undefined);
+      }
+      await get().sendMessage(conversationId, removed.text);
+    } catch (err) {
+      const reason = friendlyChatError(err instanceof Error ? err.message : String(err));
+      set((s) => ({
+        queuedFollowUpsByConversation: requeuePausedFollowUp(
+          s.queuedFollowUpsByConversation,
+          conversationId,
+          removed,
+          "paused_error",
+          reason || "Could not send your queued follow-up.",
+        ),
+      }));
+    } finally {
+      dispatchingFollowUpConvIds.delete(conversationId);
+    }
+  },
+
+  retryQueuedFollowUp: async (conversationId, followUpId) => {
+    if (!conversationId || dispatchingFollowUpConvIds.has(conversationId)) return;
+    if (get().streamingByConversation[conversationId]?.isStreaming) return;
+    const { map, removed } = removeFollowUpPure(
+      get().queuedFollowUpsByConversation,
+      conversationId,
+      followUpId,
+    );
+    if (!removed) return;
+    set({ queuedFollowUpsByConversation: map });
+    await dispatchClaimedFollowUp(conversationId, removed);
   },
 
   compactConversation: async (conversationId) => {
@@ -1975,6 +2211,81 @@ async function reloadAfterTruncate(conversationId: string): Promise<void> {
   }
 }
 
+/** Parse a snapshot's stored message payload; corrupt data yields no rows. */
+export function parseSnapshotPayload(snapshot: MessageSnapshot): Message[] {
+  try {
+    const parsed: unknown = JSON.parse(snapshot.payload_json);
+    return Array.isArray(parsed) ? (parsed as Message[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Identity key for a message tail, ignoring row ids: a re-sent turn gets
+ * fresh ids, so version matching must compare the visible conversation
+ * (role/content/thinking/tool calls/timestamp), not the row keys.
+ */
+export function messageTailKey(messages: Message[]): string {
+  return JSON.stringify(
+    messages.map((m) => [m.role, m.content, m.thinking ?? null, m.tool_calls_json ?? null, m.created_at]),
+  );
+}
+
+/** Browser-fallback snapshot store (Tauri persists these in SQLite). */
+const browserMessageSnapshots = new Map<string, MessageSnapshot[]>();
+
+/**
+ * Capture a tail as a browser-fallback snapshot (deduped by payload key,
+ * mirroring the backend) and return the conversation's snapshot list.
+ */
+function captureBrowserSnapshot(
+  conversationId: string,
+  anchorOffset: number,
+  tail: Message[],
+): MessageSnapshot[] {
+  const existing = browserMessageSnapshots.get(conversationId) ?? [];
+  if (tail.length === 0) return existing;
+  const key = messageTailKey(tail);
+  const duplicate = existing.some(
+    (sn) => sn.anchor_offset === anchorOffset && messageTailKey(parseSnapshotPayload(sn)) === key,
+  );
+  if (duplicate) return existing;
+  const snapshot: MessageSnapshot = {
+    id: `browser-snapshot-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    conversation_id: conversationId,
+    anchor_message_id: tail[0].id,
+    anchor_offset: anchorOffset,
+    payload_json: JSON.stringify(tail),
+    created_at: new Date().toISOString(),
+  };
+  const next = [...existing, snapshot];
+  browserMessageSnapshots.set(conversationId, next);
+  return next;
+}
+
+/**
+ * Restore the newest snapshot for one turn offset. No-op when the live
+ * tail already matches it (the replacement never landed). Used to make a
+ * failed/cancelled regeneration or edit cleanly reversible.
+ */
+async function restoreLatestSnapshotForTurn(
+  conversationId: string,
+  anchorOffset: number,
+): Promise<void> {
+  const state = useKotobaStore.getState();
+  const candidates = (state.messageSnapshotsByConversation[conversationId] ?? []).filter(
+    (sn) => sn.anchor_offset === anchorOffset,
+  );
+  const latest = candidates[candidates.length - 1];
+  if (!latest) return;
+  const current = state.messagesByConversation[conversationId] ?? [];
+  if (messageTailKey(current.slice(anchorOffset)) === messageTailKey(parseSnapshotPayload(latest))) {
+    return;
+  }
+  await state.restoreMessageSnapshot(conversationId, latest.id);
+}
+
 // ---------------------------------------------------------------------------
 // Singleton native-listener slots
 // ---------------------------------------------------------------------------
@@ -2290,6 +2601,50 @@ function dropTpsTracker(convId: string): void {
   tpsTrackers.delete(convId);
 }
 
+const dispatchingFollowUpConvIds = new Set<string>();
+
+async function dispatchClaimedFollowUp(
+  conversationId: string,
+  item: QueuedFollowUp,
+): Promise<void> {
+  if (dispatchingFollowUpConvIds.has(conversationId)) return;
+  dispatchingFollowUpConvIds.add(conversationId);
+  try {
+    await useKotobaStore.getState().sendMessage(conversationId, item.text);
+  } catch (err) {
+    const reason = friendlyChatError(err instanceof Error ? err.message : String(err));
+    const cancelled = isCancellationError(reason);
+    useKotobaStore.setState((s) => ({
+      queuedFollowUpsByConversation: requeuePausedFollowUp(
+        s.queuedFollowUpsByConversation,
+        conversationId,
+        item,
+        cancelled ? "paused_cancelled" : "paused_error",
+        cancelled
+          ? "Stopped before sending. Ready when you are."
+          : reason || "Could not send your queued follow-up.",
+      ),
+    }));
+  } finally {
+    dispatchingFollowUpConvIds.delete(conversationId);
+  }
+}
+
+function scheduleFollowUpDispatchOnDone(conversationId: string): void {
+  const state = useKotobaStore.getState();
+  const { map, item } = claimNextFollowUp(
+    state.queuedFollowUpsByConversation,
+    conversationId,
+    dispatchingFollowUpConvIds,
+  );
+  if (!item) return;
+  // Claim immediately so a duplicate terminal event can never dispatch twice.
+  useKotobaStore.setState({ queuedFollowUpsByConversation: map });
+  queueMicrotask(() => {
+    void dispatchClaimedFollowUp(conversationId, item);
+  });
+}
+
 function ensureStreamListener(): Promise<void> {
   return subscribeOnce(streamListener, "chat://stream", () =>
     onChatStream((event: StreamEvent) => {
@@ -2346,6 +2701,7 @@ function ensureStreamListener(): Promise<void> {
         );
         return;
       case "done": {
+        const wasAlreadyTerminal = isTerminalPhase(turn.phase);
         const finished = reduceStreamEvent(turn, {
           type: "done",
           tps: event.tps,
@@ -2392,23 +2748,38 @@ function ensureStreamListener(): Promise<void> {
             [convId]: toStreamingState(finished),
           },
         });
+        if (!wasAlreadyTerminal && finished.phase === "done") {
+          scheduleFollowUpDispatchOnDone(convId);
+        }
         return;
       }
       case "error": {
+        const wasAlreadyTerminal = isTerminalPhase(turn.phase);
         dropTpsTracker(convId);
-        useKotobaStore.setState({
+        const raw = friendlyChatError(event.error);
+        const cancelled = isCancellationError(event.error);
+        const nextTurn = cancelled
+          ? reduceStreamEvent(turn, { type: "cancel" })
+          : reduceStreamEvent(turn, { type: "error", error: raw, messageId: event.message_id });
+        useKotobaStore.setState((s) => ({
           agentActivity: IDLE_AGENT_ACTIVITY,
           browserAiStatus: null,
           liveTps: null,
-        });
-        const raw = friendlyChatError(event.error);
-        commitStreamTurn(
-          convId,
-          // A stop request is not a failure: the reducer maps it to `stopped`.
-          isCancellationError(event.error)
-            ? reduceStreamEvent(turn, { type: "cancel" })
-            : reduceStreamEvent(turn, { type: "error", error: raw, messageId: event.message_id }),
-        );
+          streamingByConversation: {
+            ...s.streamingByConversation,
+            [convId]: toStreamingState(nextTurn),
+          },
+          ...(!wasAlreadyTerminal
+            ? {
+                queuedFollowUpsByConversation: pauseQueuedFollowUps(
+                  s.queuedFollowUpsByConversation,
+                  convId,
+                  cancelled ? "stopped" : "error",
+                  cancelled ? "Stopped before sending. Ready when you are." : raw,
+                ),
+              }
+            : {}),
+        }));
         return;
       }
       case "context_usage": {
@@ -2769,6 +3140,17 @@ export function useIsConversationStreaming(conversationId: string | null): boole
 export function useConversationStreamError(conversationId: string | null): string | null {
   return useKotobaStore((s) =>
     conversationId ? (s.streamingByConversation[conversationId]?.error ?? null) : null,
+  );
+}
+
+const EMPTY_QUEUED_FOLLOW_UPS: QueuedFollowUp[] = [];
+
+/** Queued follow-up prompts for one conversation (stable empty array when none). */
+export function useQueuedFollowUps(conversationId: string | null): QueuedFollowUp[] {
+  return useKotobaStore((s) =>
+    conversationId
+      ? (s.queuedFollowUpsByConversation[conversationId] ?? EMPTY_QUEUED_FOLLOW_UPS)
+      : EMPTY_QUEUED_FOLLOW_UPS,
   );
 }
 

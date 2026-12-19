@@ -1,6 +1,6 @@
 # Kotoba Security Policy
 
-This policy describes Kotoba's current security controls and their limitations. Earlier proposals are retained in the [project archive](docs/history/).
+This policy describes Kotoba's current security controls and their limitations.
 
 > Kotoba is a local-first desktop application. Using it does not by itself make any deployment HIPAA-, CMMC-, SOC 2-, or ISO 27001-compliant; those frameworks also require organizational controls that remain the deployer's responsibility.
 
@@ -78,4 +78,4 @@ Starting with v1.0.2, official builds verify an Ed25519 publisher signature for 
 
 ## License
 
-Kotoba is licensed under **AGPL-3.0-only** (see [`LICENSE`](LICENSE), `package.json`, and `src-tauri/Cargo.toml`). Earlier planning documents discussed possible future relicensing; nothing in those documents changes the current license. Third-party attributions are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+Kotoba is licensed under **AGPL-3.0-only** (see [`LICENSE`](LICENSE), `package.json`, and `src-tauri/Cargo.toml`). Third-party attributions are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
