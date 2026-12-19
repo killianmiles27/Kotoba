@@ -24,12 +24,10 @@ import {
   Globe,
   Check,
   Sparkles,
-  MessageSquare,
   Target,
   AtSign,
   Command,
   FileType2,
-  Ellipsis,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -37,7 +35,21 @@ import {
   useConversationStreamError,
   useIsConversationStreaming,
   useKotobaStore,
+  useQueuedFollowUps,
 } from "../lib/store";
+import type { QueuedFollowUp } from "../lib/queuedFollowUps";
+import {
+  createFeedbackEntry,
+  imageAttachmentLooksReady,
+  isImageAttachmentFile,
+  modelVisionExplicitlyUnsupported,
+  processSingleAttachment,
+  rejectedEntriesIfNoneAttachable,
+  summarizeAttachmentFeedback,
+  visionUnsupportedWarning,
+  type AttachmentFeedbackEntry,
+} from "../lib/attachmentFeedback";
+import { resizeImageFileToLimit } from "../lib/imageResize";
 import { getDeploymentProfile } from "../lib/harnessIpc";
 import type { DeploymentProfile } from "../lib/harnessTypes";
 import { useActiveTheme } from "../theme/useActiveTheme";
@@ -45,6 +57,19 @@ import { ComposerWren } from "../theme/ComposerWren";
 import { ContextRing } from "../components/ContextRing";
 import { ModelPickerPopover } from "../features/chat/ModelPickerPopover";
 import { ArtifactPreviewCard } from "../features/home/ArtifactPreviewCard";
+import { QuickAssistantPanel } from "../features/quick/QuickAssistantPanel";
+import {
+  applyCapturedTextToDraft,
+  isEmptyPlaceholderConversation,
+  isQuickModeSearch,
+  normalizeQuickHandoff,
+  prefillDraftForIntent,
+  rankConversationsForHome,
+  rankHomeIntents,
+  type HomeIntent,
+  type HomeIntentId,
+  type QuickHandoffPayload,
+} from "../lib/homeIntent";
 // Chat (react-markdown / KaTeX / mermaid) and workspace views are lazy, so
 // none of that graph loads on a Home cold start — only when a thread or a
 // workspace section is actually shown.
@@ -81,6 +106,15 @@ const ComposerTpsPill: React.FC = React.memo(() => {
 });
 import { transcribeAudio } from "../lib/ipc";
 import { getVisibleBounds } from "../lib/domBounds";
+import {
+  HOME_DRAFT_KEY,
+  clearComposerDraft,
+  readComposerDraft,
+  transferComposerDraft,
+  writeComposerDraft,
+  type ComposerDraftSnapshot,
+  type DraftStorageLike,
+} from "../lib/composerDraft";
 import { startDictation, type DictationHandle, type DictationResult } from "../lib/voice";
 import type { Artifact, Message } from "../lib/types";
 import type { SidebarSection } from "./Sidebar";
@@ -187,6 +221,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
     loadMessages,
     sendMessage,
     cancelStream,
+    enqueueFollowUp,
+    removeQueuedFollowUp,
+    stopAndSendFollowUp,
+    retryQueuedFollowUp,
     openArtifact,
     createNewArtifact,
     openBrowserPane,
@@ -203,6 +241,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
     providers,
     selectedModelId,
     setActiveConversation,
+    setSelectedModel,
   } = useKotobaStore(
     useShallow((s) => ({
       error: s.error,
@@ -213,6 +252,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
       loadMessages: s.loadMessages,
       sendMessage: s.sendMessage,
       cancelStream: s.cancelStream,
+      enqueueFollowUp: s.enqueueFollowUp,
+      removeQueuedFollowUp: s.removeQueuedFollowUp,
+      stopAndSendFollowUp: s.stopAndSendFollowUp,
+      retryQueuedFollowUp: s.retryQueuedFollowUp,
       openArtifact: s.openArtifact,
       createNewArtifact: s.createNewArtifact,
       openBrowserPane: s.openBrowserPane,
@@ -229,6 +272,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       providers: s.providers,
       selectedModelId: s.selectedModelId,
       setActiveConversation: s.setActiveConversation,
+      setSelectedModel: s.setSelectedModel,
     })),
   );
 
@@ -245,6 +289,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   // ---------------------------------------------------------------------
   const isStreaming = useIsConversationStreaming(activeConversationId);
   const activeStreamError = useConversationStreamError(activeConversationId);
+  const queuedFollowUps = useQueuedFollowUps(activeConversationId);
   const otherLocalAiStreamingIds = useKotobaStore(
     useShallow((s) =>
       Object.keys(s.streamingByConversation).filter(
@@ -294,6 +339,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [popDismissed, setPopDismissed] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
+  // Per-file attachment feedback (A04): one entry per picked/dropped/pasted
+  // file, updated in place as each file is validated/attached so a bad file
+  // never aborts the rest of a mixed batch.
+  const [fileFeedback, setFileFeedback] = useState<AttachmentFeedbackEntry[]>([]);
+  const feedbackFilesRef = useRef<Map<string, File>>(new Map());
+  const feedbackConvRef = useRef<Map<string, string>>(new Map());
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [dictating, setDictating] = useState(false);
   // True from the click until `startDictation` resolves or rejects. The mic
@@ -317,12 +368,33 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [messagesReloadToken, setMessagesReloadToken] = useState(0);
   // Calm inline notice used when this deployment is air-gapped.
   const [airgapNotice, setAirgapNotice] = useState<string | null>(null);
+  // B02/B03 quick assistant: open immediately for ?mode=quick, otherwise
+  // toggled from Home. B04: the intent chip the user last picked.
+  const [quickOpen, setQuickOpen] = useState<boolean>(() => {
+    try {
+      return isQuickModeSearch(window.location.search);
+    } catch {
+      return false;
+    }
+  });
+  const [selectedIntentId, setSelectedIntentId] = useState<HomeIntentId | null>(null);
+  const [quickFileNotice, setQuickFileNotice] = useState<string | null>(null);
 
   // Crash-safe composer draft persistence, keyed per conversation ('home' fallback).
-  const draftKey = activeConversationId ?? "home";
+  const draftKey = activeConversationId ?? HOME_DRAFT_KEY;
   const prevDraftKeyRef = useRef(draftKey);
   const draftTimerRef = useRef<number | null>(null);
-  const pendingDraftRef = useRef<{ key: string; value: string } | null>(null);
+  const pendingDraftRef = useRef<{ key: string; snapshot: ComposerDraftSnapshot } | null>(null);
+  const pendingHomeTransferRef = useRef<ComposerDraftSnapshot | null>(null);
+  const transferredToKeyRef = useRef<string | null>(null);
+  const lastLoadedDraftRef = useRef<{
+    key: string;
+    text: string;
+    selectedProjectId: string | null;
+    deepResearch: boolean;
+    planMode: boolean;
+  } | null>(null);
+  const hydratedDraftKeyRef = useRef<string | null>(null);
   const lastAutoSizeRef = useRef<{ lines: number; wrapBucket: number }>({
     lines: 1,
     wrapBucket: 0,
@@ -367,6 +439,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
     }, 220);
   }, []);
 
+  const getDraftStorage = useCallback((): DraftStorageLike | null => {
+    try {
+      return window.localStorage;
+    } catch {
+      return null;
+    }
+  }, []);
+
   // Debounced draft persistence: write at most once per 300ms pause, and
   // flush the pending value on submit / conversation switch / unmount.
   const flushDraft = useCallback(() => {
@@ -377,19 +457,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
     const pending = pendingDraftRef.current;
     if (!pending) return;
     pendingDraftRef.current = null;
-    try {
-      if (pending.value) {
-        window.localStorage.setItem(`apsis:composer-draft:${pending.key}`, pending.value);
-      } else {
-        window.localStorage.removeItem(`apsis:composer-draft:${pending.key}`);
-      }
-    } catch {
-      // Storage unavailable (private mode) — the draft still lives in state.
-    }
-  }, []);
+    writeComposerDraft(getDraftStorage(), pending.key, pending.snapshot);
+  }, [getDraftStorage]);
   const scheduleDraftSave = useCallback(
-    (key: string, value: string) => {
-      pendingDraftRef.current = { key, value };
+    (key: string, snapshot: ComposerDraftSnapshot) => {
+      pendingDraftRef.current = { key, snapshot };
       if (draftTimerRef.current !== null) window.clearTimeout(draftTimerRef.current);
       draftTimerRef.current = window.setTimeout(() => {
         draftTimerRef.current = null;
@@ -434,8 +506,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const dictationErrorTimerRef = useRef<number | null>(null);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const [moreMenuLeft, setMoreMenuLeft] = useState<number | null>(null);
   // Shown when someone with no enabled model hits Send. The draft is kept and
   // the provider flow opens, instead of a conversation that can only error.
   const [noProviderNotice, setNoProviderNotice] = useState(false);
@@ -471,8 +541,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const projectMenuRef = useRef<HTMLDivElement | null>(null);
   const plusTriggerRef = useRef<HTMLButtonElement | null>(null);
   const projectTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const moreMenuRef = useRef<HTMLDivElement | null>(null);
-  const moreTriggerRef = useRef<HTMLButtonElement | null>(null);
   const plusPlacementDecidedRef = useRef(false);
   const projectPlacementDecidedRef = useRef(false);
   const plusMenuNaturalHeightRef = useRef(0);
@@ -480,7 +548,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   const PLUS_MENU_ID = "plus-create-menu";
   const PROJECT_MENU_ID = "project-menu";
-  const MORE_MENU_ID = "home-more-menu";
   // Menus are mutually exclusive (opening one closes the other), preserving
   // the previous toggle behaviour; dismissal/focus rules live in the hook.
   const plusMenu = useMenuKeyboard({
@@ -503,17 +570,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
     },
     onRequestClose: () => setProjectMenuOpen(false),
   });
-  const moreMenu = useMenuKeyboard({
-    open: moreMenuOpen,
-    containerRef: moreMenuRef,
-    triggerRef: moreTriggerRef,
-    onRequestOpen: () => {
-      setMoreMenuOpen(true);
-      setPlusMenuOpen(false);
-      setProjectMenuOpen(false);
-    },
-    onRequestClose: () => setMoreMenuOpen(false),
-  });
+  // B04: the Home studio launcher strip (and its More menu) is gone —
+  // studios stay reachable from the binder rail and the composer + menu.
 
   const showComposerWren = useKotobaStore((s) => s.showComposerWren);
   const wrenWatchingAgent = useKotobaStore((s) => s.showComposerWren && s.agentActivity.active);
@@ -533,21 +591,101 @@ export const HomeView: React.FC<HomeViewProps> = ({
   );
   // Home must not start a conversation when no enabled model can answer it.
   const hasUsableModel = models.some((m) => m.enabled);
+  // A03: mirror the backend vision gate — warn inline, before/at attach time,
+  // when the selected model explicitly lacks the `vision` capability.
+  // Empty/unknown capabilities are treated as unknown (vision-capable),
+  // exactly like `model_vision_explicitly_unsupported` in the backend.
+  const selectedModel = models.find((m) => m.id === selectedModelId) ?? null;
+  const visionUnsupported = modelVisionExplicitlyUnsupported(selectedModel?.capabilities);
   const showThread =
     activeMessages.length > 0 || isStreaming || Boolean(activeStreamError);
   const recentArtifacts: Artifact[] = useMemo(() => artifacts.slice(0, 3), [artifacts]);
   const showArtifactsRow = !compact && recentArtifacts.length > 0;
 
+  const captureCurrentDraftSnapshot = useCallback((): ComposerDraftSnapshot => {
+    const el = textareaRef.current;
+    return {
+      text: draft,
+      selectionStart: el ? el.selectionStart : null,
+      selectionEnd: el ? el.selectionEnd : null,
+      selectedProjectId,
+      deepResearch,
+      planMode,
+    };
+  }, [draft, selectedProjectId, deepResearch, planMode]);
+
+  const commitPendingHomeTransfer = useCallback(
+    (targetConversationId: string): ComposerDraftSnapshot | null => {
+      const pending = pendingHomeTransferRef.current;
+      if (!pending || !targetConversationId || targetConversationId === HOME_DRAFT_KEY) {
+        return null;
+      }
+      pendingHomeTransferRef.current = null;
+      cancelPendingDraft();
+      const result = transferComposerDraft(
+        getDraftStorage(),
+        HOME_DRAFT_KEY,
+        targetConversationId,
+        pending,
+        { preserveExistingTarget: true },
+      );
+      transferredToKeyRef.current = targetConversationId;
+      return result.snapshot;
+    },
+    [cancelPendingDraft, getDraftStorage],
+  );
+
   // Load the persisted draft whenever the active conversation changes.
+  // When attaching/dropping/pasting a file from Home creates a new
+  // conversation, transfer the pending Home draft atomically instead of
+  // letting this effect wipe the composer with an empty slot.
   useEffect(() => {
-    let stored = "";
-    try {
-      stored = window.localStorage.getItem(`apsis:composer-draft:${draftKey}`) ?? "";
-    } catch {
-      stored = "";
+    let snapshot: ComposerDraftSnapshot;
+    const isHomeToNewConvTransfer =
+      pendingHomeTransferRef.current !== null &&
+      prevDraftKeyRef.current === HOME_DRAFT_KEY &&
+      draftKey !== HOME_DRAFT_KEY;
+
+    if (isHomeToNewConvTransfer) {
+      snapshot = commitPendingHomeTransfer(draftKey) ?? readComposerDraft(getDraftStorage(), draftKey);
+    } else if (transferredToKeyRef.current === draftKey) {
+      transferredToKeyRef.current = null;
+      snapshot = readComposerDraft(getDraftStorage(), draftKey);
+    } else {
+      snapshot = readComposerDraft(getDraftStorage(), draftKey);
     }
-    setDraft(stored);
-  }, [draftKey]);
+
+    lastLoadedDraftRef.current = {
+      key: draftKey,
+      text: snapshot.text,
+      selectedProjectId: snapshot.selectedProjectId,
+      deepResearch: snapshot.deepResearch,
+      planMode: snapshot.planMode,
+    };
+    hydratedDraftKeyRef.current = draftKey;
+    setDraft(snapshot.text);
+    setSelectedProjectId(snapshot.selectedProjectId);
+    setDeepResearch(snapshot.deepResearch);
+    setPlanMode(snapshot.planMode);
+
+    if (
+      snapshot.text.length > 0 &&
+      (snapshot.selectionStart !== null || snapshot.selectionEnd !== null)
+    ) {
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        const start = snapshot.selectionStart ?? snapshot.text.length;
+        const end = snapshot.selectionEnd ?? start;
+        try {
+          el.setSelectionRange(start, end);
+        } catch {
+          // Non-selectable input state — ignore.
+        }
+        resizeTextareaIfNeeded(el, snapshot.text, true);
+      });
+    }
+  }, [draftKey, commitPendingHomeTransfer, getDraftStorage, resizeTextareaIfNeeded]);
 
   // Onboarding starter hand-off: a starter prompt arrives either as a window
   // event (modal still mounted) or through sessionStorage (modal unmounted
@@ -603,23 +741,42 @@ export const HomeView: React.FC<HomeViewProps> = ({
     if (hasUsableModel) setNoProviderNotice(false);
   }, [hasUsableModel]);
 
-  // The launcher strip is Home-only; do not leave its More menu open behind
-  // a thread (it would reappear already expanded on the next visit).
-  useEffect(() => {
-    if (showThread) setMoreMenuOpen(false);
-  }, [showThread]);
-
   // Persist the draft debounced (300ms). Switching conversations first
   // flushes any pending draft into the *old* slot, so a stale draft is
   // never written into the newly selected conversation's slot.
   useEffect(() => {
     if (prevDraftKeyRef.current !== draftKey) {
-      flushDraft();
+      if (transferredToKeyRef.current === draftKey) {
+        transferredToKeyRef.current = null;
+      } else {
+        flushDraft();
+      }
       prevDraftKeyRef.current = draftKey;
       return;
     }
-    scheduleDraftSave(draftKey, draft);
-  }, [draft, draftKey, flushDraft, scheduleDraftSave]);
+    if (hydratedDraftKeyRef.current !== draftKey) return;
+    const loaded = lastLoadedDraftRef.current;
+    if (
+      loaded &&
+      loaded.key === draftKey &&
+      loaded.text === draft &&
+      loaded.selectedProjectId === selectedProjectId &&
+      loaded.deepResearch === deepResearch &&
+      loaded.planMode === planMode
+    ) {
+      return;
+    }
+    lastLoadedDraftRef.current = null;
+    const el = textareaRef.current;
+    scheduleDraftSave(draftKey, {
+      text: draft,
+      selectionStart: el ? el.selectionStart : null,
+      selectionEnd: el ? el.selectionEnd : null,
+      selectedProjectId,
+      deepResearch,
+      planMode,
+    });
+  }, [draft, selectedProjectId, deepResearch, planMode, draftKey, flushDraft, scheduleDraftSave]);
 
   // Flush any debounced draft when the composer unmounts.
   useEffect(() => () => flushDraft(), [flushDraft]);
@@ -757,6 +914,24 @@ export const HomeView: React.FC<HomeViewProps> = ({
     ? (attachmentsByConversation[activeConversationId] ?? []).filter((att) => !att.message_id)
     : [];
 
+  // A03: images sent on earlier turns stay addressable by filename. There is
+  // no attachment-picker in SendMessageInput yet (see evidence report), so
+  // the composer references them by name and the backend re-sends the
+  // conversation history they belong to.
+  const earlierImageAttachments = activeConversationId
+    ? (attachmentsByConversation[activeConversationId] ?? []).filter(
+        (att) => Boolean(att.message_id) && att.mime_type.toLowerCase().startsWith("image/"),
+      )
+    : [];
+  const showVisionWarning =
+    visionUnsupported &&
+    (currentAttachments.some((att) => att.mime_type.toLowerCase().startsWith("image/")) ||
+      fileFeedback.some((e) => e.kind === "image" && e.state !== "skipped"));
+
+  const patchFeedbackEntry = useCallback((next: AttachmentFeedbackEntry) => {
+    setFileFeedback((prev) => prev.map((e) => (e.id === next.id ? next : e)));
+  }, []);
+
   const formatByteSize = (bytes: number): string => {
     if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
     if (bytes < 1024) return `${bytes} B`;
@@ -799,29 +974,152 @@ export const HomeView: React.FC<HomeViewProps> = ({
     const list = files ? Array.from(files) : [];
     if (list.length === 0) return;
     setAttachError(null);
+    const entries = list.map((f) => createFeedbackEntry(f));
+    setFileFeedback(entries);
+    const rejected = rejectedEntriesIfNoneAttachable(entries);
+    if (rejected) {
+      rejected.forEach(patchFeedbackEntry);
+      return;
+    }
     try {
-      // On Home there may be no conversation yet: create one so the files
-      // have a conversation to attach to, then show their chips.
+      // Stage the Home draft BEFORE creating a conversation (A01), so the
+      // draft-load effect can never wipe the composer on the id flip.
       let convId = activeConversationId;
       if (!convId) {
+        const snapshot = captureCurrentDraftSnapshot();
+        cancelPendingDraft();
+        pendingHomeTransferRef.current = snapshot;
         const rawName = list[0]?.name.replace(/\.[^.]+$/, "").trim() ?? "";
         // A pasted screenshot's generated filename would read as a chat title;
         // name the chat for what the user actually did instead.
         const isPaste = /^pasted-image-/i.test(rawName);
         const firstName = isPaste ? "" : rawName;
-        const created = await newConversation({
-          title: firstName ? firstName.slice(0, 42) : isPaste ? "Screenshot" : "New chat",
-          project_id: selectedProjectId,
-        });
+        let created;
+        try {
+          created = await newConversation({
+            title: firstName ? firstName.slice(0, 42) : isPaste ? "Screenshot" : "New chat",
+            project_id: snapshot.selectedProjectId,
+          });
+        } catch (createErr) {
+          pendingHomeTransferRef.current = null;
+          throw createErr;
+        }
         convId = created.id;
+        commitPendingHomeTransfer(convId);
       }
-      for (const file of list) {
-        const base64Data = await readFileAsBase64(file);
-        await attachFile(convId, file.name, guessMimeType(file), base64Data);
+      feedbackFilesRef.current = new Map(entries.map((e, i) => [e.id, list[i]]));
+      // One file at a time (A04): each file is pre-validated from metadata
+      // before any base64 read, and a failure is recorded on that file's
+      // entry only — the rest of a mixed batch still attaches.
+      for (let i = 0; i < list.length; i++) {
+        const file = list[i];
+        feedbackConvRef.current.set(entries[i].id, convId);
+        await processSingleAttachment(
+          file,
+          {
+            visionUnsupported,
+            visionModelName: selectedModel?.display_name ?? selectedModel?.model_id ?? null,
+            onState: patchFeedbackEntry,
+            attach: async (f) => {
+              const one = f as File;
+              const att = await attachFile(convId, one.name, guessMimeType(one), await readFileAsBase64(one));
+              if (isImageAttachmentFile(one) && !imageAttachmentLooksReady(att)) {
+                await removeAttachment(att.id, convId).catch(() => {});
+                throw new Error(
+                  `“${one.name}” was stored without a readable image payload, so it is not shown as ready. Resize it under 4 MiB and try again.`,
+                );
+              }
+            },
+          },
+          entries[i].id,
+        );
       }
     } catch (err) {
-      setAttachError(err instanceof Error ? err.message : "Could not attach file.");
+      const message = err instanceof Error ? err.message : "Could not attach file.";
+      setAttachError(message);
+      setFileFeedback((prev) =>
+        prev.map((e) =>
+          e.state === "pending" ? { ...e, state: "failed" as const, code: "attach-failed" as const, message } : e,
+        ),
+      );
     }
+  };
+
+  // Retry ONLY the failed file (A04) — the originally picked File is kept in
+  // feedbackFilesRef; every other entry in the batch is untouched.
+  const retryFeedbackEntry = async (entryId: string) => {
+    const file = feedbackFilesRef.current.get(entryId);
+    const convId = feedbackConvRef.current.get(entryId) ?? activeConversationId;
+    if (!file || !convId) return;
+    await processSingleAttachment(
+      file,
+      {
+        visionUnsupported,
+        visionModelName: selectedModel?.display_name ?? selectedModel?.model_id ?? null,
+        onState: patchFeedbackEntry,
+        attach: async (f) => {
+          const one = f as File;
+          const att = await attachFile(convId, one.name, guessMimeType(one), await readFileAsBase64(one));
+          if (isImageAttachmentFile(one) && !imageAttachmentLooksReady(att)) {
+            await removeAttachment(att.id, convId).catch(() => {});
+            throw new Error(
+              `“${one.name}” was stored without a readable image payload, so it is not shown as ready. Resize it under 4 MiB and try again.`,
+            );
+          }
+        },
+      },
+      entryId,
+    );
+  };
+
+  // A03: shrink an oversized image locally on canvas, then attach the
+  // resized copy. The raw error stays visible on any failure — the
+  // original oversized image is never shown as ready.
+  const resizeFeedbackEntry = async (entryId: string) => {
+    const file = feedbackFilesRef.current.get(entryId);
+    const convId = feedbackConvRef.current.get(entryId) ?? activeConversationId;
+    const current = fileFeedback.find((e) => e.id === entryId);
+    if (!file || !convId || !current) return;
+    patchFeedbackEntry({ ...current, state: "pending", message: "Resizing locally…" });
+    let resized: File;
+    try {
+      resized = await resizeImageFileToLimit(file);
+    } catch (err) {
+      patchFeedbackEntry({
+        ...current,
+        state: "failed",
+        code: "image-too-large",
+        action: "resize-image",
+        message: err instanceof Error ? err.message : `Could not resize “${file.name}”.`,
+      });
+      return;
+    }
+    feedbackFilesRef.current.set(entryId, resized);
+    await processSingleAttachment(
+      resized,
+      {
+        visionUnsupported,
+        visionModelName: selectedModel?.display_name ?? selectedModel?.model_id ?? null,
+        onState: patchFeedbackEntry,
+        attach: async (f) => {
+          const one = f as File;
+          await attachFile(convId, one.name, guessMimeType(one), await readFileAsBase64(one));
+        },
+      },
+      entryId,
+    );
+  };
+
+  const dismissFeedbackEntry = (entryId: string) => {
+    feedbackFilesRef.current.delete(entryId);
+    feedbackConvRef.current.delete(entryId);
+    setFileFeedback((prev) => prev.filter((e) => e.id !== entryId));
+  };
+
+  const dismissAllFeedback = () => {
+    feedbackFilesRef.current.clear();
+    feedbackConvRef.current.clear();
+    setFileFeedback([]);
   };
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
@@ -992,6 +1290,76 @@ export const HomeView: React.FC<HomeViewProps> = ({
     ? projects.find((p) => p.id === selectedProjectId) ?? null
     : null;
 
+  // B04: intents ranked by live context (attachments, draft, thread,
+  // project) — Compare/Summarize rise when files are staged.
+  const rankedHomeIntents = useMemo(
+    () =>
+      rankHomeIntents({
+        attachmentCount: currentAttachments.length,
+        draftText: draft,
+        messageCount: activeMessages.length,
+        hasProject: Boolean(selectedProjectId),
+      }),
+    [currentAttachments.length, draft, activeMessages.length, selectedProjectId],
+  );
+
+  // B04: unfinished work first — saved drafts and streaming/recent threads
+  // outrank placeholder empties (which are filtered out entirely below).
+  const unfinishedItems = useMemo(() => {
+    const candidates = [...conversations]
+      .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+      .slice(0, 24);
+    const draftTextById: Record<string, string> = {};
+    const storage = getDraftStorage();
+    for (const conversation of candidates) {
+      try {
+        draftTextById[conversation.id] = readComposerDraft(storage, conversation.id).text;
+      } catch {
+        draftTextById[conversation.id] = "";
+      }
+    }
+    const streamingIds = [
+      ...otherLocalAiStreamingIds,
+      ...(isStreaming && activeConversationId ? [activeConversationId] : []),
+    ];
+    const rankOptions = { draftTextById, streamingConversationIds: streamingIds };
+    return rankConversationsForHome(candidates, rankOptions)
+      .filter(
+        (conversation) =>
+          conversation.id !== activeConversationId &&
+          !isEmptyPlaceholderConversation(conversation, rankOptions),
+      )
+      .slice(0, 3)
+      .map((conversation) => ({
+        conversation,
+        hasDraft: (draftTextById[conversation.id] ?? "").trim().length > 0,
+        isStreaming: streamingIds.includes(conversation.id),
+      }));
+  }, [conversations, activeConversationId, getDraftStorage, otherLocalAiStreamingIds, isStreaming]);
+
+  const activeConversationForContext = activeConversationId
+    ? conversations.find((c) => c.id === activeConversationId) ?? null
+    : null;
+  const homeContextLabel = `${
+    selectedProject?.name ??
+    (activeConversationForContext?.project_id
+      ? (projects.find((p) => p.id === activeConversationForContext.project_id)?.name ?? "Project")
+      : "No project")
+  } · ${selectedModel?.display_name ?? selectedModel?.model_id ?? "No model connected"}`;
+
+  // Latest response for the quick panel's explicit Copy button. Subscribes
+  // to nothing new while the panel is closed (selector returns "").
+  const quickStreamingText = useKotobaStore((s) =>
+    quickOpen && activeConversationId
+      ? (s.streamingByConversation[activeConversationId]?.text ?? "")
+      : "",
+  );
+  const quickResponseText = quickOpen
+    ? quickStreamingText ||
+      [...activeMessages].reverse().find((m) => m.role === "assistant")?.content ||
+      null
+    : null;
+
   // Slash-command popover: active only while the draft is `/` + a bare command
   // token. The moment the user types a space (i.e. starts the actual prompt)
   // the popover must close — otherwise Enter selects a command and wipes the
@@ -1074,9 +1442,47 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const handleSubmit = async (overrideText?: string) => {
     const rawText = (overrideText ?? draft).trim();
     // `submittingRef` is the synchronous double-submit guard: two Enters (or an
-    // Enter plus a click) land before `isStreaming` flips, which used to open
-    // two turns and duplicate the user message.
-    if (!rawText || isStreaming || submittingRef.current) return;
+    // Enter plus a click) land before state flips, which used to open two
+    // turns or duplicate the queued prompt.
+    if (!rawText || submittingRef.current) return;
+    if (isStreaming && activeConversationId) {
+      let queuedText = rawText;
+      if (deepResearch) {
+        queuedText = `[Deep Research Mode: run deep_research with multiple parallel queries, inspect key sources, and synthesize a cited report] ${queuedText}`;
+      }
+      if (planMode) {
+        queuedText = `[PLAN_MODE]\n${queuedText}`;
+      }
+      submittingRef.current = true;
+      try {
+        const queued = enqueueFollowUp(activeConversationId, {
+          rawText,
+          text: queuedText,
+          deepResearch,
+          planMode,
+        });
+        if (!queued) return;
+        setSubmitError(null);
+        setDeepResearch(false);
+        setPlanMode(false);
+        setPopDismissed(false);
+        setSlashIndex(0);
+        setMentionIndex(0);
+        cancelPendingDraft();
+        lastLoadedDraftRef.current = null;
+        setDraft("");
+        clearComposerDraft(getDraftStorage(), draftKey);
+        if (textareaRef.current) {
+          textareaRef.current.style.height = "auto";
+          lastAutoSizeRef.current = { lines: 1, wrapBucket: 0 };
+        }
+        triggerImpact();
+      } finally {
+        submittingRef.current = false;
+      }
+      return;
+    }
+    if (isStreaming) return;
     if (activeOtherLocalChat) {
       // Local AI is mid-answer in another chat. Keep the draft (including a
       // tapped suggestion) and let the banner explain, instead of starting a
@@ -1123,6 +1529,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
     // Submit discards the draft: cancel any debounced write so it cannot
     // resurrect the just-sent text, then clear the stored slot directly.
     cancelPendingDraft();
+    pendingHomeTransferRef.current = null;
+    transferredToKeyRef.current = null;
+    lastLoadedDraftRef.current = null;
     setDraft("");
     // Chips clear optimistically with the draft — the files stay attached to
     // the conversation in the backend either way.
@@ -1134,11 +1543,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
         },
       }));
     }
-    try {
-      window.localStorage.removeItem(`apsis:composer-draft:${draftKey}`);
-    } catch {
-      // Storage unavailable — nothing to clear.
-    }
+    clearComposerDraft(getDraftStorage(), draftKey);
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
       lastAutoSizeRef.current = { lines: 1, wrapBucket: 0 };
@@ -1178,8 +1583,33 @@ export const HomeView: React.FC<HomeViewProps> = ({
     }
   };
 
+  const handleEditQueuedFollowUp = useCallback(
+    (item: QueuedFollowUp) => {
+      if (!activeConversationId) return;
+      const removed = removeQueuedFollowUp(activeConversationId, item.id);
+      if (!removed) return;
+      const nextDraft = draft.trim()
+        ? `${removed.rawText}\n${draft}`
+        : removed.rawText;
+      setDraft(nextDraft);
+      if (removed.deepResearch) setDeepResearch(true);
+      if (removed.planMode) setPlanMode(true);
+      setPopDismissed(false);
+      setSlashIndex(0);
+      setMentionIndex(0);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(nextDraft.length, nextDraft.length);
+        resizeTextareaIfNeeded(el, nextDraft, true);
+      });
+    },
+    [activeConversationId, draft, removeQueuedFollowUp, resizeTextareaIfNeeded],
+  );
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (slashOpen) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -1232,8 +1662,130 @@ export const HomeView: React.FC<HomeViewProps> = ({
     }
   };
 
-  // Create only, no menu/focus handling: the Home studio strip calls this
-  // directly, while the + menu closes + returns focus *before* calling it.
+  // B04: an intent chip prefills the composer in plain English (never a
+  // slash command), switching Research/Plan modes only when the intent
+  // calls for them, and never duplicating a starter already present.
+  const applyHomeIntent = useCallback(
+    (intent: HomeIntent) => {
+      const wasEmpty = draft.trim().length === 0;
+      const next = prefillDraftForIntent(draft, intent);
+      setDraft(next);
+      if (intent.mode === "deep-research") setDeepResearch(true);
+      if (intent.mode === "plan") setPlanMode(true);
+      setSelectedIntentId(intent.id);
+      setPopDismissed(false);
+      setSlashIndex(0);
+      setMentionIndex(0);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        const caret = wasEmpty ? intent.promptStarter.length : next.length;
+        try {
+          el.setSelectionRange(caret, caret);
+        } catch {
+          // Non-selectable input state — ignore.
+        }
+        resizeTextareaIfNeeded(el, next, true);
+      });
+    },
+    [draft, resizeTextareaIfNeeded],
+  );
+
+  // B03: apply a quick-assistant handoff to the full workspace. Carries the
+  // exact conversation, draft, selection, project, and model back without
+  // sending a turn (no duplication) and without touching any live stream
+  // in that conversation (streaming state lives in the store, untouched).
+  const applyQuickHandoff = useCallback(
+    (raw: unknown) => {
+      const payload: QuickHandoffPayload = normalizeQuickHandoff(raw);
+      const finalDraft = applyCapturedTextToDraft(
+        payload.draft,
+        payload.captured_texts.join("\n\n"),
+      );
+      if (payload.model_id) setSelectedModel(payload.model_id);
+      setQuickFileNotice(
+        payload.captured_file_names.length > 0
+          ? `Captured files carried over by name: ${payload.captured_file_names.join(", ")} — attach them here if you still need them.`
+          : null,
+      );
+      const snapshot = {
+        text: finalDraft,
+        selectionStart: payload.selectionStart,
+        selectionEnd: payload.selectionEnd,
+        selectedProjectId: payload.project_id,
+        deepResearch: payload.deep_research,
+        planMode: payload.plan_mode,
+      };
+      const targetKey = payload.conversation_id ?? HOME_DRAFT_KEY;
+      writeComposerDraft(getDraftStorage(), targetKey, snapshot);
+      if (payload.conversation_id && payload.conversation_id !== activeConversationId) {
+        // Flush the pending draft into the OLD slot (its own key) before
+        // switching — this can never overwrite the handoff snapshot above.
+        flushDraft();
+        setActiveConversation(payload.conversation_id);
+        // The draft-load effect reads the snapshot just written (including
+        // selection + project + modes) for the newly active conversation.
+      } else {
+        // Same composer: drop any debounced write of the pre-handoff draft
+        // so it cannot overwrite the snapshot just written.
+        cancelPendingDraft();
+        // Mark the handoff snapshot as the loaded draft so the persist
+        // effect recognizes it and does not re-save with a stale caret.
+        lastLoadedDraftRef.current = {
+          key: draftKey,
+          text: finalDraft,
+          selectedProjectId: payload.project_id,
+          deepResearch: payload.deep_research,
+          planMode: payload.plan_mode,
+        };
+        hydratedDraftKeyRef.current = draftKey;
+        setDraft(finalDraft);
+        setSelectedProjectId(payload.project_id);
+        setDeepResearch(payload.deep_research);
+        setPlanMode(payload.plan_mode);
+      }
+      setQuickOpen(false);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        if (payload.selectionStart !== null || payload.selectionEnd !== null) {
+          try {
+            el.setSelectionRange(
+              payload.selectionStart ?? finalDraft.length,
+              payload.selectionEnd ?? payload.selectionStart ?? finalDraft.length,
+            );
+          } catch {
+            // Non-selectable input state — ignore.
+          }
+        }
+        resizeTextareaIfNeeded(el, finalDraft, true);
+      });
+    },
+    [
+      activeConversationId,
+      cancelPendingDraft,
+      draftKey,
+      flushDraft,
+      getDraftStorage,
+      resizeTextareaIfNeeded,
+      setActiveConversation,
+      setSelectedModel,
+    ],
+  );
+
+  // B02/B03: quick send goes through the exact same submit path as the
+  // composer (modes, queueing while streaming, provider guard) — the
+  // panel text becomes the override text, so nothing is sent twice.
+  // Deliberately NOT memoized: handleSubmit is recreated per render by
+  // design in this component and reads live composer state.
+  const handleQuickSend = async (text: string) => {
+    await handleSubmit(text);
+  };
+
+  // Create only, no menu/focus handling: the + menu closes + returns focus
+  // *before* calling this.
   // The promise is fire-and-forget on purpose: closing and focusing must
   // not wait for the async create, which opens the studio when it lands.
   const handleQuickCreateStudio = (kind: string, label: string) => {
@@ -1275,16 +1827,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
     [],
   );
 
-  // Home keeps the launcher strip to Chat / Doc / Slides / PDF with one More
-  // menu, so the first screen is not a wall of thirteen controls.
-  const homeStripStudioItems = useMemo(
-    () => studioMenuItems.filter((item) => item.kind === "doc" || item.kind === "slides"),
-    [studioMenuItems],
-  );
-  const homeMoreStudioItems = useMemo(
-    () => studioMenuItems.filter((item) => item.kind !== "doc" && item.kind !== "slides"),
-    [studioMenuItems],
-  );
+  // B04: Home no longer repeats studio choices — the binder rail and the
+  // composer + menu own studio creation; Home surfaces intent chips.
 
   const hasDraft = draft.trim().length > 0;
   const projectIconOnly = compact || composerWidth < 460;
@@ -1442,26 +1986,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
     };
   }, [plusMenuOpen, projectMenuOpen, syncMenuLayout]);
 
-  // The More menu is right-aligned to its trigger, but on narrow widths the
-  // strip wraps and that trigger can sit near the left edge — clamp the panel
-  // inside the viewport so it never hangs off-screen.
-  useLayoutEffect(() => {
-    if (!moreMenuOpen) {
-      if (moreMenuLeft !== null) setMoreMenuLeft(null);
-      return;
-    }
-    const wrapper = moreMenuRef.current;
-    const menuEl = wrapper?.querySelector(`#${MORE_MENU_ID}`) as HTMLElement | null;
-    if (!wrapper || !menuEl) return;
-    const wrapperRect = wrapper.getBoundingClientRect();
-    const menuWidth = menuEl.offsetWidth;
-    const minLeft = 8;
-    const maxLeft = Math.max(minLeft, window.innerWidth - 8 - menuWidth);
-    const clamped = Math.min(Math.max(wrapperRect.right - menuWidth, minLeft), maxLeft);
-    const nextLeft = clamped - wrapperRect.left;
-    if (nextLeft !== moreMenuLeft) setMoreMenuLeft(nextLeft);
-  }, [moreMenuOpen, moreMenuLeft, MORE_MENU_ID]);
-
   const plusMenuPosClass = plusMenuPlacement === "bottom" ? "top-[38px]" : "bottom-[40px]";
   const projectMenuPosClass =
     projectMenuPlacement === "bottom" ? "top-[38px]" : "bottom-[40px]";
@@ -1615,6 +2139,124 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </div>
       )}
 
+      {showVisionWarning && (
+        <div
+          role="status"
+          data-testid="vision-unsupported-warning"
+          className="mx-[10px] mt-[8px] rounded-[6px] px-[10px] py-[6px] text-[12px] leading-[17px]"
+          style={{ backgroundColor: "var(--bg-elevated)", color: "var(--ink-secondary)", border: "1px solid var(--border-strong)" }}
+        >
+          {visionUnsupportedWarning(selectedModel?.display_name ?? selectedModel?.model_id)}
+        </div>
+      )}
+
+      {earlierImageAttachments.length > 0 && (
+        <div
+          role="status"
+          data-testid="earlier-image-references"
+          className="mx-[10px] mt-[8px] rounded-[6px] px-[10px] py-[6px] text-[12px] leading-[17px]"
+          style={{ backgroundColor: "var(--bg-elevated)", color: "var(--ink-secondary)", border: "1px solid var(--border-strong)" }}
+        >
+          Earlier image{earlierImageAttachments.length > 1 ? "s" : ""} in this chat:{" "}
+          {earlierImageAttachments.map((att) => att.filename).join(", ")}. They are re-sent as part
+          of the conversation history — mention the one you mean by name (for example{" "}
+          “{earlierImageAttachments[0].filename}”) and the model will use that context.
+        </div>
+      )}
+
+      {fileFeedback.length > 0 && (
+        <div
+          data-testid="attachment-feedback"
+          className="mx-[10px] mt-[8px] rounded-[6px] px-[10px] py-[6px] text-[12px] leading-[17px]"
+          style={{ backgroundColor: "var(--bg-elevated)", color: "var(--ink-secondary)", border: "1px solid var(--border-strong)" }}
+        >
+          <div className="flex items-center justify-between gap-[8px]">
+            <span data-testid="attachment-feedback-summary" className="font-medium" style={{ color: "var(--ink)" }}>
+              {summarizeAttachmentFeedback(fileFeedback).label || "Files"}
+            </span>
+            <button
+              type="button"
+              onClick={dismissAllFeedback}
+              data-testid="attachment-feedback-dismiss-all"
+              className="kt-btn-secondary flex h-[22px] shrink-0 items-center px-[6px] text-[11px] leading-[16px] font-medium"
+            >
+              Dismiss all
+            </button>
+          </div>
+          <div className="mt-[4px] flex flex-col gap-[4px]">
+            {fileFeedback.map((entry) => (
+              <div
+                key={entry.id}
+                data-testid="attachment-feedback-entry"
+                data-state={entry.state}
+                className="flex flex-wrap items-center gap-[6px]"
+              >
+                <span className="font-medium" style={{ color: "var(--ink)" }}>{entry.filename}</span>
+                <span style={{ color: "var(--muted)" }}>{formatByteSize(entry.byteSize)}</span>
+                <span
+                  data-testid="attachment-feedback-state"
+                  className="rounded-[999px] px-[6px] py-[1px] text-[10.5px] leading-[14px] font-medium"
+                  style={{
+                    backgroundColor:
+                      entry.state === "ready" ? "var(--surface-2)" : entry.state === "failed" ? "var(--danger-bg)" : "var(--surface-2)",
+                    color: entry.state === "failed" ? "var(--danger)" : "var(--ink-secondary)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  {entry.state === "partial"
+                    ? "attached with warning"
+                    : entry.state === "skipped"
+                      ? "skipped"
+                      : entry.state}
+                </span>
+                <span className="min-w-0 basis-full">{entry.message}</span>
+                {entry.state === "failed" && entry.action === "resize-image" && (
+                  <button
+                    type="button"
+                    onClick={() => void resizeFeedbackEntry(entry.id)}
+                    data-testid="attachment-resize"
+                    className="kt-btn-primary flex h-[22px] items-center px-[6px] text-[11px] leading-[16px] font-medium"
+                  >
+                    Resize &amp; attach
+                  </button>
+                )}
+                {entry.state === "failed" && (
+                  <button
+                    type="button"
+                    onClick={() => void retryFeedbackEntry(entry.id)}
+                    data-testid="attachment-retry"
+                    className="kt-btn-secondary flex h-[22px] items-center px-[6px] text-[11px] leading-[16px] font-medium"
+                    style={{ border: "1px solid var(--border-strong)" }}
+                  >
+                    Retry
+                  </button>
+                )}
+                {entry.action === "open-pdf-studio" && (
+                  <button
+                    type="button"
+                    onClick={() => void openPdfFile()}
+                    data-testid="attachment-open-pdf-studio"
+                    className="kt-btn-secondary flex h-[22px] items-center px-[6px] text-[11px] leading-[16px] font-medium"
+                    style={{ border: "1px solid var(--border-strong)" }}
+                  >
+                    Open in PDF Studio
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => dismissFeedbackEntry(entry.id)}
+                  data-testid="attachment-feedback-dismiss"
+                  className="kt-btn-secondary flex h-[22px] items-center px-[6px] text-[11px] leading-[16px] font-medium"
+                  style={{ border: "1px solid var(--border-strong)" }}
+                >
+                  Dismiss
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {attachError && (
         <div
           role="alert"
@@ -1742,6 +2384,120 @@ export const HomeView: React.FC<HomeViewProps> = ({
           >
             Dismiss
           </button>
+        </div>
+      )}
+
+      {queuedFollowUps.length > 0 && activeConversationId && (
+        <div
+          data-testid="queued-followups-strip"
+          role="status"
+          aria-live="polite"
+          className="mx-[10px] mt-[8px] flex flex-col gap-[6px] rounded-[8px] px-[10px] py-[8px]"
+          style={{
+            backgroundColor: "var(--bg-elevated)",
+            border: "1px solid var(--border)",
+            color: "var(--ink)",
+          }}
+        >
+          {queuedFollowUps.map((item, idx) => {
+            const isPaused = item.status !== "pending";
+            const isError = item.status === "paused_error";
+            return (
+              <div
+                key={item.id}
+                data-testid="queued-followup-item"
+                data-status={item.status}
+                className={`flex flex-wrap items-start justify-between gap-x-[10px] gap-y-[6px] ${
+                  idx > 0 ? "border-t pt-[6px]" : ""
+                }`}
+                style={{ borderColor: idx > 0 ? "var(--border)" : undefined }}
+              >
+                <div className="min-w-[160px] flex-1">
+                  <div className="flex flex-wrap items-center gap-[6px] text-[11px] leading-[15px] font-medium">
+                    <span
+                      className="inline-block h-[6px] w-[6px] shrink-0 rounded-full"
+                      style={{
+                        backgroundColor: isError ? "var(--danger)" : "var(--accent)",
+                      }}
+                      aria-hidden="true"
+                    />
+                    <span
+                      style={{
+                        color: isError ? "var(--danger)" : "var(--muted)",
+                      }}
+                    >
+                      {isError
+                        ? "Not sent"
+                        : item.status === "paused_cancelled"
+                          ? "Paused"
+                          : queuedFollowUps.length > 1
+                            ? `Queued (${idx + 1} of ${queuedFollowUps.length})`
+                            : "Queued next"}
+                    </span>
+                    {item.reason && (
+                      <span className="truncate" style={{ color: "var(--muted)" }}>
+                        · {item.reason}
+                      </span>
+                    )}
+                  </div>
+                  <p
+                    className="mt-[2px] line-clamp-2 break-words text-[12.5px] leading-[17px]"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    {item.rawText}
+                  </p>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-[4px]">
+                  <button
+                    type="button"
+                    data-testid="queued-followup-edit"
+                    onClick={() => handleEditQueuedFollowUp(item)}
+                    className="kt-btn-secondary flex h-[24px] items-center px-[8px] text-[11.5px] leading-[16px] font-medium"
+                    style={{
+                      backgroundColor: "var(--surface)",
+                      border: "1px solid var(--border)",
+                      color: "var(--ink)",
+                    }}
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="queued-followup-cancel"
+                    onClick={() => removeQueuedFollowUp(activeConversationId, item.id)}
+                    className="kt-btn-secondary flex h-[24px] items-center px-[8px] text-[11.5px] leading-[16px] font-medium"
+                    style={{
+                      backgroundColor: "var(--surface)",
+                      border: "1px solid var(--border)",
+                      color: "var(--muted)",
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  {idx === 0 && isStreaming && (
+                    <button
+                      type="button"
+                      data-testid="queued-followup-stop-and-send"
+                      onClick={() => void stopAndSendFollowUp(activeConversationId, item.id)}
+                      className="kt-btn-primary flex h-[24px] items-center px-[8px] text-[11.5px] leading-[16px] font-medium"
+                    >
+                      Stop and send
+                    </button>
+                  )}
+                  {idx === 0 && !isStreaming && (
+                    <button
+                      type="button"
+                      data-testid="queued-followup-retry"
+                      onClick={() => void retryQueuedFollowUp(activeConversationId, item.id)}
+                      className="kt-btn-primary flex h-[24px] items-center px-[8px] text-[11.5px] leading-[16px] font-medium"
+                    >
+                      {isError || isPaused ? "Retry" : "Send now"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -2310,20 +3066,40 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </button>
 
           {isStreaming && activeConversationId ? (
-            <button
-              type="button"
-              onClick={() => void cancelStream(activeConversationId)}
-              aria-label="Stop generating"
-              title="Stop generating"
-              data-testid="composer-stop"
-              className="kt-transition flex h-[32px] w-[32px] items-center justify-center rounded-[6px]"
-              style={{
-                backgroundColor: "var(--danger-bg)",
-                color: "var(--danger)",
-              }}
-            >
-              <Square className="h-[14px] w-[14px] fill-current" />
-            </button>
+            <div className="flex shrink-0 items-center gap-[4px]">
+              {hasDraft && (
+                <button
+                  type="button"
+                  onClick={() => void handleSubmit()}
+                  aria-label="Send next"
+                  title="Queue this follow-up to send when the current answer finishes"
+                  data-testid="composer-send-next"
+                  className="kt-btn-secondary flex h-[32px] items-center gap-[4px] px-[9px] text-[12px] leading-[16px] font-medium whitespace-nowrap"
+                  style={{
+                    backgroundColor: "var(--accent-soft)",
+                    color: "var(--accent)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  <ArrowUp className="h-[13px] w-[13px]" strokeWidth={2.2} />
+                  <span>Send next</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void cancelStream(activeConversationId)}
+                aria-label="Stop generating"
+                title="Stop generating"
+                data-testid="composer-stop"
+                className="kt-transition flex h-[32px] w-[32px] items-center justify-center rounded-[6px]"
+                style={{
+                  backgroundColor: "var(--danger-bg)",
+                  color: "var(--danger)",
+                }}
+              >
+                <Square className="h-[14px] w-[14px] fill-current" />
+              </button>
+            </div>
           ) : (
             <button
               type="button"
@@ -2376,6 +3152,27 @@ export const HomeView: React.FC<HomeViewProps> = ({
         className="pointer-events-none absolute inset-0 z-[1]"
         style={{ background: "var(--chat-scrim)" }}
       />
+
+      {quickOpen && (
+        <div className="absolute inset-x-0 top-0 z-50 mx-auto w-full max-w-[600px] px-[16px] pt-[64px]">
+          <QuickAssistantPanel
+            open={quickOpen}
+            onClose={() => setQuickOpen(false)}
+            onContinueInFullWorkspace={applyQuickHandoff}
+            onSend={handleQuickSend}
+            conversationId={activeConversationId}
+            activeThreadId={activeConversationId}
+            projectId={selectedProjectId ?? activeConversationForContext?.project_id ?? null}
+            modelId={selectedModelId}
+            isStreaming={isStreaming}
+            deepResearch={deepResearch}
+            planMode={planMode}
+            responseText={quickResponseText}
+            contextLabel={homeContextLabel}
+            initialDraft={draft}
+          />
+        </div>
+      )}
 
       <div className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden">
         {error && (
@@ -2533,53 +3330,40 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 <span>{activeTheme.identity?.homeGreeting ?? "What can I help with?"}</span>
               </h1>
 
-              {/* Segmented Studio Launcher Strip */}
-              <div
-                role="toolbar"
-                aria-label="Open a studio"
-                className={`ap-glass relative z-40 mt-[18px] flex flex-wrap items-center gap-[4px] rounded-[10px] p-[4px] ${showComposerWren ? "mb-[38px]" : "mb-[12px]"}`}
-                style={{ borderRadius: "var(--radius-card, 10px)", border: "1px solid var(--border)" }}
-              >
+              {/* B04: one calm context line + a single row of intent chips
+                  replaces the repeated studio choices. Studios stay on the
+                  binder rail and in the composer + menu. */}
+              <div className="mt-[14px] flex flex-wrap items-center gap-[8px]">
+                <span
+                  data-testid="home-context-line"
+                  className="min-w-0 truncate text-[12.5px] leading-[17px]"
+                  style={{ color: "var(--muted)" }}
+                >
+                  {homeContextLabel}
+                </span>
+                <span className="flex-1" aria-hidden="true" />
                 <button
                   type="button"
-                  onClick={() => textareaRef.current?.focus()}
-                  aria-pressed="true"
-                  className="flex h-[30px] items-center gap-[6px] rounded-[7px] px-[10px] text-[12.5px] leading-[16px] font-medium"
-                  style={{
-                    backgroundColor: "var(--accent-soft)",
-                    color: "var(--ink)",
-                  }}
+                  data-testid="home-open-quick"
+                  aria-label="Open quick assistant"
+                  title="Quick assistant — capture, ask, or continue in the full workspace"
+                  onClick={() => setQuickOpen(true)}
+                  className="kt-btn-secondary flex h-[28px] items-center gap-[6px] rounded-[7px] px-[10px] text-[12.5px] leading-[16px] font-medium"
                 >
-                  <MessageSquare
-                    className="h-[14px] w-[14px]"
+                  <Sparkles
+                    className="h-[13px] w-[13px]"
                     strokeWidth={1.8}
                     style={{ color: "var(--accent)" }}
                     aria-hidden="true"
                   />
-                  <span>Chat</span>
+                  <span>Quick assistant</span>
                 </button>
-
-                {homeStripStudioItems.map((item) => (
-                  <button
-                    key={item.kind}
-                    type="button"
-                    onClick={() => handleQuickCreateStudio(item.kind, item.label)}
-                    title={`New ${item.label}`}
-                    className="kt-btn-secondary flex h-[30px] items-center gap-[6px] rounded-[7px] px-[10px] text-[12.5px] leading-[16px] font-medium"
-                  >
-                    <span style={{ color: item.color }} aria-hidden="true">
-                      {item.icon}
-                    </span>
-                    <span>{item.label}</span>
-                  </button>
-                ))}
-
                 <button
                   type="button"
                   onClick={handleOpenPdf}
                   title="Open a PDF and ask about it"
                   data-testid="home-open-pdf"
-                  className="kt-btn-secondary flex h-[30px] items-center gap-[6px] rounded-[7px] px-[10px] text-[12.5px] leading-[16px] font-medium"
+                  className="kt-btn-secondary flex h-[28px] items-center gap-[6px] rounded-[7px] px-[10px] text-[12.5px] leading-[16px] font-medium"
                 >
                   <FileType2
                     className="h-[14px] w-[14px]"
@@ -2589,97 +3373,95 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   />
                   <span>PDF</span>
                 </button>
-
-                <div className="relative shrink-0" ref={moreMenuRef} onBlur={moreMenu.onWrapperBlur}>
-                  <button
-                    ref={moreTriggerRef}
-                    type="button"
-                    onClick={moreMenu.onTriggerClick}
-                    onKeyDown={moreMenu.onTriggerKeyDown}
-                    aria-haspopup="menu"
-                    aria-expanded={moreMenuOpen}
-                    aria-controls={MORE_MENU_ID}
-                    aria-label="More studios and tools"
-                    title="More studios and tools"
-                    data-testid="home-more-trigger"
-                    className="kt-btn-secondary flex h-[30px] items-center gap-[6px] rounded-[7px] px-[10px] text-[12.5px] leading-[16px] font-medium"
-                  >
-                    <Ellipsis
-                      className="h-[14px] w-[14px]"
-                      strokeWidth={1.8}
-                      style={{ color: "var(--muted)" }}
-                      aria-hidden="true"
-                    />
-                    <span>More</span>
-                  </button>
-                  {moreMenuOpen && (
-                    <div
-                      id={MORE_MENU_ID}
-                      role="menu"
-                      aria-label="More studios and tools"
-                      onKeyDown={moreMenu.onMenuKeyDown}
-                      className="absolute top-[38px] z-40 w-[224px] max-w-[calc(100vw-16px)] rounded-[8px] p-[4px]"
-                      style={{
-                        backgroundColor: "var(--surface-solid)",
-                        border: "1px solid var(--border-strong)",
-                        boxShadow: "var(--shadow-floating)",
-                        left: moreMenuLeft ?? undefined,
-                        right: moreMenuLeft === null ? 0 : undefined,
-                      }}
-                    >
-                      {homeMoreStudioItems.map((item, itemIndex) => (
-                        <button
-                          key={item.kind}
-                          {...moreMenu.getItemProps(itemIndex)}
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            moreMenu.closeWithFocusReturn();
-                            handleQuickCreateStudio(item.kind, item.label);
-                          }}
-                          className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] leading-[18px] font-medium hover:bg-[var(--surface-hover)]"
-                          style={{ color: "var(--ink)" }}
-                        >
-                          <span style={{ color: item.color }} aria-hidden="true">
-                            {item.icon}
-                          </span>
-                          <span>{item.label}</span>
-                        </button>
-                      ))}
-                      <div
-                        role="separator"
-                        aria-orientation="horizontal"
-                        className="my-[4px] h-px"
-                        style={{ backgroundColor: "var(--border)" }}
-                      />
-                      {/* 'Open PDF' lives on the launcher strip (home-open-pdf).
-                          Repeating it here was pure menu noise. */}
-                      <button
-                        {...moreMenu.getItemProps(homeMoreStudioItems.length)}
-                        type="button"
-                        role="menuitem"
-                        data-testid="more-open-browser"
-                        onClick={() => {
-                          moreMenu.closeWithFocusReturn();
-                          openLiveBrowser();
-                        }}
-                        className="kt-transition flex h-[32px] w-full items-center gap-[8px] rounded-[6px] px-[8px] text-left text-[13px] leading-[18px] font-medium hover:bg-[var(--surface-hover)]"
-                        style={{ color: "var(--ink)" }}
-                      >
-                        <Globe
-                          className="h-[15px] w-[15px] shrink-0"
-                          strokeWidth={1.8}
-                          style={{ color: "var(--studio-sheet)" }}
-                          aria-hidden="true"
-                        />
-                        <span>Browser</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
               </div>
 
+              <div
+                role="group"
+                aria-label="Start with"
+                data-testid="home-intent-chips"
+                className={`mt-[10px] flex flex-wrap items-center gap-[6px] ${showComposerWren ? "mb-[38px]" : "mb-[12px]"}`}
+              >
+                {rankedHomeIntents.map((intent) => (
+                  <button
+                    key={intent.id}
+                    type="button"
+                    data-testid="home-intent-chip"
+                    data-intent={intent.id}
+                    aria-pressed={selectedIntentId === intent.id}
+                    aria-label={`${intent.label}: ${intent.hint}`}
+                    title={intent.hint}
+                    onClick={() => applyHomeIntent(intent)}
+                    className="kt-btn-secondary flex h-[28px] items-center rounded-full px-[11px] text-[12.5px] leading-[16px] font-medium"
+                    style={
+                      selectedIntentId === intent.id
+                        ? { backgroundColor: "var(--accent-soft)", color: "var(--ink)" }
+                        : undefined
+                    }
+                  >
+                    {intent.label}
+                  </button>
+                ))}
+              </div>
+
+              {quickFileNotice && (
+                <p
+                  data-testid="home-quick-file-notice"
+                  className="mb-[12px] text-[12px] leading-[17px]"
+                  style={{ color: "var(--muted)" }}
+                >
+                  {quickFileNotice}
+                </p>
+              )}
+
+
               {composerShell}
+
+              {/* B04: unfinished work (saved drafts, live threads) sits
+                  ahead of the artifact folios — never placeholder items. */}
+              {unfinishedItems.length > 0 && (
+                <section
+                  aria-label="Unfinished work"
+                  data-testid="home-unfinished-work"
+                  className="relative z-10 mt-[24px] w-full"
+                >
+                  <h2
+                    className="text-[12px] leading-[18px] font-medium"
+                    style={{ color: "var(--ink-secondary)" }}
+                  >
+                    Unfinished work
+                  </h2>
+                  <div className="mt-[8px] flex flex-col gap-[6px]">
+                    {unfinishedItems.map(({ conversation, hasDraft, isStreaming: convStreaming }) => (
+                      <button
+                        key={conversation.id}
+                        type="button"
+                        data-testid="home-unfinished-item"
+                        onClick={() => setActiveConversation(conversation.id)}
+                        className="kt-transition flex min-h-[34px] w-full items-center justify-between gap-[8px] rounded-[8px] px-[12px] py-[6px] text-left hover:border-[var(--border-strong)]"
+                        style={{
+                          border: "1px solid var(--border)",
+                          color: "var(--ink)",
+                          backgroundColor: "var(--surface-solid)",
+                        }}
+                      >
+                        <span className="min-w-0 truncate text-[13px] leading-[18px] font-medium">
+                          {conversation.title?.trim() ? conversation.title : "Untitled"}
+                        </span>
+                        <span
+                          className="flex shrink-0 items-center gap-[6px] text-[11.5px] leading-[16px]"
+                          style={{ color: "var(--muted)" }}
+                        >
+                          {convStreaming && <span>Answering…</span>}
+                          {hasDraft && (
+                            <span data-testid="home-unfinished-draft-badge">Draft saved</span>
+                          )}
+                          <span>{conversation.updated_at?.slice(0, 10)}</span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
 
               {/* Real-Content Artifact Folios */}
               {showArtifactsRow && (

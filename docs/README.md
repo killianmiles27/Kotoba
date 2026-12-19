@@ -1,34 +1,47 @@
-# Documentation map
+# Kotoba developer guide
 
-The repository root keeps the documents a first-time visitor needs — [`README.md`](../README.md), [`CONTRIBUTING.md`](../CONTRIBUTING.md), [`SECURITY.md`](../SECURITY.md), [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md), [`CHANGELOG.md`](../CHANGELOG.md), [`LICENSE`](../LICENSE), plus [`DESIGN.md`](../DESIGN.md) and [`PRODUCT.md`](../PRODUCT.md), which the design tooling in `.impeccable/` expects at the root. Everything else lives here.
+See [Contributing](../CONTRIBUTING.md) for prerequisites, setup and the full CI checklist. From the repository root, use `npm run tauri dev` for the desktop app or `npm run dev` for the frontend preview. Both use port 1420 by default. Run one at a time.
 
-## `reference/` — enduring reference material
+## Where to make changes
 
-| Document | Covers |
+| Area | Source |
 |---|---|
-| [`reference/SPEC.md`](reference/SPEC.md) | Early master engineering specification (pre-launch "KanaDesk" era) |
-| [`reference/OPEN_SOURCE_BLUEPRINT.md`](reference/OPEN_SOURCE_BLUEPRINT.md) | Licensing audit of reference projects that informed the stack |
-| [`reference/AGENT_UI_TESTING.md`](reference/AGENT_UI_TESTING.md) | The `scripts/ui-qa.mjs` agent UI-testing harness |
+| App shell, navigation and composer | [src/App.tsx](../src/App.tsx) and [src/app/](../src/app/) |
+| Chat, settings, projects, browser and editors | [src/features/](../src/features/) |
+| Shared controls and appearance | [src/components/](../src/components/), [src/theme/](../src/theme/) and [src/index.css](../src/index.css) |
+| State and desktop API calls | [src/lib/store.ts](../src/lib/store.ts) and [src/lib/ipc/](../src/lib/ipc/) |
+| Native commands, storage, providers and exports | [src-tauri/src/](../src-tauri/src/) |
+| Desktop permissions | [src-tauri/capabilities/](../src-tauri/capabilities/) |
+| Build, test and release scripts | [scripts/](../scripts/) and [GitHub workflows](../.github/workflows/) |
 
-## `design/` — historical design documents
+## Test the interface in a browser
 
-Superseded explorations retained for design history; the current system is [`DESIGN.md`](../DESIGN.md) / [`PRODUCT.md`](../PRODUCT.md).
+Run `npm ci` once and install Edge or Chrome. These scripts start their own server and launch a browser through Playwright. The preview uses simulated desktop APIs. Check native file handling, permissions and persistence in the desktop app as well.
 
-- [`design/BRANDING_AND_DESIGN_SYSTEM.md`](design/BRANDING_AND_DESIGN_SYSTEM.md) — "Apsis"-era brand guide
-- [`design/THEME_AND_IDENTITY.md`](design/THEME_AND_IDENTITY.md) — pre-launch naming/theme proposals
-- [`design/SOL_THEMING_SPEC.md`](design/SOL_THEMING_SPEC.md) — theming specification
-- [`design/SOL_ELEVATION_NOTES.md`](design/SOL_ELEVATION_NOTES.md) — visual-elevation notes extending the theming spec
-- [`design/UI_REVAMP_CRITIQUE.md`](design/UI_REVAMP_CRITIQUE.md) — UI revamp audit/blueprint
+| Check | Command | Report |
+|---|---|---|
+| Studio interactions | `node scripts/perf-studio-flows.mjs --qa-only` | `.qa/studio-flows.json` |
+| Navigation, settings and search | `node scripts/perf-feature-flows.mjs` | `.qa/feature-flows-latest.json` |
+| Startup and interaction timings | `node scripts/perf-bench.mjs --preview` | `.qa/perf-latest-preview.json` |
 
-## `history/` — archived plans and handovers
+## Inspect the Windows desktop app
 
-Plans for the completed v0.1.4 → v2 work-harness wave, retained as history. Shipped changes are recorded in the [`CHANGELOG.md`](../CHANGELOG.md), not here.
+Use a dedicated PowerShell session and test data. These settings enable a local WebView2 debugging endpoint for the session.
 
-- [`history/KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md`](history/KOTOBA_WORK_HARNESS_OVERHAUL_SPEC.md)
-- [`history/KOTOBA_HARNESS_HILLCLIMB_AND_ROUNDTABLE_PLAN.md`](history/KOTOBA_HARNESS_HILLCLIMB_AND_ROUNDTABLE_PLAN.md)
-- [`history/SWARM-CONTRACT.md`](history/SWARM-CONTRACT.md) — worker ownership contract for that wave
-- [`history/STATE.md`](history/STATE.md) — handover snapshot for that wave
+```powershell
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
+$env:APP_QA_MODE = "1"
+npm run tauri dev
+```
 
-## `img/` — documentation images
+With the app running, open a second terminal at the repository root.
 
-- [`img/home-1280.png`](img/home-1280.png) — Kotoba home screen (used in the README)
+```sh
+npm run qa:snapshot
+node scripts/ui-qa.mjs audit --viewports 1024x700,1440x900,1920x1080
+node scripts/ui-qa.mjs screenshot --out .qa/home.png --max-width 1280
+```
+
+The snapshot lists interactive elements and writes their references to `.qa/last-refs.json`. Refresh the snapshot after navigation. The audit checks layout, contrast, target sizes and labels. It exits with code 1 when it finds issues.
+
+Run `node scripts/ui-qa.mjs --help` for interaction commands and endpoint options. Close the app and the dedicated PowerShell session when finished. Git ignores reports and screenshots under `.qa/` and `qa/`.

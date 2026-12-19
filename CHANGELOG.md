@@ -6,6 +6,15 @@ All notable changes to Kotoba are recorded here, following [Keep a Changelog](ht
 
 No unreleased changes recorded yet.
 
+## [1.1.0] — 2026-12-19
+
+- **Chat safety:** Atomic draft/selection/project/mode preservation on first attachment, fair multi-source attachment budgeting with passage retrieval and coverage metadata, pre-read image validation with local resize and vision-unsupported notices, per-file mixed-batch feedback with PDF limit explanations and retry, non-destructive regeneration snapshots with version switching and Undo, and queued follow-ups during streaming (**Send next**, **Edit**, **Cancel**, **Stop and send**).
+- **Quick assistant & simplified Home:** Quick assistant config, reserved-shortcut collision checks, multi-monitor/DPI-safe placement clamping, explicit capture-and-return panel, workspace handoff, and streamlined Home intent chips with unfinished-work priority.
+- **Resume, search & memory:** Safe resume state restoration, paginated and project-filtered local passage search with highlighted jump, scoped relevance-scored memory retrieval beyond 20 entries, temporary-chat local exclusion and cleanup, and improved project knowledge scoring with citations and project isolation.
+- **Documents & exports:** One-click handoff to Docs/Sheets/Slides with source-turn backlinks, targeted text revision diff/hunks/undo, clean formatted and plain-text copy, durable Design save-state flushing, Office/PDF round-trip disclosures, and conflict-safe atomic exports with outside-edit detection.
+- **Research, media, workflows & sync foundations:** Pure tested engines for verifiable research citations, private-tab-safe browser evidence, OCR deduplication, read-aloud state machine, meeting note retention gating, image provider disclosures, reusable workflows with overwrite safety, DST-safe schedules with redacted notifications, opt-in encrypted Kotoba sync conflict preservation, and mobile capture inbox queuing.
+- **Docs & polish:** Updated README, SECURITY, THIRD_PARTY_NOTICES, and developer guide; archived internal planning notes under `.local-docs/`.
+
 ## [1.0.2] — 2026-12-11
 
 - Added publisher signature and SHA-256 verification before Kotoba launches an update installer.
@@ -19,15 +28,15 @@ No unreleased changes recorded yet.
 
 ## [1.0.0] — 2026-12-09
 
-- Acetate Tab Binder UI, UI performance speedup, Local AI PolyStrata fix, and full security/best-practices pass.
+- Introduced the tabbed workspace, improved interface performance, fixed a PolyStrata issue in Local AI, and reviewed security controls.
 
 ## [0.1.8] — 2026-12-09
 
-- Upgraded Local AI to PolyStrata + Qwen4 MTP + Vision and shipped Roundtable QA fixes.
+- Upgraded Local AI to PolyStrata with Qwen 4, multi-token prediction and vision support. Fixed issues found during testing.
 
 ## [0.1.7] — 2026-12-08
 
-- Upgraded managed Strata Local AI, fixed external links/titlebar, refreshed dependencies; CI moved to Node 24.
+- Updated the managed Strata runtime and dependencies, fixed external links and title bar behavior, and moved CI to Node 24.
 
 ## [0.1.6] — 2026-12-08
 
@@ -35,7 +44,8 @@ No unreleased changes recorded yet.
 
 ## [0.1.5] — 2026-12-08
 
-- All-day color scheme, Qwen 4 on Strata v0.2.29 (8 GB+ RTX), anti-slop prompts, and everyday ChatGPT/Claude UX; fixed Tauri release bundling on all platforms.
+- Added the all-day color scheme and Qwen 4 on Strata v0.2.29 for RTX cards with at least 8 GB of memory.
+- Revised writing instructions to reduce generic responses, improved everyday chat controls, and fixed release packaging on all platforms.
 
 ## [0.1.4] — 2026-11-30
 
@@ -51,7 +61,7 @@ No unreleased changes recorded yet.
 
 ## [0.1.1] — 2026-11-29
 
-- Fixed Local AI turn completion and speed tuning; concurrent-chat guard.
+- Fixed Local AI turn completion, tuned generation speed, and added a safeguard for concurrent chats.
 
 ## [0.1.0] — 2026-11-29
 

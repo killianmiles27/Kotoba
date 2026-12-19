@@ -16,6 +16,16 @@ import { useKotobaStore } from "../lib/store";
 import type { Conversation, UpdateConversationPatch } from "../lib/types";
 import { KotobaLogo } from "../theme/KotobaLogo";
 import { useActiveTheme } from "../theme/useActiveTheme";
+import { readComposerDraft } from "../lib/composerDraft";
+import {
+  buildContinueItems,
+  getDefaultContinueStorage,
+  readContinueResume,
+  recordContinueResume,
+  saveSearchJumpTarget,
+  type SearchJumpTarget,
+} from "../lib/continueResume";
+import { jumpToSearchHit, LocalSearchPanel } from "../features/search/LocalSearchPanel";
 
 export type SidebarSection = "home" | "projects" | "artifacts";
 
@@ -380,6 +390,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const providers = useKotobaStore((s) => s.providers);
   const loading = useKotobaStore((s) => s.loading);
   const conversations = useKotobaStore((s) => s.conversations);
+  const artifacts = useKotobaStore((s) => s.artifacts);
+  const projects = useKotobaStore((s) => s.projects);
+  const openArtifactId = useKotobaStore((s) => s.openArtifactId);
+  const openArtifact = useKotobaStore((s) => s.openArtifact);
   const activeConversationId = useKotobaStore((s) => s.activeConversationId);
   const activeTheme = useActiveTheme();
   const setActiveConversation = useKotobaStore((s) => s.setActiveConversation);
@@ -419,6 +433,82 @@ export const Sidebar: React.FC<SidebarProps> = ({
       : enabledProviders.length === 1
         ? enabledProviders[0].name
         : `${enabledProviders.length} providers`;
+
+  // --- C01 Continue + C02 local search ------------------------------------
+  const [localSearchOpen, setLocalSearchOpen] = useState(false);
+  const continueStorage = getDefaultContinueStorage();
+  const draftTextById = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const c of conversations) {
+      const text = readComposerDraft(continueStorage, c.id).text;
+      if (text.trim().length > 0) map[c.id] = text;
+    }
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversations]);
+  const resumeSnapshot = readContinueResume(continueStorage);
+  const continueItems = useMemo(
+    () =>
+      buildContinueItems({
+        snapshot: resumeSnapshot,
+        conversations,
+        artifacts,
+        projects,
+        draftTextById,
+        limit: 4,
+        projectLimit: 2,
+        includeProjects: true,
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [conversations, artifacts, projects, draftTextById, resumeSnapshot?.conversationId, resumeSnapshot?.artifactId],
+  );
+
+  // Persist the active position whenever the thread or its linked
+  // artifact changes. Switching threads drops the old thread's artifact
+  // (see recordContinueResume); an unsent draft survives on its own in
+  // the draft store, so a restart mid-edit resumes with text intact.
+  useEffect(() => {
+    if (!activeConversationId) return;
+    const openArtifactRow = openArtifactId ? artifacts.find((a) => a.id === openArtifactId) : null;
+    const linkedArtifactId =
+      openArtifactRow && (!openArtifactRow.conversation_id || openArtifactRow.conversation_id === activeConversationId)
+        ? openArtifactRow.id
+        : null;
+    recordContinueResume(continueStorage, {
+      conversationId: activeConversationId,
+      artifactId: linkedArtifactId,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeConversationId, openArtifactId, artifacts]);
+
+  const restoreChatScroll = useCallback((offset: number) => {
+    if (!offset || typeof document === "undefined") return;
+    let attempts = 0;
+    const tryRestore = () => {
+      attempts += 1;
+      const el = document.querySelector<HTMLElement>('[data-testid="chat-thread"]');
+      if (!el) {
+        if (attempts < 16) window.setTimeout(tryRestore, 120);
+        return;
+      }
+      el.scrollTop = offset;
+    };
+    tryRestore();
+  }, []);
+
+  const handleJumpToHit = useCallback(
+    (target: SearchJumpTarget) => {
+      try {
+        saveSearchJumpTarget(window.sessionStorage, target);
+      } catch {
+        // Session storage unavailable — the DOM jump below still applies.
+      }
+      onSelectSection("home");
+      setActiveConversation(target.conversation_id);
+      jumpToSearchHit(target);
+    },
+    [onSelectSection, setActiveConversation],
+  );
 
   const isHomeNewChat = activeSection === "home" && activeConversationId === null;
   const isProjectsActive = activeSection === "projects" && activeConversationId === null;
@@ -625,6 +715,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   return (
+    <>
     <aside
       aria-label="Sidebar navigation"
       data-testid="kotoba-sidebar"
@@ -659,9 +750,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="flex items-center gap-[2px]">
           <button
             type="button"
-            onClick={onOpenCommandPalette}
-            aria-label="Search workspace"
-            title="Search workspace (Ctrl+K)"
+            onClick={() => setLocalSearchOpen(true)}
+            aria-label="Search local workspace"
+            title="Search local workspace — passages, chats, and files on this device"
+            data-testid="sidebar-local-search-btn"
             className="kt-rail-btn flex h-[28px] w-[28px] items-center justify-center"
           >
             <Search className="h-[15px] w-[15px]" strokeWidth={1.75} />
@@ -768,6 +860,65 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <span>Files</span>
         </button>
       </nav>
+
+      {/* C01 Continue: validated resume point, saved drafts, pins/recent,
+          then projects. Sits above the scroll list so list windowing
+          offsets are untouched; New chat above stays always reachable. */}
+      {continueItems.length > 0 && (
+        <section aria-label="Continue" data-testid="sidebar-continue" className="mt-[14px] shrink-0 px-[8px]">
+          <div className="mb-[5px] flex items-center gap-[8px] px-[10px]">
+            <h2 className={SECTION_LABEL_CLASS} style={{ color: "var(--rail-muted)" }}>Continue</h2>
+            <span className="h-px flex-1" style={{ backgroundColor: "var(--rail-border)" }} aria-hidden="true" />
+            <button
+              type="button"
+              onClick={onOpenCommandPalette}
+              aria-label="Open command palette (Ctrl+K)"
+              title="Command palette (Ctrl+K)"
+              data-testid="sidebar-continue-palette-btn"
+              className="shrink-0 text-[11px] leading-[16px] font-semibold hover:text-[var(--rail-ink)]"
+              style={{ color: "var(--rail-muted)" }}
+            >
+              Ctrl+K
+            </button>
+          </div>
+          <ul className="flex flex-col gap-[2px]">
+            {continueItems.map((item) => (
+              <li key={item.id}>
+                <button
+                  type="button"
+                  data-testid="sidebar-continue-item"
+                  data-kind={item.kind}
+                  aria-label={`${item.detail}: ${item.label}`}
+                  title={item.label}
+                  onClick={() => {
+                    if (item.kind === "project" && item.projectId) {
+                      setActiveConversation(null);
+                      onSelectSection("projects");
+                      return;
+                    }
+                    if (!item.conversationId) return;
+                    handleSelectConversation(item.conversationId);
+                    if (item.kind === "resume") {
+                      restoreChatScroll(resumeSnapshot?.scrollOffset ?? 0);
+                      if (item.artifactId) openArtifact(item.artifactId);
+                    }
+                  }}
+                  className="flex h-[31px] w-full items-center gap-[7px] rounded-[5px] px-[10px] text-left text-[13px] leading-[18px] transition-colors duration-100 hover:bg-[var(--rail-hover)]"
+                  style={{ color: "var(--rail-ink-secondary)" }}
+                >
+                  {item.pinned && (
+                    <Pin className="h-[12px] w-[12px] shrink-0" strokeWidth={1.75} style={{ color: "var(--rail-muted)" }} aria-hidden="true" />
+                  )}
+                  <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap">{item.label}</span>
+                  <span className="shrink-0 text-[10.5px] leading-[14px]" style={{ color: "var(--rail-muted)" }}>
+                    {item.kind === "resume" ? "Resume" : item.detail}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       {/* Scrollable Pinned & Recents */}
       <div ref={scrollRef} onScroll={handleListScroll} onFocusCapture={handleListFocusCapture} onBlurCapture={handleListBlurCapture} className="mt-[20px] flex min-h-0 flex-1 flex-col gap-[18px] overflow-y-auto px-[8px] pb-[12px]">
@@ -917,5 +1068,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </button>
       </footer>
     </aside>
+    <LocalSearchPanel
+      open={localSearchOpen}
+      onClose={() => setLocalSearchOpen(false)}
+      onJumpToHit={handleJumpToHit}
+    />
+    </>
   );
 };

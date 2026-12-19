@@ -4,6 +4,7 @@ src-tauri/target/
 .qa/
 qa/
 .herdr-evidence/
+/.local-docs/
 *.db
 *.db-wal
 *.db-shm
